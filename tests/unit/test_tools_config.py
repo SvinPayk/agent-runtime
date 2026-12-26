@@ -1,11 +1,11 @@
-"""Tool registry contract tests: YAML config pins the read-only filesystem allowlist."""
+"""Tool registry contract tests: YAML config pins filesystem reads and memory policy."""
 
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from agent_runtime.domain.tools import PolicyDecision, RiskTier
+from agent_runtime.domain.tools import PolicyDecision, PolicyEngine, RiskTier
 from agent_runtime.infrastructure.tools_config import ToolsConfig, load_tools_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -17,22 +17,38 @@ EXPECTED_FILESYSTEM_TOOLS = {
     "read_multiple_files",
     "get_file_info",
 }
+EXPECTED_MEMORY_READS = {"search_nodes", "open_nodes", "read_graph"}
+EXPECTED_MEMORY_WRITES = {"create_entities", "add_observations"}
 
 
-def test_repository_registry_allowlists_only_read_filesystem_tools() -> None:
+def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     config = load_tools_config(REPO_ROOT / "config" / "tools.yaml")
+    engine = PolicyEngine(config.to_registry())
 
-    assert [server.id for server in config.servers] == ["filesystem"]
-    assert config.allowed_tool_names("filesystem") == EXPECTED_FILESYSTEM_TOOLS
-    for tool in config.servers[0].tools:
-        assert tool.risk_tier is RiskTier.READ_ONLY
-        assert tool.policy is PolicyDecision.ALLOW
+    assert [server.id for server in config.servers] == ["filesystem", "memory"]
+    assert engine.exposed_tool_names("filesystem") == EXPECTED_FILESYSTEM_TOOLS
+    assert engine.exposed_tool_names("memory") == EXPECTED_MEMORY_READS | EXPECTED_MEMORY_WRITES
+
+    registry = config.to_registry()
+    for name in EXPECTED_FILESYSTEM_TOOLS | EXPECTED_MEMORY_READS:
+        spec = registry.get(name)
+        assert spec is not None
+        assert spec.risk_tier is RiskTier.READ_ONLY
+        assert spec.policy is PolicyDecision.ALLOW
+        assert spec.verifier is None
+
+    for name in EXPECTED_MEMORY_WRITES:
+        spec = registry.get(name)
+        assert spec is not None
+        assert spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+        assert spec.policy is PolicyDecision.REQUIRE_APPROVAL
+        assert spec.verifier is not None
 
 
-def test_repository_registry_exposes_no_write_or_unknown_tools() -> None:
-    config = load_tools_config(REPO_ROOT / "config" / "tools.yaml")
+def test_repository_registry_hides_unregistered_filesystem_and_memory_tools() -> None:
+    registry = load_tools_config(REPO_ROOT / "config" / "tools.yaml").to_registry()
+    engine = PolicyEngine(registry)
 
-    allowed = config.allowed_tool_names("filesystem")
     for forbidden in (
         "write_file",
         "append_file",
@@ -40,15 +56,23 @@ def test_repository_registry_exposes_no_write_or_unknown_tools() -> None:
         "delete_file",
         "move_file",
         "create_directory",
+        "delete_directory",
+        "copy_file",
         "read_file",
         "read_media_file",
         "list_directory_with_sizes",
         "list_allowed_directories",
+        "create_relations",
+        "delete_entities",
+        "delete_observations",
+        "delete_relations",
     ):
-        assert forbidden not in allowed
+        assert registry.get(forbidden) is None
+        assert engine.evaluate(forbidden).decision is PolicyDecision.DENY
+        assert not engine.is_exposed(forbidden)
 
 
-def test_allowed_tool_names_is_deny_by_default() -> None:
+def test_exposed_tools_include_allow_and_require_approval_but_not_deny_or_human_only() -> None:
     config = ToolsConfig.model_validate(
         {
             "servers": [
@@ -60,6 +84,7 @@ def test_allowed_tool_names_is_deny_by_default() -> None:
                             "name": "write_file",
                             "risk_tier": "non_idempotent_write",
                             "policy": "allow",
+                            "verify": "read_text_file",
                         },
                         {"name": "delete_file", "risk_tier": "read_only", "policy": "deny"},
                         {"name": "secret_tool", "risk_tier": "human_only", "policy": "human_only"},
@@ -67,20 +92,27 @@ def test_allowed_tool_names_is_deny_by_default() -> None:
                             "name": "create_entities",
                             "risk_tier": "non_idempotent_write",
                             "policy": "require_approval",
+                            "verify": "open_nodes",
                         },
                     ],
                 }
             ]
         }
     )
+    engine = PolicyEngine(config.to_registry())
 
-    assert config.allowed_tool_names("filesystem") == frozenset({"read_text_file"})
+    assert engine.exposed_tool_names("filesystem") == frozenset(
+        {"read_text_file", "write_file", "create_entities"}
+    )
+    assert engine.evaluate("delete_file").decision is PolicyDecision.DENY
+    assert engine.evaluate("secret_tool").decision is PolicyDecision.HUMAN_ONLY
 
 
-def test_unknown_server_has_no_allowed_tools() -> None:
+def test_unknown_server_has_no_exposed_tools() -> None:
     config = load_tools_config(REPO_ROOT / "config" / "tools.yaml")
+    engine = PolicyEngine(config.to_registry())
 
-    assert config.allowed_tool_names("mcp-memory") == frozenset()
+    assert engine.exposed_tool_names("unknown-server") == frozenset()
 
 
 def test_config_rejects_unknown_risk_tier_or_policy() -> None:
@@ -112,7 +144,63 @@ def test_config_rejects_unknown_risk_tier_or_policy() -> None:
         )
 
 
-def test_config_rejects_duplicate_tool_names_and_unknown_fields() -> None:
+def test_config_requires_verifier_for_write_tools_and_rejects_it_on_reads() -> None:
+    with pytest.raises(ValidationError):
+        ToolsConfig.model_validate(
+            {
+                "servers": [
+                    {
+                        "id": "memory",
+                        "tools": [
+                            {
+                                "name": "create_entities",
+                                "risk_tier": "non_idempotent_write",
+                                "policy": "require_approval",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError):
+        ToolsConfig.model_validate(
+            {
+                "servers": [
+                    {
+                        "id": "memory",
+                        "tools": [
+                            {
+                                "name": "create_entities",
+                                "risk_tier": "non_idempotent_write",
+                                "policy": "require_approval",
+                                "verify": "  ",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError):
+        ToolsConfig.model_validate(
+            {
+                "servers": [
+                    {
+                        "id": "memory",
+                        "tools": [
+                            {
+                                "name": "read_graph",
+                                "risk_tier": "read_only",
+                                "policy": "allow",
+                                "verify": "open_nodes",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+
+
+def test_config_rejects_duplicate_tool_names_reserved_names_and_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         ToolsConfig.model_validate(
             {
@@ -134,6 +222,19 @@ def test_config_rejects_duplicate_tool_names_and_unknown_fields() -> None:
                     {
                         "id": "filesystem",
                         "tools": [
+                            {"name": "final_result", "risk_tier": "read_only", "policy": "allow"}
+                        ],
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError):
+        ToolsConfig.model_validate(
+            {
+                "servers": [
+                    {
+                        "id": "filesystem",
+                        "tools": [
                             {
                                 "name": "read_text_file",
                                 "risk_tier": "read_only",
@@ -142,6 +243,26 @@ def test_config_rejects_duplicate_tool_names_and_unknown_fields() -> None:
                             }
                         ],
                     }
+                ]
+            }
+        )
+    # Tool names are globally unique: two MCP servers cannot publish the same name.
+    with pytest.raises(ValidationError):
+        ToolsConfig.model_validate(
+            {
+                "servers": [
+                    {
+                        "id": "filesystem",
+                        "tools": [
+                            {"name": "read_text_file", "risk_tier": "read_only", "policy": "allow"}
+                        ],
+                    },
+                    {
+                        "id": "memory",
+                        "tools": [
+                            {"name": "read_text_file", "risk_tier": "read_only", "policy": "allow"}
+                        ],
+                    },
                 ]
             }
         )

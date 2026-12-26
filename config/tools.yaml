@@ -1,6 +1,11 @@
 # Tool registry: deny by default.
-# Only tools listed here with policy "allow" are exposed to the model;
-# everything else published by an MCP Server stays hidden and uncallable.
+# Only tools listed here are known to the runtime:
+#   - policy "allow"            -> shown to the model and executed by ToolGate
+#   - policy "require_approval" -> shown to the model, but every call pauses the Run
+#                                  for a human Approval before any side effect
+#   - policy "deny" / "human_only" -> never shown to the model and never executed
+# Anything published by an MCP Server but not listed here stays hidden and uncallable.
+# Write-risk tools must name the verifier used for read-back verification.
 
 servers:
   - id: filesystem
@@ -23,3 +28,23 @@ servers:
       - name: get_file_info
         risk_tier: read_only
         policy: allow
+
+  - id: memory
+    tools:
+      - name: search_nodes
+        risk_tier: read_only
+        policy: allow
+      - name: open_nodes
+        risk_tier: read_only
+        policy: allow
+      - name: read_graph
+        risk_tier: read_only
+        policy: allow
+      - name: create_entities
+        risk_tier: non_idempotent_write
+        policy: require_approval
+        verify: memory.open_nodes
+      - name: add_observations
+        risk_tier: non_idempotent_write
+        policy: require_approval
+        verify: memory.open_nodes

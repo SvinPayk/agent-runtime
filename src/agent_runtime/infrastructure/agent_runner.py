@@ -51,7 +51,7 @@ def build_filesystem_toolset(
     settings: Settings, tools_config: ToolsConfig
 ) -> AbstractToolset[None]:
     """Connect to mcp-filesystem and hide every tool outside the registry allowlist."""
-    allowed = tools_config.allowed_tool_names("filesystem")
+    allowed = tools_config.policy_engine().exposed_tool_names("filesystem")
     raw_toolset: MCPToolset[None] = MCPToolset(
         settings.mcp_filesystem_url,
         id="filesystem",

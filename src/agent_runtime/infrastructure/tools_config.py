@@ -5,7 +5,15 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from agent_runtime.domain.tools import PolicyDecision, RiskTier
+from agent_runtime.domain.tools import (
+    RESERVED_TOOL_NAMES,
+    WRITE_RISK_TIERS,
+    PolicyDecision,
+    PolicyEngine,
+    RiskTier,
+    ToolRegistry,
+    ToolSpec,
+)
 
 
 class ToolPolicyConfig(BaseModel):
@@ -16,6 +24,22 @@ class ToolPolicyConfig(BaseModel):
     name: str = Field(min_length=1)
     risk_tier: RiskTier
     policy: PolicyDecision
+    verify: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_verifier_and_name(self) -> "ToolPolicyConfig":
+        if self.name in RESERVED_TOOL_NAMES:
+            raise ValueError(f"tool name '{self.name}' is reserved for the runtime")
+        if self.name != self.name.strip():
+            raise ValueError("tool name must not have surrounding whitespace")
+        if self.risk_tier in WRITE_RISK_TIERS:
+            if self.verify is None or not self.verify.strip():
+                raise ValueError(
+                    f"write tool '{self.name}' must declare a non-blank 'verify' verifier"
+                )
+        elif self.verify is not None:
+            raise ValueError(f"verifier is only allowed for write tools, not '{self.name}'")
+        return self
 
 
 class McpServerConfig(BaseModel):
@@ -35,34 +59,39 @@ class McpServerConfig(BaseModel):
 
 
 class ToolsConfig(BaseModel):
-    """Whole tool registry; deny-by-default means only listed allowed tools exist."""
+    """Whole tool registry; deny-by-default means only listed tools are known."""
 
     model_config = ConfigDict(extra="forbid")
 
     servers: list[McpServerConfig]
 
     @model_validator(mode="after")
-    def _server_ids_are_unique(self) -> "ToolsConfig":
+    def _server_ids_and_tool_names_are_unique(self) -> "ToolsConfig":
         ids = [server.id for server in self.servers]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate server ids in tool registry")
+        names = [tool.name for server in self.servers for tool in server.tools]
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate tool names across servers in tool registry")
         return self
 
-    def allowed_tool_names(self, server_id: str) -> frozenset[str]:
-        """Return tools of a server that may be exposed to the model.
-
-        S1 exposes only explicitly allowed read-only tools; write tools,
-        denied tools and tools of unknown servers are hidden.
-        """
-        for server in self.servers:
-            if server.id != server_id:
-                continue
-            return frozenset(
-                tool.name
-                for tool in server.tools
-                if tool.policy is PolicyDecision.ALLOW and tool.risk_tier is RiskTier.READ_ONLY
+    def to_registry(self) -> ToolRegistry:
+        """Convert the validated boundary config into the domain ToolRegistry."""
+        return ToolRegistry(
+            ToolSpec(
+                name=tool.name,
+                server_id=server.id,
+                risk_tier=tool.risk_tier,
+                policy=tool.policy,
+                verifier=tool.verify,
             )
-        return frozenset()
+            for server in self.servers
+            for tool in server.tools
+        )
+
+    def policy_engine(self) -> PolicyEngine:
+        """Build the pure policy engine over this registry."""
+        return PolicyEngine(self.to_registry())
 
 
 def load_tools_config(path: Path) -> ToolsConfig:
