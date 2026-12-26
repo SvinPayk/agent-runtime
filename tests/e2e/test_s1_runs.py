@@ -38,7 +38,14 @@ ALLOWED_FILESYSTEM_TOOLS = {
     "read_multiple_files",
     "get_file_info",
 }
-MODEL_VISIBLE_TOOLS = ALLOWED_FILESYSTEM_TOOLS | {"final_result"}
+ALLOWED_MEMORY_TOOLS = {
+    "search_nodes",
+    "open_nodes",
+    "read_graph",
+    "create_entities",
+    "add_observations",
+}
+MODEL_VISIBLE_TOOLS = ALLOWED_FILESYSTEM_TOOLS | ALLOWED_MEMORY_TOOLS | {"final_result"}
 FORBIDDEN_TOOLS = {
     "write_file",
     "append_file",
@@ -52,6 +59,11 @@ FORBIDDEN_TOOLS = {
     "read_media_file",
     "list_directory_with_sizes",
     "list_allowed_directories",
+    "create_relations",
+    "delete_entities",
+    "delete_observations",
+    "delete_relations",
+    "policy_refusal",
 }
 
 

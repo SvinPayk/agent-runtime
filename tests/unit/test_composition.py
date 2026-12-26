@@ -63,6 +63,28 @@ async def test_health_stays_200_when_dependencies_are_unreachable() -> None:
     assert response.json() == {"status": "ok"}
 
 
+async def test_ready_checks_memory_when_memory_url_is_configured() -> None:
+    settings = _settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port())
+    settings = settings.model_copy(
+        update={"mcp_memory_url": f"http://127.0.0.1:{_unused_local_port()}/mcp"}
+    )
+    app = create_app(settings)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        response = await client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {"database": "unavailable", "mcp": "unavailable", "mcp_memory": "unavailable"},
+    }
+
+
 async def test_composition_starts_and_stops_worker_with_lifespan() -> None:
     app = create_app(_settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port()))
 

@@ -1,0 +1,276 @@
+"""Deterministic agent-runner tests: ToolGate allow/refuse/approval without Docker or network."""
+
+import json
+from datetime import timedelta
+from typing import cast
+
+from pydantic_ai import ModelResponse, RunContext, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import FunctionToolset
+from tests.support.fakes import (
+    FakeClock,
+    InMemoryAuditRepository,
+    InMemoryHitlRepository,
+    SequentialIdGenerator,
+)
+
+from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
+from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
+from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
+from agent_runtime.domain.tools import (
+    PolicyDecision,
+    PolicyEngine,
+    RiskTier,
+    ToolRegistry,
+    ToolSpec,
+)
+from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
+from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_with_gate
+
+RUN_ID = RunId("00000000-0000-4000-8000-000000000001")
+TASK_ID = IdempotencyKey("runner-task-1")
+REPORT_ARGS: dict[str, object] = {
+    "summary": "Notes cover Dune.",
+    "entities": ["Dune"],
+    "observations": ["Dune is a novel."],
+    "sources": [{"file": "/data/books.md", "quote": "Dune"}],
+}
+
+
+class ScriptedModel:
+    """FunctionModel script: emits configured tool calls per turn, then final_result."""
+
+    def __init__(self, turns: list[list[tuple[str, str, dict[str, object]]]]) -> None:
+        self._turns = turns
+        self._index = 0
+        self.seen_tools: list[set[str]] = []
+        self.tool_returns: list[list[ToolReturnPart]] = []
+
+    def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.seen_tools.append({tool.name for tool in info.function_tools})
+        last = messages[-1]
+        self.tool_returns.append([part for part in last.parts if isinstance(part, ToolReturnPart)])
+        if self._index >= len(self._turns):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result", REPORT_ARGS, tool_call_id=f"call_final_{self._index}"
+                    )
+                ]
+            )
+        turn = self._turns[self._index]
+        self._index += 1
+        return ModelResponse(
+            parts=[ToolCallPart(name, args, tool_call_id=call_id) for call_id, name, args in turn]
+        )
+
+
+class RunnerHarness:
+    def __init__(self, script: ScriptedModel) -> None:
+        self.clock = FakeClock()
+        self.audit_repository = InMemoryAuditRepository()
+        self.hitl_repository = InMemoryHitlRepository()
+        ids = SequentialIdGenerator()
+        self.audit = AuditService(self.audit_repository, self.clock)
+        self.hitl = HitlService(self.hitl_repository, self.clock, ids)
+        self.policy = PolicyEngine(
+            ToolRegistry(
+                [
+                    ToolSpec(
+                        name="read_tool",
+                        server_id="filesystem",
+                        risk_tier=RiskTier.READ_ONLY,
+                        policy=PolicyDecision.ALLOW,
+                    ),
+                    ToolSpec(
+                        name="write_tool",
+                        server_id="filesystem",
+                        risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
+                        policy=PolicyDecision.REQUIRE_APPROVAL,
+                        verifier="memory.open_nodes",
+                    ),
+                    ToolSpec(
+                        name="denied_tool",
+                        server_id="filesystem",
+                        risk_tier=RiskTier.READ_ONLY,
+                        policy=PolicyDecision.DENY,
+                    ),
+                    ToolSpec(
+                        name="human_tool",
+                        server_id="filesystem",
+                        risk_tier=RiskTier.HUMAN_ONLY,
+                        policy=PolicyDecision.HUMAN_ONLY,
+                    ),
+                ]
+            )
+        )
+        self.gate = ToolGate(policy=self.policy, audit=self.audit, hitl=self.hitl)
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        calls = self.calls
+
+        async def read_tool(ctx: RunContext[AgentRunDeps], path: str) -> str:
+            del ctx
+            calls.append(("read_tool", {"path": path}))
+            return f"content of {path}"
+
+        async def write_tool(ctx: RunContext[AgentRunDeps], name: str) -> str:
+            del ctx
+            calls.append(("write_tool", {"name": name}))
+            return f"wrote {name}"
+
+        async def denied_tool(ctx: RunContext[AgentRunDeps], value: str) -> str:
+            del ctx
+            calls.append(("denied_tool", {"value": value}))
+            return "must never execute"
+
+        async def human_tool(ctx: RunContext[AgentRunDeps], value: str) -> str:
+            del ctx
+            calls.append(("human_tool", {"value": value}))
+            return "must never execute"
+
+        inner: FunctionToolset[AgentRunDeps] = FunctionToolset(
+            tools=[read_tool, write_tool, denied_tool, human_tool], id="fake-server"
+        )
+        wrapped = wrap_with_gate(inner, server_id="filesystem", gate=self.gate)
+        self.runner = PydanticAIAgentRunner(
+            model=FunctionModel(script),
+            toolsets=[wrapped],
+            gate=self.gate,
+        )
+
+    async def run(self) -> object:
+        return await self.runner.run(
+            AgentTask(
+                run_id=RUN_ID,
+                idempotency_key=TASK_ID,
+                input="test task",
+                budget=RunBudget(),
+            )
+        )
+
+
+async def test_allow_tool_executes_through_gate_and_is_audited() -> None:
+    script = ScriptedModel([[("call_read", "read_tool", {"path": "/data/books.md"})]])
+    harness = RunnerHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentOutcome)
+    assert isinstance(result.output, NotesReport)
+    assert result.output.summary == "Notes cover Dune."
+    assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
+    assert events[0].tool_name == "read_tool"
+    assert events[0].actor == "read_tool"
+    assert script.seen_tools == [{"read_tool", "write_tool"}, {"read_tool", "write_tool"}]
+    return_part = script.tool_returns[1][0]
+    assert return_part.tool_name == "read_tool"
+    assert return_part.content == "content of /data/books.md"
+
+
+async def test_denied_unknown_and_human_only_tools_never_execute_and_model_gets_refusals() -> None:
+    script = ScriptedModel(
+        [
+            [
+                ("call_denied", "denied_tool", {"value": "x"}),
+                ("call_human", "human_tool", {"value": "y"}),
+                ("call_unknown", "hallucinated_tool", {"value": "z"}),
+            ]
+        ]
+    )
+    harness = RunnerHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentOutcome)
+    assert isinstance(result.output, NotesReport)
+    assert harness.calls == []
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.POLICY_DENIED] * 3
+    assert {event.tool_name for event in events} == {
+        "denied_tool",
+        "human_tool",
+        "hallucinated_tool",
+    }
+    reasons = {event.tool_name: event.payload["reason"] for event in events}
+    assert reasons == {
+        "denied_tool": "policy_denied",
+        "human_tool": "human_only",
+        "hallucinated_tool": "unknown_tool",
+    }
+    refusals: list[dict[str, object]] = []
+    for part in script.tool_returns[1]:
+        content = part.content
+        assert isinstance(content, dict)
+        refusals.append(cast(dict[str, object], content))
+    assert len(refusals) == 3
+    for refusal in refusals:
+        assert set(refusal) == {"tool", "code", "message", "next_action"}
+        assert refusal["message"]
+        assert refusal["next_action"]
+    by_tool = {str(refusal["tool"]): refusal for refusal in refusals}
+    assert by_tool["denied_tool"]["code"] == "policy_denied"
+    assert by_tool["human_tool"]["code"] == "human_only"
+    assert by_tool["hallucinated_tool"]["code"] == "unknown_tool"
+    assert all(seen == {"read_tool", "write_tool"} for seen in script.seen_tools)
+
+
+async def test_write_attempt_pauses_with_pending_hitl_and_never_executes_tool() -> None:
+    script = ScriptedModel(
+        [
+            [
+                ("call_read", "read_tool", {"path": "/data/books.md"}),
+                ("call_write", "write_tool", {"name": "Dune"}),
+            ]
+        ]
+    )
+    harness = RunnerHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentPausedOutcome)
+    assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
+    assert len(result.approvals) == 1
+    approval = result.approvals[0]
+    assert approval.tool_call_id == "call_write"
+    assert approval.tool_name == "write_tool"
+    assert approval.args == {"name": "Dune"}
+    assert isinstance(result.conversation, dict)
+    assert "deferred_tool_requests" in result.conversation
+    assert isinstance(result.message_history, list)
+
+    pending = await harness.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    request = pending[0]
+    assert request.kind is HitlKind.APPROVAL
+    assert request.tool_name == "write_tool"
+    assert request.tool_call_id == "call_write"
+    assert request.payload == {"args": {"name": "Dune"}}
+    assert request.expires_at is not None
+    assert request.expires_at - request.created_at == timedelta(hours=24)
+
+    event_types = [event.event_type for event in harness.audit_repository.events]
+    assert event_types == [
+        AuditEventType.TOOL_CALLED,
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+    ]
+    assert "Dune" not in json.dumps(harness.audit_repository.events[1].payload, ensure_ascii=False)
+
+
+async def test_first_model_request_hides_denied_human_only_and_refusal_tools() -> None:
+    script = ScriptedModel([])
+    harness = RunnerHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentOutcome)
+    assert isinstance(result.output, NotesReport)
+    assert script.seen_tools == [{"read_tool", "write_tool"}]
