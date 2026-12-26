@@ -173,7 +173,7 @@ CREATE TABLE audit_events (
   occurred_at timestamptz NOT NULL DEFAULT now(),
   run_id uuid,
   task_id text,
-  event_type text NOT NULL,                    -- run.created, policy.denied, hitl.requested, ledger.claimed, … 
+  event_type text NOT NULL,                    -- run.created, policy.denied, hitl.requested, ledger.claimed, …
   actor text NOT NULL,                         -- user | runtime | model | tool name
   tool_name text,
   hitl_request_id uuid,
