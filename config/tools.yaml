@@ -1,0 +1,25 @@
+# Tool registry: deny by default.
+# Only tools listed here with policy "allow" are exposed to the model;
+# everything else published by an MCP Server stays hidden and uncallable.
+
+servers:
+  - id: filesystem
+    tools:
+      - name: list_directory
+        risk_tier: read_only
+        policy: allow
+      - name: directory_tree
+        risk_tier: read_only
+        policy: allow
+      - name: search_files
+        risk_tier: read_only
+        policy: allow
+      - name: read_text_file
+        risk_tier: read_only
+        policy: allow
+      - name: read_multiple_files
+        risk_tier: read_only
+        policy: allow
+      - name: get_file_info
+        risk_tier: read_only
+        policy: allow
