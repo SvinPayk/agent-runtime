@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import RunNotFoundError
 from agent_runtime.application.ports import Clock, IdGenerator, RunRepository
 from agent_runtime.domain.runs import (
@@ -24,10 +25,17 @@ class SubmitResult:
 class RunService:
     """Application service for creating and reading Runs."""
 
-    def __init__(self, repository: RunRepository, clock: Clock, ids: IdGenerator) -> None:
+    def __init__(
+        self,
+        repository: RunRepository,
+        clock: Clock,
+        ids: IdGenerator,
+        audit: AuditService,
+    ) -> None:
         self._repository = repository
         self._clock = clock
         self._ids = ids
+        self._audit = audit
 
     async def submit(self, *, task: str, idempotency_key: str) -> SubmitResult:
         """Validate a Task and create a queued Run, or return the existing Run for the key."""
@@ -40,6 +48,8 @@ class RunService:
             created_at=self._clock.now(),
         )
         run, created = await self._repository.create_if_absent(draft)
+        if created:
+            await self._audit.record_run_created(run)
         return SubmitResult(run=run, created=created)
 
     async def get(self, run_id: RunId) -> Run:

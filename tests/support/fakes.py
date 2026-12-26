@@ -3,7 +3,14 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from agent_runtime.application.errors import RunStateConflictError
+from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
+from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
+from agent_runtime.domain.hitl import (
+    HitlDraft,
+    HitlRequest,
+    HitlRequestId,
+    HitlStatus,
+)
 from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -90,6 +97,29 @@ class InMemoryRunRepository:
         self.runs_by_id[claimed.id] = claimed
         return claimed
 
+    async def pause_for_hitl(
+        self,
+        run_id: RunId,
+        *,
+        conversation: JsonValue,
+        message_history: JsonValue,
+        usage: RunUsage,
+        updated_at: datetime,
+    ) -> None:
+        current = self._require_running(run_id)
+        require_transition(current.status, RunStatus.WAITING_HITL)
+        self.runs_by_id[run_id] = replace(
+            current,
+            status=RunStatus.WAITING_HITL,
+            output=None,
+            error=None,
+            message_history=message_history,
+            conversation=conversation,
+            usage=usage,
+            updated_at=updated_at,
+            finished_at=None,
+        )
+
     async def complete(
         self,
         run_id: RunId,
@@ -148,6 +178,72 @@ class InMemoryRunRepository:
         return current
 
 
+class InMemoryAuditRepository:
+    """Append-only in-memory AuditRepository fake."""
+
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def append(self, draft: AuditEventDraft) -> AuditEvent:
+        event = AuditEvent(
+            id=len(self.events) + 1,
+            occurred_at=draft.occurred_at,
+            run_id=draft.run_id,
+            task_id=draft.task_id,
+            event_type=draft.event_type,
+            actor=draft.actor,
+            tool_name=draft.tool_name,
+            hitl_request_id=draft.hitl_request_id,
+            payload=dict(draft.payload),
+        )
+        self.events.append(event)
+        return event
+
+    async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:
+        return [event for event in self.events if event.run_id == run_id]
+
+
+class InMemoryHitlRepository:
+    """In-memory HitlRepository fake preserving the (run, kind, tool_call_id) uniqueness."""
+
+    def __init__(self) -> None:
+        self.requests: dict[str, HitlRequest] = {}
+
+    async def create_if_absent(self, draft: HitlDraft) -> tuple[HitlRequest, bool]:
+        for existing in self.requests.values():
+            if (
+                existing.run_id == draft.run_id
+                and existing.kind is draft.kind
+                and existing.tool_call_id == draft.tool_call_id
+            ):
+                return existing, False
+        request = HitlRequest(
+            id=draft.id,
+            run_id=draft.run_id,
+            kind=draft.kind,
+            tool_call_id=draft.tool_call_id,
+            tool_name=draft.tool_name,
+            payload=dict(draft.payload),
+            status=HitlStatus.PENDING,
+            response=None,
+            decided_by=None,
+            expires_at=draft.expires_at,
+            created_at=draft.created_at,
+            resolved_at=None,
+        )
+        existing_same_id = self.requests.get(draft.id)
+        if existing_same_id is not None:
+            raise HitlStateConflictError(f"HITL request {draft.id} already exists")
+        self.requests[draft.id] = request
+        return request, True
+
+    async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
+        return sorted(
+            (request for request in self.requests.values() if request.status is status),
+            key=lambda request: (request.created_at, request.id),
+        )
+
+
 def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunDraft:
     """Build a RunDraft for repository fakes in worker tests."""
     spec = parse_task(task=task, idempotency_key=key)
@@ -158,3 +254,14 @@ def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunD
         budget=RunBudget(),
         created_at=clock.now(),
     )
+
+
+__all__ = [
+    "FakeClock",
+    "HitlRequestId",
+    "InMemoryAuditRepository",
+    "InMemoryHitlRepository",
+    "InMemoryRunRepository",
+    "SequentialIdGenerator",
+    "make_keyed_draft",
+]

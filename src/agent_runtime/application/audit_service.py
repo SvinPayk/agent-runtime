@@ -1,0 +1,163 @@
+"""AuditService: records append-only Audit events without note content or secrets."""
+
+from collections.abc import Mapping
+
+from agent_runtime.application.ports import AuditRepository, Clock
+from agent_runtime.domain.audit import (
+    ACTOR_RUNTIME,
+    ACTOR_USER,
+    AuditEvent,
+    AuditEventDraft,
+    AuditEventType,
+)
+from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
+from agent_runtime.domain.json import sanitize_json_object
+from agent_runtime.domain.runs import Run, RunId
+from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
+
+
+class AuditService:
+    """Application service that stamps and appends Audit events."""
+
+    def __init__(self, repository: AuditRepository, clock: Clock) -> None:
+        self._repository = repository
+        self._clock = clock
+
+    async def record_event(
+        self,
+        *,
+        event_type: str,
+        actor: str,
+        run_id: RunId | None = None,
+        task_id: str | None = None,
+        tool_name: str | None = None,
+        hitl_request_id: HitlRequestId | None = None,
+        payload: Mapping[str, object] | None = None,
+    ) -> AuditEvent:
+        """Append one NUL-sanitized Audit event stamped with the current time."""
+        draft = AuditEventDraft(
+            occurred_at=self._clock.now(),
+            run_id=run_id,
+            task_id=task_id,
+            event_type=event_type,
+            actor=actor,
+            tool_name=tool_name,
+            hitl_request_id=hitl_request_id,
+            payload=sanitize_json_object(payload or {}),
+        )
+        return await self._repository.append(draft)
+
+    async def record_run_created(self, run: Run) -> AuditEvent:
+        """Record that a client created a new Run."""
+        return await self.record_event(
+            event_type=AuditEventType.RUN_CREATED,
+            actor=ACTOR_USER,
+            run_id=run.id,
+            task_id=str(run.idempotency_key),
+            payload={"status": run.status.value},
+        )
+
+    async def record_policy_denied(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        evaluation: PolicyEvaluation,
+        reason: str,
+    ) -> AuditEvent:
+        """Record that ToolGate refused a Tool call without executing it."""
+        return await self.record_event(
+            event_type=AuditEventType.POLICY_DENIED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=evaluation.tool_name,
+            payload={
+                "decision": evaluation.decision.value,
+                "reason": reason,
+                "risk_tier": _risk_tier_value(evaluation.risk_tier),
+            },
+        )
+
+    async def record_policy_approval_required(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        evaluation: PolicyEvaluation,
+        tool_call_id: str,
+        hitl_request_id: HitlRequestId,
+    ) -> AuditEvent:
+        """Record that Policy requires human Approval for a deferred Tool call."""
+        spec = evaluation.spec
+        return await self.record_event(
+            event_type=AuditEventType.POLICY_APPROVAL_REQUIRED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=evaluation.tool_name,
+            hitl_request_id=hitl_request_id,
+            payload={
+                "decision": evaluation.decision.value,
+                "reason": evaluation.reason,
+                "risk_tier": _risk_tier_value(evaluation.risk_tier),
+                "policy": (
+                    evaluation.policy.value
+                    if evaluation.policy is not None
+                    else PolicyDecision.REQUIRE_APPROVAL.value
+                ),
+                "verifier": spec.verifier if spec is not None else None,
+                "tool_call_id": tool_call_id,
+            },
+        )
+
+    async def record_hitl_requested(
+        self, *, run_id: RunId, task_id: str, request: HitlRequest
+    ) -> AuditEvent:
+        """Record that a pending HITL request was created for a Run."""
+        return await self.record_event(
+            event_type=AuditEventType.HITL_REQUESTED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=request.tool_name,
+            hitl_request_id=request.id,
+            payload={
+                "kind": request.kind.value,
+                "status": request.status.value,
+                "tool_name": request.tool_name,
+                "tool_call_id": request.tool_call_id,
+                "expires_at": (
+                    request.expires_at.isoformat() if request.expires_at is not None else None
+                ),
+            },
+        )
+
+    async def record_tool_called(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        risk_tier: RiskTier | None,
+    ) -> AuditEvent:
+        """Record that an allowed Tool was actually invoked through ToolGate."""
+        return await self.record_event(
+            event_type=AuditEventType.TOOL_CALLED,
+            actor=tool_name,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            payload={
+                "decision": PolicyDecision.ALLOW.value,
+                "risk_tier": _risk_tier_value(risk_tier),
+            },
+        )
+
+    async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:
+        """Return the ordered audit chain of a Run."""
+        return await self._repository.list_for_run(run_id)
+
+
+def _risk_tier_value(risk_tier: RiskTier | None) -> str | None:
+    return risk_tier.value if risk_tier is not None else None

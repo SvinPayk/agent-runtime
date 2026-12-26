@@ -10,10 +10,16 @@ from tests.support.fakes import (
 )
 
 from agent_runtime.application.errors import AgentExecutionError
-from agent_runtime.application.ports import AgentOutcome, AgentTask
+from agent_runtime.application.ports import (
+    AgentOutcome,
+    AgentPausedOutcome,
+    AgentResult,
+    AgentTask,
+    DeferredApproval,
+)
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.domain.reports import NotesReport
-from agent_runtime.domain.runs import RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, RunStatus, RunUsage
 
 VALID_REPORT = NotesReport.model_validate(
     {
@@ -31,7 +37,7 @@ class ScriptedRunner:
     def __init__(
         self,
         *,
-        outcome: AgentOutcome | None = None,
+        outcome: AgentResult | None = None,
         error: Exception | None = None,
         block: asyncio.Event | None = None,
     ) -> None:
@@ -41,7 +47,7 @@ class ScriptedRunner:
         self.tasks: list[AgentTask] = []
         self.started = asyncio.Event()
 
-    async def run(self, task: AgentTask) -> AgentOutcome:
+    async def run(self, task: AgentTask) -> AgentResult:
         self.tasks.append(task)
         self.started.set()
         if self.block is not None:
@@ -135,6 +141,43 @@ async def test_unexpected_runner_exception_marks_failed_without_leaking_details(
     assert failed.error is not None
     assert failed.error.code == "internal_error"
     assert "super-secret-value" not in failed.error.message
+
+
+async def test_paused_outcome_moves_run_to_waiting_hitl_and_persists_conversation() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "pause-key")
+    conversation: JsonValue = {"messages": [], "deferred_tool_requests": {"approvals": []}}
+    paused = AgentPausedOutcome(
+        approvals=(
+            DeferredApproval(
+                tool_call_id="call_write_1",
+                tool_name="create_entities",
+                args={"entities": [{"name": "Dune"}]},
+            ),
+        ),
+        message_history=[{"role": "user", "content": "save Dune"}],
+        conversation=conversation,
+        usage=RunUsage(steps=1, input_tokens=100, output_tokens=20),
+    )
+    runner = ScriptedRunner(outcome=paused)
+    worker = RunWorker(repository, runner, clock)
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    waiting = repository.runs_by_id[run_id]
+    assert waiting.status is RunStatus.WAITING_HITL
+    assert waiting.output is None
+    assert waiting.error is None
+    assert waiting.finished_at is None
+    assert waiting.conversation == conversation
+    assert waiting.message_history == [{"role": "user", "content": "save Dune"}]
+    assert waiting.usage.steps == 1
+    assert waiting.usage.input_tokens == 100
+    assert waiting.usage.output_tokens == 20
+    assert waiting.usage.started_at is not None
+    assert waiting.finished_at is None
 
 
 async def test_process_next_returns_false_when_queue_is_empty() -> None:

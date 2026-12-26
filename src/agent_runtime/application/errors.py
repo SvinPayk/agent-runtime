@@ -26,3 +26,12 @@ class AgentExecutionError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class PolicyViolationError(RuntimeError):
+    """Raised when runtime code asks for an action Policy does not allow."""
+
+    def __init__(self, *, tool_name: str, decision: str) -> None:
+        super().__init__(f"Tool {tool_name!r} has policy decision {decision!r}")
+        self.tool_name = tool_name
+        self.decision = decision

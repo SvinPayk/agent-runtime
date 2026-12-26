@@ -6,7 +6,13 @@ from dataclasses import replace
 from datetime import datetime
 
 from agent_runtime.application.errors import AgentExecutionError
-from agent_runtime.application.ports import AgentRunner, AgentTask, Clock, RunRepository
+from agent_runtime.application.ports import (
+    AgentPausedOutcome,
+    AgentRunner,
+    AgentTask,
+    Clock,
+    RunRepository,
+)
 from agent_runtime.domain.runs import Run, RunError, RunUsage
 
 logger = logging.getLogger(__name__)
@@ -62,6 +68,16 @@ class RunWorker:
                     message=f"Unexpected runtime error: {type(exc).__name__}",
                 ),
                 started_at=started_at,
+            )
+            return True
+
+        if isinstance(outcome, AgentPausedOutcome):
+            await self._repository.pause_for_hitl(
+                run.id,
+                conversation=outcome.conversation,
+                message_history=outcome.message_history,
+                usage=replace(outcome.usage, started_at=started_at),
+                updated_at=self._clock.now(),
             )
             return True
 

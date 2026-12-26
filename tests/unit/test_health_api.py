@@ -2,9 +2,17 @@
 
 import httpx
 from fastapi import FastAPI
-from tests.support.fakes import FakeClock, InMemoryRunRepository, SequentialIdGenerator
+from tests.support.fakes import (
+    FakeClock,
+    InMemoryAuditRepository,
+    InMemoryHitlRepository,
+    InMemoryRunRepository,
+    SequentialIdGenerator,
+)
 
 from agent_runtime.api.app import build_app
+from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
 
 
@@ -22,8 +30,16 @@ class RecordingProbe:
 
 def _app(probe: RecordingProbe) -> FastAPI:
     clock = FakeClock()
-    service = RunService(InMemoryRunRepository(clock), clock, SequentialIdGenerator())
-    return build_app(probe=probe, run_service=service)
+    ids = SequentialIdGenerator()
+    audit_service = AuditService(InMemoryAuditRepository(), clock)
+    hitl_service = HitlService(InMemoryHitlRepository(), clock, ids)
+    service = RunService(InMemoryRunRepository(clock), clock, ids, audit_service)
+    return build_app(
+        probe=probe,
+        run_service=service,
+        audit_service=audit_service,
+        hitl_service=hitl_service,
+    )
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:

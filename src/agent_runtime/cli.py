@@ -102,6 +102,45 @@ def status(
     typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
 
 
+@app.command()
+def audit(
+    run_id: Annotated[str, typer.Argument(help="Run id returned by `runtime run`.")],
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Fetch the ordered Audit chain of a Run via GET /runs/{run_id}/audit."""
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.get(f"/runs/{run_id}/audit")
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("fetch audit chain", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
+@app.command()
+def inbox(base_url: UrlOption = DEFAULT_BASE_URL) -> None:
+    """List pending HITL requests via GET /hitl?status=pending."""
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.get("/hitl", params={"status": "pending"})
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("fetch HITL inbox", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     """Console script entry point."""
     app()

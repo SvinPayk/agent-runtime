@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
+from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
 from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -42,7 +44,7 @@ class Clock(Protocol):
 
 
 class IdGenerator(Protocol):
-    """Generator of unique identifiers for Runs."""
+    """Generator of unique identifiers for Runs and HITL requests."""
 
     def new_id(self) -> str:
         """Return a new unique identifier."""
@@ -68,10 +70,32 @@ class AgentOutcome:
     usage: RunUsage
 
 
-class AgentRunner(Protocol):
-    """Executes the agent loop for one Run and returns a validated NotesReport."""
+@dataclass(frozen=True, slots=True)
+class DeferredApproval:
+    """One write Tool call deferred by Pydantic AI for human Approval."""
 
-    async def run(self, task: AgentTask) -> AgentOutcome:
+    tool_call_id: str
+    tool_name: str
+    args: JsonValue
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPausedOutcome:
+    """Paused result of the agent run awaiting human Approval decisions."""
+
+    approvals: tuple[DeferredApproval, ...]
+    message_history: JsonValue
+    conversation: JsonValue
+    usage: RunUsage
+
+
+type AgentResult = AgentOutcome | AgentPausedOutcome
+
+
+class AgentRunner(Protocol):
+    """Executes the agent loop for one Run and returns a report or a HITL pause."""
+
+    async def run(self, task: AgentTask) -> AgentResult:
         """Run the agent; raise AgentExecutionError for confirmed failures."""
         ...
 
@@ -89,6 +113,18 @@ class RunRepository(Protocol):
 
     async def claim_next_queued(self) -> Run | None:
         """Atomically move the oldest queued Run to running and return it."""
+        ...
+
+    async def pause_for_hitl(
+        self,
+        run_id: RunId,
+        *,
+        conversation: JsonValue,
+        message_history: JsonValue,
+        usage: RunUsage,
+        updated_at: datetime,
+    ) -> None:
+        """Move a running Run to waiting_hitl with its deferred conversation."""
         ...
 
     async def complete(
@@ -117,4 +153,28 @@ class RunRepository(Protocol):
 
     async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:
         """Return a running Run to the queue (graceful worker shutdown)."""
+        ...
+
+
+class AuditRepository(Protocol):
+    """Append-only persistence port for Audit events."""
+
+    async def append(self, draft: AuditEventDraft) -> AuditEvent:
+        """Append one Audit event and return the stored row."""
+        ...
+
+    async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:
+        """Return the audit chain of a Run ordered by append order."""
+        ...
+
+
+class HitlRepository(Protocol):
+    """Persistence port for durable HITL requests."""
+
+    async def create_if_absent(self, draft: HitlDraft) -> tuple[HitlRequest, bool]:
+        """Insert a pending HITL request unless (run, kind, tool_call_id) exists."""
+        ...
+
+    async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
+        """Return HITL requests with the given status, oldest first."""
         ...
