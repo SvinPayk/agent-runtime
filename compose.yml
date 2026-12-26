@@ -1,5 +1,6 @@
 # Single root compose file; services start only through slice profiles:
 #   docker compose --profile s0 up -d --wait
+#   docker compose --profile s1 up -d --wait
 
 services:
   postgres:
@@ -27,6 +28,37 @@ services:
       retries: 12
       start_period: 5s
 
+  mcp-filesystem:
+    build:
+      context: ./resources/mcp-filesystem
+      dockerfile: Dockerfile
+    profiles: ["s1", "s2", "s3", "s4", "s5"]
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3001"
+    volumes:
+      # Demo notes are mounted read-only; the server also runs with --read-only.
+      - ./notes:/data:ro
+    # Internal Streamable HTTP endpoint only; never published to the host.
+    expose:
+      - "3001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 5s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/mcp',{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'healthcheck',version:'0'}}})}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   agent-runtime:
     build:
       # Context is the repository root because the application code lives there.
@@ -42,7 +74,11 @@ services:
       READINESS_TIMEOUT_S: "${READINESS_TIMEOUT_S:-2}"
       LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
       LLM_API_KEY: "${LLM_API_KEY:-}"
-      LLM_MODEL: "${LLM_MODEL:-deepseek-chat}"
+      LLM_MODEL: "${LLM_MODEL:-deepseek-flash}"
+      MCP_FILESYSTEM_URL: "${MCP_FILESYSTEM_URL:-http://mcp-filesystem:3001/mcp}"
+      TOOLS_CONFIG_PATH: "${TOOLS_CONFIG_PATH:-config/tools.yaml}"
+      WORKER_POLL_INTERVAL_S: "${WORKER_POLL_INTERVAL_S:-0.25}"
+      PYDANTIC_AI_NO_BANNER: "1"
       LANGFUSE_TRACING_ENABLED: "${LANGFUSE_TRACING_ENABLED:-false}"
       LANGFUSE_HOST: "${LANGFUSE_HOST:-}"
       LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
@@ -53,6 +89,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      mcp-filesystem:
+        # Optional so the s0 profile still starts without the s1 MCP Server.
+        condition: service_healthy
+        required: false
     cap_drop:
       - ALL
     security_opt:
