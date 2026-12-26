@@ -2,13 +2,24 @@
 
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Literal
+from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
 
 from agent_runtime import __version__
-from agent_runtime.api.schemas import HealthResponse, ReadinessResponse
+from agent_runtime.api.schemas import (
+    HealthResponse,
+    ReadinessResponse,
+    RunResponse,
+    SubmitRunRequest,
+    SubmitRunResponse,
+)
+from agent_runtime.application.errors import RunNotFoundError
 from agent_runtime.application.ports import ReadinessProbe
+from agent_runtime.application.run_service import RunService
+from agent_runtime.domain.runs import InvalidTaskError, RunId
 
 type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -18,7 +29,11 @@ async def _empty_lifespan(_: FastAPI) -> AsyncGenerator[None]:
     yield
 
 
-def build_app(probe: ReadinessProbe, lifespan: Lifespan | None = None) -> FastAPI:
+def build_app(
+    probe: ReadinessProbe,
+    run_service: RunService,
+    lifespan: Lifespan | None = None,
+) -> FastAPI:
     """Build the HTTP application from its application-layer dependencies."""
     app = FastAPI(
         title="Agent Runtime",
@@ -38,12 +53,49 @@ def build_app(probe: ReadinessProbe, lifespan: Lifespan | None = None) -> FastAP
         tags=["health"],
     )
     async def ready() -> JSONResponse:
-        """Readiness: runtime dependencies (database) are reachable."""
-        database_ok = await probe.check()
-        if database_ok:
-            body = ReadinessResponse(status="ready", checks={"database": "ok"})
-            return JSONResponse(status_code=200, content=body.model_dump())
-        body = ReadinessResponse(status="not_ready", checks={"database": "unavailable"})
-        return JSONResponse(status_code=503, content=body.model_dump())
+        """Readiness: runtime dependencies (database and MCP) are reachable."""
+        results = await probe.check()
+        checks: dict[str, Literal["ok", "unavailable"]] = {
+            name: "ok" if ok else "unavailable" for name, ok in results.items()
+        }
+        is_ready = bool(results) and all(results.values())
+        body = ReadinessResponse(
+            status="ready" if is_ready else "not_ready",
+            checks=checks,
+        )
+        return JSONResponse(status_code=200 if is_ready else 503, content=body.model_dump())
+
+    @app.post(
+        "/runs",
+        status_code=202,
+        response_model=SubmitRunResponse,
+        responses={200: {"model": SubmitRunResponse}},
+        tags=["runs"],
+    )
+    async def submit_run(payload: SubmitRunRequest, response: Response) -> SubmitRunResponse:
+        """Submit a Task; 202 creates a queued Run, 200 replays the existing Run."""
+        try:
+            result = await run_service.submit(
+                task=payload.task, idempotency_key=payload.idempotency_key
+            )
+        except InvalidTaskError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not result.created:
+            response.status_code = 200
+        return SubmitRunResponse(run_id=str(result.run.id), status=result.run.status)
+
+    @app.get(
+        "/runs/{run_id}",
+        response_model=RunResponse,
+        responses={404: {"description": "Run not found"}},
+        tags=["runs"],
+    )
+    async def get_run(run_id: UUID) -> RunResponse:
+        """Return Run status, typed output, usage and error."""
+        try:
+            run = await run_service.get(RunId(str(run_id)))
+        except RunNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        return RunResponse.from_run(run)
 
     return app

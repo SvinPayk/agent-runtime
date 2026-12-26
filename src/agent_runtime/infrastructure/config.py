@@ -20,7 +20,11 @@ class Settings(BaseSettings):
 
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: SecretStr = SecretStr("")
-    llm_model: str = "deepseek-chat"
+    llm_model: str = "deepseek-flash"
+
+    mcp_filesystem_url: str = "http://mcp-filesystem:3001/mcp"
+    tools_config_path: Path = Path("config/tools.yaml")
+    worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
 
     langfuse_tracing_enabled: bool = False
     langfuse_host: str = ""

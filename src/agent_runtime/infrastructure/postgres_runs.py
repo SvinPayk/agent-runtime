@@ -1,0 +1,333 @@
+"""Postgres RunRepository adapter using SQLAlchemy Core over the Alembic-managed schema."""
+
+from collections.abc import Mapping
+from datetime import datetime
+from typing import cast
+from uuid import UUID
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    MetaData,
+    Table,
+    Text,
+    func,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from agent_runtime.application.errors import RunStateConflictError
+from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.runs import (
+    IdempotencyKey,
+    JsonValue,
+    Run,
+    RunBudget,
+    RunDraft,
+    RunError,
+    RunId,
+    RunStatus,
+    RunUsage,
+)
+from agent_runtime.infrastructure.json_codec import as_json_value
+
+metadata = MetaData()
+
+runs_table = Table(
+    "runs",
+    metadata,
+    Column("id", PgUUID(as_uuid=True), primary_key=True),
+    Column("task_id", Text, nullable=False),
+    Column("input", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("output", JSONB(astext_type=Text()), nullable=True),
+    Column("error", JSONB(astext_type=Text()), nullable=True),
+    Column("message_history", JSONB(astext_type=Text()), nullable=False),
+    Column("budget", JSONB(astext_type=Text()), nullable=False),
+    Column("usage", JSONB(astext_type=Text()), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+)
+
+_DEFAULT_MAX_STEPS = RunBudget().max_steps
+
+
+def _require_str(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"runs.{field} must be a string")
+    return value
+
+
+def _require_datetime(value: object, field: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"runs.{field} must be a timestamp")
+    return value
+
+
+def _optional_datetime(value: object, field: str) -> datetime | None:
+    if value is None:
+        return None
+    return _require_datetime(value, field)
+
+
+def _parse_budget(value: object) -> RunBudget:
+    if not isinstance(value, Mapping):
+        return RunBudget()
+    budget = cast(Mapping[str, object], value)
+    max_steps_raw = budget.get("max_steps")
+    max_tokens_raw = budget.get("max_tokens")
+    wall_clock_raw = budget.get("max_wall_clock_s")
+    return RunBudget(
+        max_steps=max_steps_raw if isinstance(max_steps_raw, int) else _DEFAULT_MAX_STEPS,
+        max_tokens=max_tokens_raw if isinstance(max_tokens_raw, int) else None,
+        max_wall_clock_s=float(wall_clock_raw)
+        if isinstance(wall_clock_raw, (int, float))
+        else None,
+    )
+
+
+def _parse_usage(value: object) -> RunUsage:
+    if not isinstance(value, Mapping):
+        return RunUsage()
+    usage = cast(Mapping[str, object], value)
+    steps = usage.get("steps")
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    started_at_raw = usage.get("started_at")
+    started_at: datetime | None = None
+    if isinstance(started_at_raw, str):
+        started_at = datetime.fromisoformat(started_at_raw)
+    return RunUsage(
+        steps=steps if isinstance(steps, int) else 0,
+        input_tokens=input_tokens if isinstance(input_tokens, int) else 0,
+        output_tokens=output_tokens if isinstance(output_tokens, int) else 0,
+        started_at=started_at,
+    )
+
+
+def _parse_error(value: object) -> RunError | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("runs.error must be a JSON object")
+    error = cast(Mapping[str, object], value)
+    return RunError(
+        code=_require_str(error.get("code"), "error.code"),
+        message=_require_str(error.get("message"), "error.message"),
+    )
+
+
+def _serialize_budget(budget: RunBudget) -> dict[str, JsonValue]:
+    return {
+        "max_steps": budget.max_steps,
+        "max_tokens": budget.max_tokens,
+        "max_wall_clock_s": budget.max_wall_clock_s,
+    }
+
+
+def _serialize_usage(usage: RunUsage) -> dict[str, JsonValue]:
+    return {
+        "steps": usage.steps,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "started_at": usage.started_at.isoformat() if usage.started_at is not None else None,
+    }
+
+
+def _serialize_output(output: NotesReport) -> JsonValue:
+    return as_json_value(output.model_dump(mode="json"))
+
+
+def _serialize_error(error: RunError) -> dict[str, JsonValue]:
+    return {"code": error.code, "message": error.message}
+
+
+def _require_run_id(value: object) -> RunId:
+    if isinstance(value, UUID):
+        return RunId(str(value))
+    return RunId(_require_str(value, "id"))
+
+
+def _row_to_run(values: RowMapping) -> Run:
+    output_raw = values["output"]
+    output = NotesReport.model_validate(output_raw) if output_raw is not None else None
+    return Run(
+        id=_require_run_id(values["id"]),
+        idempotency_key=IdempotencyKey(_require_str(values["task_id"], "task_id")),
+        input=_require_str(values["input"], "input"),
+        status=RunStatus(_require_str(values["status"], "status")),
+        output=output,
+        error=_parse_error(values["error"]),
+        message_history=as_json_value(values["message_history"]),
+        budget=_parse_budget(values["budget"]),
+        usage=_parse_usage(values["usage"]),
+        created_at=_require_datetime(values["created_at"], "created_at"),
+        updated_at=_require_datetime(values["updated_at"], "updated_at"),
+        finished_at=_optional_datetime(values["finished_at"], "finished_at"),
+    )
+
+
+def _uuid(run_id: RunId) -> UUID:
+    return UUID(str(run_id))
+
+
+class PostgresRunRepository:
+    """RunRepository adapter backed by the `runs` table."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+
+    async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
+        """Insert a queued Run, or select the existing Run with the same idempotency key."""
+        insert_stmt = (
+            pg_insert(runs_table)
+            .values(
+                id=_uuid(draft.id),
+                task_id=str(draft.idempotency_key),
+                input=draft.input,
+                status=RunStatus.QUEUED.value,
+                output=None,
+                error=None,
+                message_history=[],
+                budget=_serialize_budget(draft.budget),
+                usage=_serialize_usage(RunUsage()),
+                created_at=draft.created_at,
+                updated_at=draft.created_at,
+                finished_at=None,
+            )
+            .on_conflict_do_nothing(index_elements=[runs_table.c.task_id])
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            inserted = (await connection.execute(insert_stmt)).mappings().first()
+            if inserted is not None:
+                return _row_to_run(inserted), True
+            existing_stmt = select(runs_table).where(
+                runs_table.c.task_id == str(draft.idempotency_key)
+            )
+            existing = (await connection.execute(existing_stmt)).mappings().one_or_none()
+            if existing is None:
+                raise RunStateConflictError("idempotency conflict resolved to no existing Run")
+            return _row_to_run(existing), False
+
+    async def get(self, run_id: RunId) -> Run | None:
+        """Fetch a Run by id."""
+        stmt = select(runs_table).where(runs_table.c.id == _uuid(run_id))
+        async with self._engine.connect() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
+    async def claim_next_queued(self) -> Run | None:
+        """Atomically claim the oldest queued Run and mark it running."""
+        next_queued = (
+            select(runs_table.c.id)
+            .where(runs_table.c.status == RunStatus.QUEUED.value)
+            .order_by(runs_table.c.created_at, runs_table.c.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        stmt = (
+            update(runs_table)
+            .where(runs_table.c.id == next_queued)
+            .values(status=RunStatus.RUNNING.value, updated_at=func.now())
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
+    async def complete(
+        self,
+        run_id: RunId,
+        *,
+        output: NotesReport,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+    ) -> None:
+        """Persist a completed Run with typed output, message history and usage."""
+        await self._finish(
+            run_id,
+            status=RunStatus.COMPLETED,
+            output=_serialize_output(output),
+            error=None,
+            message_history=message_history,
+            usage=usage,
+            finished_at=finished_at,
+        )
+
+    async def fail(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+    ) -> None:
+        """Persist a failed Run with error details, message history and usage."""
+        await self._finish(
+            run_id,
+            status=RunStatus.FAILED,
+            output=None,
+            error=_serialize_error(error),
+            message_history=message_history,
+            usage=usage,
+            finished_at=finished_at,
+        )
+
+    async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:
+        """Return a running Run to queued state (graceful worker shutdown)."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(status=RunStatus.QUEUED.value, updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")
+
+    async def _finish(
+        self,
+        run_id: RunId,
+        *,
+        status: RunStatus,
+        output: JsonValue,
+        error: dict[str, JsonValue] | None,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+    ) -> None:
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(
+                status=status.value,
+                output=output,
+                error=error,
+                message_history=message_history,
+                usage=_serialize_usage(usage),
+                updated_at=finished_at,
+                finished_at=finished_at,
+            )
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")

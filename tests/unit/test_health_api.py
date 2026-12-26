@@ -2,25 +2,28 @@
 
 import httpx
 from fastapi import FastAPI
+from tests.support.fakes import FakeClock, InMemoryRunRepository, SequentialIdGenerator
 
 from agent_runtime.api.app import build_app
-from agent_runtime.application.ports import ReadinessProbe
+from agent_runtime.application.run_service import RunService
 
 
 class RecordingProbe:
-    """Readiness probe fake that records calls."""
+    """Readiness probe fake that records calls and returns fixed dependency checks."""
 
-    def __init__(self, ready: bool) -> None:
-        self.ready = ready
+    def __init__(self, checks: dict[str, bool]) -> None:
+        self.checks = checks
         self.calls = 0
 
-    async def check(self) -> bool:
+    async def check(self) -> dict[str, bool]:
         self.calls += 1
-        return self.ready
+        return dict(self.checks)
 
 
-def _as_probe(probe: RecordingProbe) -> ReadinessProbe:
-    return probe
+def _app(probe: RecordingProbe) -> FastAPI:
+    clock = FakeClock()
+    service = RunService(InMemoryRunRepository(clock), clock, SequentialIdGenerator())
+    return build_app(probe=probe, run_service=service)
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -28,9 +31,9 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=transport, base_url="http://testserver")
 
 
-async def test_health_returns_200_without_checking_database() -> None:
-    probe = RecordingProbe(ready=False)
-    app = build_app(_as_probe(probe))
+async def test_health_returns_200_without_checking_dependencies() -> None:
+    probe = RecordingProbe({"database": False, "mcp": False})
+    app = _app(probe)
 
     async with _client(app) as client:
         response = await client.get("/health")
@@ -40,25 +43,46 @@ async def test_health_returns_200_without_checking_database() -> None:
     assert probe.calls == 0
 
 
-async def test_ready_returns_200_when_database_is_available() -> None:
-    probe = RecordingProbe(ready=True)
-    app = build_app(_as_probe(probe))
+async def test_ready_returns_200_when_database_and_mcp_are_available() -> None:
+    probe = RecordingProbe({"database": True, "mcp": True})
+    app = _app(probe)
 
     async with _client(app) as client:
         response = await client.get("/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "checks": {"database": "ok"}}
+    assert response.json() == {
+        "status": "ready",
+        "checks": {"database": "ok", "mcp": "ok"},
+    }
     assert probe.calls == 1
 
 
 async def test_ready_returns_503_when_database_is_unavailable() -> None:
-    probe = RecordingProbe(ready=False)
-    app = build_app(_as_probe(probe))
+    probe = RecordingProbe({"database": False, "mcp": True})
+    app = _app(probe)
 
     async with _client(app) as client:
         response = await client.get("/ready")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "not_ready", "checks": {"database": "unavailable"}}
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {"database": "unavailable", "mcp": "ok"},
+    }
+    assert probe.calls == 1
+
+
+async def test_ready_returns_503_when_mcp_is_unavailable() -> None:
+    probe = RecordingProbe({"database": True, "mcp": False})
+    app = _app(probe)
+
+    async with _client(app) as client:
+        response = await client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {"database": "ok", "mcp": "unavailable"},
+    }
     assert probe.calls == 1
