@@ -4,12 +4,21 @@ from datetime import UTC, datetime
 
 import httpx
 from fastapi import FastAPI
-from tests.support.fakes import FakeClock, InMemoryRunRepository, SequentialIdGenerator
+from tests.support.fakes import (
+    FakeClock,
+    InMemoryAuditRepository,
+    InMemoryHitlRepository,
+    InMemoryRunRepository,
+    SequentialIdGenerator,
+)
 
 from agent_runtime.api.app import build_app
+from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
+from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.reports import NotesReport
-from agent_runtime.domain.runs import RunError, RunId, RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, RunError, RunId, RunStatus, RunUsage
 
 VALID_REPORT: dict[str, object] = {
     "summary": "Notes cover books and recipes.",
@@ -38,9 +47,18 @@ class ApiHarness:
         self.clock = FakeClock()
         self.repository = InMemoryRunRepository(self.clock)
         self.ids = SequentialIdGenerator()
-        self.run_service = RunService(self.repository, self.clock, self.ids)
+        self.audit_repository = InMemoryAuditRepository()
+        self.hitl_repository = InMemoryHitlRepository()
+        self.audit_service = AuditService(self.audit_repository, self.clock)
+        self.hitl_service = HitlService(self.hitl_repository, self.clock, self.ids)
+        self.run_service = RunService(self.repository, self.clock, self.ids, self.audit_service)
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
-        self.app: FastAPI = build_app(probe=self.probe, run_service=self.run_service)
+        self.app: FastAPI = build_app(
+            probe=self.probe,
+            run_service=self.run_service,
+            audit_service=self.audit_service,
+            hitl_service=self.hitl_service,
+        )
 
     def client(self) -> httpx.AsyncClient:
         transport = httpx.ASGITransport(app=self.app)
@@ -63,6 +81,13 @@ async def test_submit_creates_queued_run_and_returns_202() -> None:
     assert stored.input == "Read notes in /data"
     assert stored.idempotency_key == "notes-run-1"
     assert stored.status is RunStatus.QUEUED
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.RUN_CREATED
+    ]
+    created_event = harness.audit_repository.events[0]
+    assert created_event.actor == "user"
+    assert created_event.run_id == stored.id
+    assert created_event.task_id == "notes-run-1"
 
 
 async def test_duplicate_idempotency_key_returns_200_same_run_without_duplicate() -> None:
@@ -83,6 +108,9 @@ async def test_duplicate_idempotency_key_returns_200_same_run_without_duplicate(
     assert len(harness.repository.runs_by_id) == 1
     stored = harness.repository.runs_by_id[RunId(first.json()["run_id"])]
     assert stored.input == "Read notes"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.RUN_CREATED
+    ]
 
 
 async def test_duplicate_key_after_completion_returns_current_status() -> None:
@@ -234,3 +262,94 @@ async def test_ready_returns_503_when_mcp_or_database_is_unavailable() -> None:
 
     async with ApiHarness().client() as client:
         assert (await client.get("/health")).json() == {"status": "ok"}
+
+
+async def test_audit_endpoint_returns_ordered_chain_and_404_for_unknown_run() -> None:
+    harness = ApiHarness()
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "audit-key"}
+        )
+        run_id = created.json()["run_id"]
+        await harness.audit_service.record_event(
+            event_type="policy.denied",
+            actor="runtime",
+            run_id=RunId(run_id),
+            task_id="audit-key",
+            tool_name="delete_entities",
+            payload={"reason": "unknown_tool", "decision": "deny", "risk_tier": None},
+        )
+        response = await client.get(f"/runs/{run_id}/audit")
+        unknown = await client.get("/runs/00000000-0000-4000-8000-999999999999/audit")
+        malformed = await client.get("/runs/not-a-uuid/audit")
+
+    assert response.status_code == 200
+    events = response.json()
+    assert [event["event_type"] for event in events] == ["run.created", "policy.denied"]
+    assert [event["id"] for event in events] == sorted(event["id"] for event in events)
+    assert events[0]["actor"] == "user"
+    assert events[1]["tool_name"] == "delete_entities"
+    assert events[1]["payload"] == {
+        "reason": "unknown_tool",
+        "decision": "deny",
+        "risk_tier": None,
+    }
+    assert set(events[1]) == {
+        "id",
+        "occurred_at",
+        "run_id",
+        "task_id",
+        "event_type",
+        "actor",
+        "tool_name",
+        "hitl_request_id",
+        "payload",
+    }
+    assert unknown.status_code == 404
+    assert malformed.status_code == 422
+
+
+async def test_hitl_endpoint_returns_pending_queue_and_rejects_unknown_status() -> None:
+    harness = ApiHarness()
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Save Dune", "idempotency_key": "hitl-key"}
+        )
+        run_id = RunId(created.json()["run_id"])
+        args: dict[str, JsonValue] = {
+            "entities": [{"name": "Dune", "entityType": "book", "observations": []}]
+        }
+        request, created = await harness.hitl_service.request_approval(
+            run_id=run_id,
+            tool_call_id="call_write_1",
+            tool_name="create_entities",
+            args=args,
+        )
+        pending = await client.get("/hitl", params={"status": "pending"})
+        default_pending = await client.get("/hitl")
+        resolved = await client.get("/hitl", params={"status": "resolved"})
+        invalid = await client.get("/hitl", params={"status": "unknown"})
+
+    assert created is True
+    assert request.id in harness.hitl_repository.requests
+    assert pending.status_code == 200
+    items = pending.json()
+    assert len(items) == 1
+    item = items[0]
+    assert item["id"] == request.id
+    assert item["run_id"] == run_id
+    assert item["kind"] == "approval"
+    assert item["status"] == "pending"
+    assert item["tool_call_id"] == "call_write_1"
+    assert item["tool_name"] == "create_entities"
+    assert item["payload"] == {
+        "args": {"entities": [{"name": "Dune", "entityType": "book", "observations": []}]}
+    }
+    assert item["response"] is None
+    assert item["decided_by"] is None
+    assert isinstance(item["expires_at"], str)
+    assert isinstance(item["created_at"], str)
+    assert item["resolved_at"] is None
+    assert default_pending.json() == items
+    assert resolved.json() == []
+    assert invalid.status_code == 422

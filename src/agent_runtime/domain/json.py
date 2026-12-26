@@ -1,0 +1,44 @@
+"""JSON boundary helpers: validate Python values as JsonValue and sanitize NUL for jsonb."""
+
+from collections.abc import Mapping
+from typing import cast
+
+from agent_runtime.domain.runs import JsonValue
+
+
+def to_json_value(value: object) -> JsonValue:
+    """Validate that a value is JSON-serializable and return it typed as JsonValue."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, list):
+        return [to_json_value(item) for item in cast(list[object], value)]
+    if isinstance(value, dict):
+        mapping: dict[str, JsonValue] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings")
+            mapping[key] = to_json_value(item)
+        return mapping
+    raise ValueError(f"value of type {type(value).__name__} is not JSON-serializable")
+
+
+def sanitize_json_value(value: JsonValue) -> JsonValue:
+    """Strip NUL characters from every string and key so jsonb accepts the value."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [sanitize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key.replace("\x00", ""): sanitize_json_value(item) for key, item in value.items()}
+    return value
+
+
+def sanitize_json_object(value: Mapping[str, object]) -> dict[str, JsonValue]:
+    """Convert a string-keyed mapping to a NUL-free JsonValue object for jsonb storage."""
+    converted = to_json_value(dict(value))
+    if not isinstance(converted, dict):
+        raise ValueError("expected a JSON object")
+    cleaned = sanitize_json_value(converted)
+    if not isinstance(cleaned, dict):
+        raise ValueError("expected a JSON object")
+    return cast(dict[str, JsonValue], cleaned)

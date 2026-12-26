@@ -1,0 +1,71 @@
+"""SQLAlchemy Core table definitions shared by the Postgres repository adapters."""
+
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    MetaData,
+    Table,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
+
+metadata = MetaData()
+
+runs_table = Table(
+    "runs",
+    metadata,
+    Column("id", PgUUID(as_uuid=True), primary_key=True),
+    Column("task_id", Text, nullable=False),
+    Column("input", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("output", JSONB(astext_type=Text()), nullable=True),
+    Column("error", JSONB(astext_type=Text()), nullable=True),
+    Column("message_history", JSONB(astext_type=Text()), nullable=False),
+    Column("conversation", JSONB(astext_type=Text()), nullable=True),
+    Column("budget", JSONB(astext_type=Text()), nullable=False),
+    Column("usage", JSONB(astext_type=Text()), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+)
+
+hitl_requests_table = Table(
+    "hitl_requests",
+    metadata,
+    Column("id", PgUUID(as_uuid=True), primary_key=True),
+    Column("run_id", PgUUID(as_uuid=True), ForeignKey("runs.id"), nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("tool_call_id", Text, nullable=True),
+    Column("tool_name", Text, nullable=True),
+    Column("payload", JSONB(astext_type=Text()), nullable=False),
+    Column("status", Text, nullable=False),
+    Column("response", JSONB(astext_type=Text()), nullable=True),
+    Column("decided_by", Text, nullable=True),
+    Column("expires_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("resolved_at", DateTime(timezone=True), nullable=True),
+    UniqueConstraint(
+        "run_id", "kind", "tool_call_id", name="hitl_requests_run_kind_tool_call_uidx"
+    ),
+)
+Index("hitl_requests_status_idx", hitl_requests_table.c.status, hitl_requests_table.c.created_at)
+
+audit_events_table = Table(
+    "audit_events",
+    metadata,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("run_id", PgUUID(as_uuid=True), nullable=True),
+    Column("task_id", Text, nullable=True),
+    Column("event_type", Text, nullable=False),
+    Column("actor", Text, nullable=False),
+    Column("tool_name", Text, nullable=True),
+    Column("hitl_request_id", PgUUID(as_uuid=True), nullable=True),
+    Column("payload", JSONB(astext_type=Text()), nullable=False),
+)
+Index("audit_events_run_id_idx", audit_events_table.c.run_id, audit_events_table.c.id)

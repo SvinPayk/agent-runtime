@@ -5,8 +5,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from agent_runtime.domain.audit import AuditEvent
+from agent_runtime.domain.hitl import HitlKind, HitlRequest, HitlStatus
 from agent_runtime.domain.reports import NotesReport
-from agent_runtime.domain.runs import Run, RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, Run, RunStatus, RunUsage
 
 
 class HealthResponse(BaseModel):
@@ -92,4 +94,70 @@ class RunResponse(BaseModel):
             created_at=run.created_at,
             updated_at=run.updated_at,
             finished_at=run.finished_at,
+        )
+
+
+class AuditEventResponse(BaseModel):
+    """One event of a Run's ordered audit chain."""
+
+    id: int
+    occurred_at: datetime
+    run_id: str | None
+    task_id: str | None
+    event_type: str
+    actor: str
+    tool_name: str | None
+    hitl_request_id: str | None
+    payload: dict[str, JsonValue]
+
+    @classmethod
+    def from_event(cls, event: AuditEvent) -> "AuditEventResponse":
+        """Map a domain Audit event to the API schema."""
+        return cls(
+            id=event.id,
+            occurred_at=event.occurred_at,
+            run_id=str(event.run_id) if event.run_id is not None else None,
+            task_id=event.task_id,
+            event_type=event.event_type,
+            actor=event.actor,
+            tool_name=event.tool_name,
+            hitl_request_id=(
+                str(event.hitl_request_id) if event.hitl_request_id is not None else None
+            ),
+            payload=event.payload,
+        )
+
+
+class HitlRequestResponse(BaseModel):
+    """One HITL request in the operator queue."""
+
+    id: str
+    run_id: str
+    kind: HitlKind
+    tool_call_id: str | None
+    tool_name: str | None
+    payload: dict[str, JsonValue]
+    status: HitlStatus
+    response: JsonValue
+    decided_by: str | None
+    expires_at: datetime | None
+    created_at: datetime
+    resolved_at: datetime | None
+
+    @classmethod
+    def from_request(cls, request: HitlRequest) -> "HitlRequestResponse":
+        """Map a domain HITL request to the API schema."""
+        return cls(
+            id=str(request.id),
+            run_id=str(request.run_id),
+            kind=request.kind,
+            tool_call_id=request.tool_call_id,
+            tool_name=request.tool_name,
+            payload=request.payload,
+            status=request.status,
+            response=request.response,
+            decided_by=request.decided_by,
+            expires_at=request.expires_at,
+            created_at=request.created_at,
+            resolved_at=request.resolved_at,
         )

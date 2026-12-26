@@ -158,6 +158,66 @@ def scripted_completion(body: JsonObject) -> JsonObject:
         return _completion_text("Here is a free-form answer instead of a NotesReport.", model)
 
     turns = _assistant_turns(body)
+    if _conversation_contains(body, "S2_WRITE_APPROVAL"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [
+                    ("call_s2_search", "search_nodes", {"query": "Dune"}),
+                    (
+                        "call_s2_create",
+                        "create_entities",
+                        {
+                            "entities": [
+                                {
+                                    "name": "S2Dune",
+                                    "entityType": "book",
+                                    "observations": ["S2 observation that must not be written"],
+                                }
+                            ]
+                        },
+                    ),
+                ],
+                model,
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    if _conversation_contains(body, "S2_READ"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [
+                    ("call_s2_graph", "read_graph", {}),
+                    ("call_s2_note", "read_text_file", {"path": "/data/books.md"}),
+                ],
+                model,
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    if _conversation_contains(body, "S2_DENIED"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [
+                    ("call_s2_delete", "delete_entities", {"entityNames": ["Dune"]}),
+                    (
+                        "call_s2_write_file",
+                        "write_file",
+                        {"path": "/data/forbidden.md", "content": "no"},
+                    ),
+                ],
+                model,
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    if _conversation_contains(body, "S2_NUL_WRITE"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [
+                    (
+                        "call_s2_nul_write",
+                        "add_observations",
+                        {"observations": [{"entityName": "Dune", "contents": ["nul\u0000byte"]}]},
+                    )
+                ],
+                model,
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+
     if turns == 0:
         return _completion_with_tool_calls(
             [

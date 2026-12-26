@@ -5,22 +5,29 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
+from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.api.app import Lifespan, build_app
-from agent_runtime.application.ports import AgentRunner
+from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ports import AgentRunner, DependencyProbe
 from agent_runtime.application.readiness import CompositeReadinessProbe
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
+from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
     build_deepseek_model,
-    build_filesystem_toolset,
 )
 from agent_runtime.infrastructure.config import Settings, load_settings
 from agent_runtime.infrastructure.database import PostgresReadinessProbe, create_database_engine
 from agent_runtime.infrastructure.mcp_readiness import McpReadinessProbe
+from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
+from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
+from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
@@ -32,32 +39,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     engine = create_database_engine(resolved)
     repository = PostgresRunRepository(engine)
+    audit_repository = PostgresAuditRepository(engine)
+    hitl_repository = PostgresHitlRepository(engine)
     clock = SystemClock()
     ids = UuidIdGenerator()
+    audit_service = AuditService(audit_repository, clock)
+    hitl_service = HitlService(hitl_repository, clock, ids)
 
     tools_config = load_tools_config(resolved.tools_config_path)
+    policy_engine = PolicyEngine(tools_config.to_registry())
+    tool_gate = ToolGate(policy=policy_engine, audit=audit_service, hitl=hitl_service)
+    toolsets: list[AbstractToolset[AgentRunDeps]] = [
+        build_gated_toolset(server_id="filesystem", url=resolved.mcp_filesystem_url, gate=tool_gate)
+    ]
+    if resolved.mcp_memory_url.strip():
+        toolsets.append(
+            build_gated_toolset(server_id="memory", url=resolved.mcp_memory_url, gate=tool_gate)
+        )
     runner: AgentRunner = PydanticAIAgentRunner(
         model=build_deepseek_model(resolved),
-        toolset=build_filesystem_toolset(resolved, tools_config),
+        toolsets=toolsets,
+        gate=tool_gate,
     )
 
-    run_service = RunService(repository=repository, clock=clock, ids=ids)
+    run_service = RunService(repository=repository, clock=clock, ids=ids, audit=audit_service)
     worker = RunWorker(
         repository=repository,
         runner=runner,
         clock=clock,
         poll_interval_s=resolved.worker_poll_interval_s,
     )
-    probe = CompositeReadinessProbe(
-        {
-            "database": PostgresReadinessProbe(
-                engine=engine, timeout_s=resolved.readiness_timeout_s
-            ),
-            "mcp": McpReadinessProbe(
-                url=resolved.mcp_filesystem_url, timeout_s=resolved.readiness_timeout_s
-            ),
-        }
-    )
+    probes: dict[str, DependencyProbe] = {
+        "database": PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s),
+        "mcp": McpReadinessProbe(
+            url=resolved.mcp_filesystem_url, timeout_s=resolved.readiness_timeout_s
+        ),
+    }
+    if resolved.mcp_memory_url.strip():
+        probes["mcp_memory"] = McpReadinessProbe(
+            url=resolved.mcp_memory_url, timeout_s=resolved.readiness_timeout_s
+        )
+    probe = CompositeReadinessProbe(probes)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -78,4 +100,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await engine.dispose()
 
     lifespan_factory: Lifespan = lifespan
-    return build_app(probe=probe, run_service=run_service, lifespan=lifespan_factory)
+    return build_app(
+        probe=probe,
+        run_service=run_service,
+        audit_service=audit_service,
+        hitl_service=hitl_service,
+        lifespan=lifespan_factory,
+    )

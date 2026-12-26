@@ -10,15 +10,20 @@ from fastapi.responses import JSONResponse
 
 from agent_runtime import __version__
 from agent_runtime.api.schemas import (
+    AuditEventResponse,
     HealthResponse,
+    HitlRequestResponse,
     ReadinessResponse,
     RunResponse,
     SubmitRunRequest,
     SubmitRunResponse,
 )
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import RunNotFoundError
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ReadinessProbe
 from agent_runtime.application.run_service import RunService
+from agent_runtime.domain.hitl import HitlStatus
 from agent_runtime.domain.runs import InvalidTaskError, RunId
 
 type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
@@ -32,6 +37,8 @@ async def _empty_lifespan(_: FastAPI) -> AsyncGenerator[None]:
 def build_app(
     probe: ReadinessProbe,
     run_service: RunService,
+    audit_service: AuditService,
+    hitl_service: HitlService,
     lifespan: Lifespan | None = None,
 ) -> FastAPI:
     """Build the HTTP application from its application-layer dependencies."""
@@ -97,5 +104,30 @@ def build_app(
         except RunNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
         return RunResponse.from_run(run)
+
+    @app.get(
+        "/runs/{run_id}/audit",
+        response_model=list[AuditEventResponse],
+        responses={404: {"description": "Run not found"}},
+        tags=["audit"],
+    )
+    async def get_run_audit(run_id: UUID) -> list[AuditEventResponse]:
+        """Return the ordered append-only Audit chain of a Run."""
+        try:
+            await run_service.get(RunId(str(run_id)))
+        except RunNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        events = await audit_service.list_for_run(RunId(str(run_id)))
+        return [AuditEventResponse.from_event(event) for event in events]
+
+    @app.get(
+        "/hitl",
+        response_model=list[HitlRequestResponse],
+        tags=["hitl"],
+    )
+    async def list_hitl(status: HitlStatus = HitlStatus.PENDING) -> list[HitlRequestResponse]:
+        """Return the operator queue of HITL requests with the requested status."""
+        requests = await hitl_service.list_by_status(status)
+        return [HitlRequestResponse.from_request(request) for request in requests]
 
     return app

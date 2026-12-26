@@ -5,23 +5,13 @@ from datetime import datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import (
-    Column,
-    DateTime,
-    MetaData,
-    Table,
-    Text,
-    func,
-    select,
-    update,
-)
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from agent_runtime.application.errors import RunStateConflictError
+from agent_runtime.domain.json import sanitize_json_value
 from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -35,25 +25,7 @@ from agent_runtime.domain.runs import (
     RunUsage,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
-
-metadata = MetaData()
-
-runs_table = Table(
-    "runs",
-    metadata,
-    Column("id", PgUUID(as_uuid=True), primary_key=True),
-    Column("task_id", Text, nullable=False),
-    Column("input", Text, nullable=False),
-    Column("status", Text, nullable=False),
-    Column("output", JSONB(astext_type=Text()), nullable=True),
-    Column("error", JSONB(astext_type=Text()), nullable=True),
-    Column("message_history", JSONB(astext_type=Text()), nullable=False),
-    Column("budget", JSONB(astext_type=Text()), nullable=False),
-    Column("usage", JSONB(astext_type=Text()), nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("updated_at", DateTime(timezone=True), nullable=False),
-    Column("finished_at", DateTime(timezone=True), nullable=True),
-)
+from agent_runtime.infrastructure.postgres_tables import runs_table
 
 _DEFAULT_MAX_STEPS = RunBudget().max_steps
 
@@ -157,6 +129,7 @@ def _require_run_id(value: object) -> RunId:
 def _row_to_run(values: RowMapping) -> Run:
     output_raw = values["output"]
     output = NotesReport.model_validate(output_raw) if output_raw is not None else None
+    conversation_raw = values["conversation"]
     return Run(
         id=_require_run_id(values["id"]),
         idempotency_key=IdempotencyKey(_require_str(values["task_id"], "task_id")),
@@ -170,6 +143,7 @@ def _row_to_run(values: RowMapping) -> Run:
         created_at=_require_datetime(values["created_at"], "created_at"),
         updated_at=_require_datetime(values["updated_at"], "updated_at"),
         finished_at=_optional_datetime(values["finished_at"], "finished_at"),
+        conversation=as_json_value(conversation_raw) if conversation_raw is not None else None,
     )
 
 
@@ -195,6 +169,7 @@ class PostgresRunRepository:
                 output=None,
                 error=None,
                 message_history=[],
+                conversation=None,
                 budget=_serialize_budget(draft.budget),
                 usage=_serialize_usage(RunUsage()),
                 created_at=draft.created_at,
@@ -242,6 +217,36 @@ class PostgresRunRepository:
         async with self._engine.begin() as connection:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
+
+    async def pause_for_hitl(
+        self,
+        run_id: RunId,
+        *,
+        conversation: JsonValue,
+        message_history: JsonValue,
+        usage: RunUsage,
+        updated_at: datetime,
+    ) -> None:
+        """Move a running Run to waiting_hitl and persist its deferred conversation."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(
+                status=RunStatus.WAITING_HITL.value,
+                conversation=sanitize_json_value(conversation),
+                message_history=sanitize_json_value(message_history),
+                usage=_serialize_usage(usage),
+                updated_at=updated_at,
+            )
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")
 
     async def complete(
         self,
@@ -320,7 +325,7 @@ class PostgresRunRepository:
                 status=status.value,
                 output=output,
                 error=error,
-                message_history=message_history,
+                message_history=sanitize_json_value(message_history),
                 usage=_serialize_usage(usage),
                 updated_at=finished_at,
                 finished_at=finished_at,

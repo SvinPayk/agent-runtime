@@ -1,6 +1,7 @@
 # Single root compose file; services start only through slice profiles:
 #   docker compose --profile s0 up -d --wait
 #   docker compose --profile s1 up -d --wait
+#   docker compose --profile s2 up -d --wait
 
 services:
   postgres:
@@ -11,6 +12,8 @@ services:
     environment:
       POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      POSTGRES_APP_USER: "${POSTGRES_APP_USER:-agent_runtime_app}"
+      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}"
       POSTGRES_DB: "${POSTGRES_DB:?set POSTGRES_DB in .env}"
     volumes:
       - pgdata:/var/lib/postgresql
@@ -59,6 +62,37 @@ services:
       retries: 12
       start_period: 10s
 
+  mcp-memory:
+    build:
+      context: ./resources/mcp-memory
+      dockerfile: Dockerfile
+    profiles: ["s2", "s3", "s4", "s5"]
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3001"
+      MEMORY_FILE_PATH: "/data/memory.jsonl"
+    volumes:
+      - memory-data:/data
+    # Internal Streamable HTTP endpoint only; never published to the host.
+    expose:
+      - "3001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 5s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/mcp',{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'healthcheck',version:'0'}}})}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   agent-runtime:
     build:
       # Context is the repository root because the application code lives there.
@@ -70,12 +104,15 @@ services:
       POSTGRES_PORT: "5432"
       POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      POSTGRES_APP_USER: "${POSTGRES_APP_USER:-agent_runtime_app}"
+      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}"
       POSTGRES_DB: "${POSTGRES_DB:?set POSTGRES_DB in .env}"
       READINESS_TIMEOUT_S: "${READINESS_TIMEOUT_S:-2}"
       LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
       LLM_API_KEY: "${LLM_API_KEY:-}"
       LLM_MODEL: "${LLM_MODEL:-deepseek-flash}"
       MCP_FILESYSTEM_URL: "${MCP_FILESYSTEM_URL:-http://mcp-filesystem:3001/mcp}"
+      MCP_MEMORY_URL: "${MCP_MEMORY_URL:-}"
       TOOLS_CONFIG_PATH: "${TOOLS_CONFIG_PATH:-config/tools.yaml}"
       WORKER_POLL_INTERVAL_S: "${WORKER_POLL_INTERVAL_S:-0.25}"
       PYDANTIC_AI_NO_BANNER: "1"
@@ -91,6 +128,10 @@ services:
         condition: service_healthy
       mcp-filesystem:
         # Optional so the s0 profile still starts without the s1 MCP Server.
+        condition: service_healthy
+        required: false
+      mcp-memory:
+        # Optional so s0/s1 profiles still start without the s2 MCP Server.
         condition: service_healthy
         required: false
     cap_drop:
@@ -114,3 +155,4 @@ services:
 
 volumes:
   pgdata:
+  memory-data:

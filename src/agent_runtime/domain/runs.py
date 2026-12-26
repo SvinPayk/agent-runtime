@@ -163,3 +163,4 @@ class Run:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    conversation: JsonValue | None = None

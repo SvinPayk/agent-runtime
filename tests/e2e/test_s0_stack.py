@@ -19,7 +19,9 @@ def test_health_returns_200() -> None:
 def test_ready_returns_200_with_database_and_mcp_checks() -> None:
     response = httpx.get(f"{BASE_URL}/ready", timeout=5.0)
     assert response.status_code == 200
-    assert response.json() == {
-        "status": "ready",
-        "checks": {"database": "ok", "mcp": "ok"},
-    }
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["checks"]["database"] == "ok"
+    assert body["checks"]["mcp"] == "ok"
+    assert all(value == "ok" for value in body["checks"].values())
+    assert set(body["checks"]) <= {"database", "mcp", "mcp_memory"}
