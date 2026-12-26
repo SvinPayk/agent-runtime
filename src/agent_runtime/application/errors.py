@@ -15,6 +15,10 @@ class RunStateConflictError(RuntimeError):
     """Raised when a repository update does not match the expected Run state."""
 
 
+class HitlStateConflictError(RuntimeError):
+    """Raised when a HITL repository update does not match the expected request state."""
+
+
 class AgentExecutionError(RuntimeError):
     """Confirmed failure of the agent run, safe to expose through the API."""
 

@@ -11,9 +11,13 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # Owner/admin credentials: used by Postgres init and Alembic migrations.
     postgres_user: str
     postgres_password: SecretStr
     postgres_db: str
+    # Restricted application role: the runtime connects with these and cannot UPDATE/DELETE audit.
+    postgres_app_user: str = "agent_runtime_app"
+    postgres_app_password: SecretStr
     postgres_host: str = "postgres"
     postgres_port: int = Field(default=5432, ge=1, le=65535)
     readiness_timeout_s: float = Field(default=2.0, gt=0.0, le=30.0)
@@ -23,6 +27,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-flash"
 
     mcp_filesystem_url: str = "http://mcp-filesystem:3001/mcp"
+    mcp_memory_url: str = ""
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
 

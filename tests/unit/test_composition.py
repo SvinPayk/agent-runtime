@@ -21,6 +21,8 @@ def _settings(postgres_port: int, mcp_port: int) -> Settings:
         postgres_port=postgres_port,
         postgres_user="agent_runtime",
         postgres_password=SecretStr("test-password"),
+        postgres_app_user="agent_runtime_app",
+        postgres_app_password=SecretStr("test-app-password"),
         postgres_db="agent_runtime",
         readiness_timeout_s=0.5,
         mcp_filesystem_url=f"http://127.0.0.1:{mcp_port}/mcp",

@@ -11,7 +11,7 @@ from agent_runtime.infrastructure.config import Settings
 
 
 def build_database_url(settings: Settings) -> URL:
-    """Build the asyncpg SQLAlchemy URL, escaping credentials safely."""
+    """Build the owner/admin SQLAlchemy URL used by Alembic migrations."""
     return URL.create(
         drivername="postgresql+asyncpg",
         username=settings.postgres_user,
@@ -22,10 +22,22 @@ def build_database_url(settings: Settings) -> URL:
     )
 
 
+def build_app_database_url(settings: Settings) -> URL:
+    """Build the restricted application role URL used by the runtime engine."""
+    return URL.create(
+        drivername="postgresql+asyncpg",
+        username=settings.postgres_app_user,
+        password=settings.postgres_app_password.get_secret_value(),
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        database=settings.postgres_db,
+    )
+
+
 def create_database_engine(settings: Settings) -> AsyncEngine:
-    """Create the application's async SQLAlchemy engine."""
+    """Create the application's async SQLAlchemy engine using the restricted role."""
     return create_async_engine(
-        build_database_url(settings),
+        build_app_database_url(settings),
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=5,
