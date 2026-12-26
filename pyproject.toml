@@ -9,7 +9,9 @@ dependencies = [
     "asyncpg>=0.32.0",
     "fastapi>=0.168.5",
     "httpx>=0.29.0",
+    "pydantic-ai-slim[mcp,openai]==2.84.0",
     "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0,<7",
     "sqlalchemy[asyncio]>=2.1.10",
     "typer>=0.30.1",
     "uvicorn>=0.58.0",
@@ -51,6 +53,7 @@ exclude = [".venv", "**/__pycache__", ".ruff_cache", ".pytest_cache"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-m 'not llm and not tracing and not e2e and not integration' --strict-markers"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -68,4 +71,5 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.8",
+    "types-pyyaml>=6.0.12.20261226",
 ]

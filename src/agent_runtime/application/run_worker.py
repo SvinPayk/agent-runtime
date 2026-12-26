@@ -1,0 +1,111 @@
+"""RunWorker: the single background worker that executes queued Runs."""
+
+import asyncio
+import logging
+from dataclasses import replace
+from datetime import datetime
+
+from agent_runtime.application.errors import AgentExecutionError
+from agent_runtime.application.ports import AgentRunner, AgentTask, Clock, RunRepository
+from agent_runtime.domain.runs import Run, RunError, RunUsage
+
+logger = logging.getLogger(__name__)
+
+
+class RunWorker:
+    """Claims queued Runs, executes the agent and persists the outcome."""
+
+    def __init__(
+        self,
+        repository: RunRepository,
+        runner: AgentRunner,
+        clock: Clock,
+        poll_interval_s: float = 0.25,
+    ) -> None:
+        self._repository = repository
+        self._runner = runner
+        self._clock = clock
+        self._poll_interval_s = poll_interval_s
+
+    async def process_next(self) -> bool:
+        """Claim and execute one queued Run; return False when the queue is empty."""
+        run = await self._repository.claim_next_queued()
+        if run is None:
+            return False
+
+        started_at = self._clock.now()
+        try:
+            outcome = await self._runner.run(
+                AgentTask(
+                    run_id=run.id,
+                    idempotency_key=run.idempotency_key,
+                    input=run.input,
+                    budget=run.budget,
+                )
+            )
+        except asyncio.CancelledError:
+            await self._requeue_after_cancel(run)
+            raise
+        except AgentExecutionError as exc:
+            await self._fail(
+                run,
+                error=RunError(code=exc.code, message=exc.message),
+                started_at=started_at,
+            )
+            return True
+        except Exception as exc:
+            logger.exception("Unexpected agent runner failure", extra={"run_id": run.id})
+            await self._fail(
+                run,
+                error=RunError(
+                    code="internal_error",
+                    message=f"Unexpected runtime error: {type(exc).__name__}",
+                ),
+                started_at=started_at,
+            )
+            return True
+
+        finished_at = self._clock.now()
+        await self._repository.complete(
+            run.id,
+            output=outcome.output,
+            message_history=outcome.message_history,
+            usage=replace(outcome.usage, started_at=started_at),
+            finished_at=finished_at,
+        )
+        return True
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        """Poll queued Runs until stop_event is set, surviving transient poll errors."""
+        while not stop_event.is_set():
+            try:
+                processed = await self.process_next()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Run worker poll failed")
+                processed = False
+            if processed:
+                continue
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=self._poll_interval_s)
+            except TimeoutError:
+                continue
+
+    async def _fail(self, run: Run, *, error: RunError, started_at: datetime) -> None:
+        finished_at = self._clock.now()
+        await self._repository.fail(
+            run.id,
+            error=error,
+            message_history=[],
+            usage=RunUsage(started_at=started_at),
+            finished_at=finished_at,
+        )
+
+    async def _requeue_after_cancel(self, run: Run) -> None:
+        try:
+            await self._repository.requeue(run.id, updated_at=self._clock.now())
+        except Exception:
+            logger.exception(
+                "Failed to requeue Run after worker cancellation", extra={"run_id": run.id}
+            )

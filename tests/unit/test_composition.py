@@ -1,4 +1,4 @@
-"""Composition-root behavior: /ready reflects the real Postgres probe."""
+"""Composition-root behavior: /ready reflects real Postgres and MCP probes."""
 
 import socket
 
@@ -15,19 +15,21 @@ def _unused_local_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _settings(port: int) -> Settings:
+def _settings(postgres_port: int, mcp_port: int) -> Settings:
     return Settings(
         postgres_host="127.0.0.1",
-        postgres_port=port,
+        postgres_port=postgres_port,
         postgres_user="agent_runtime",
         postgres_password=SecretStr("test-password"),
         postgres_db="agent_runtime",
-        readiness_timeout_s=1.0,
+        readiness_timeout_s=0.5,
+        mcp_filesystem_url=f"http://127.0.0.1:{mcp_port}/mcp",
+        worker_poll_interval_s=0.05,
     )
 
 
-async def test_ready_returns_503_when_postgres_is_unreachable() -> None:
-    app = create_app(_settings(port=_unused_local_port()))
+async def test_ready_returns_503_when_postgres_and_mcp_are_unreachable() -> None:
+    app = create_app(_settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port()))
 
     async with (
         app.router.lifespan_context(app),
@@ -38,11 +40,14 @@ async def test_ready_returns_503_when_postgres_is_unreachable() -> None:
         response = await client.get("/ready")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "not_ready", "checks": {"database": "unavailable"}}
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {"database": "unavailable", "mcp": "unavailable"},
+    }
 
 
-async def test_health_stays_200_when_postgres_is_unreachable() -> None:
-    app = create_app(_settings(port=_unused_local_port()))
+async def test_health_stays_200_when_dependencies_are_unreachable() -> None:
+    app = create_app(_settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port()))
 
     async with (
         app.router.lifespan_context(app),
@@ -54,3 +59,17 @@ async def test_health_stays_200_when_postgres_is_unreachable() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+async def test_composition_starts_and_stops_worker_with_lifespan() -> None:
+    app = create_app(_settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port()))
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        response = await client.get("/health")
+
+    assert response.status_code == 200

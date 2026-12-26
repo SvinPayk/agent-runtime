@@ -1,0 +1,108 @@
+"""Domain tests for Task validation, idempotency-key rules and Run status transitions."""
+
+import pytest
+
+from agent_runtime.domain.runs import (
+    InvalidRunTransitionError,
+    InvalidTaskError,
+    RunStatus,
+    can_transition,
+    parse_task,
+    require_transition,
+)
+
+
+def test_parse_task_trims_task_text_and_keeps_business_key() -> None:
+    spec = parse_task(task="  Read the notes in /data  ", idempotency_key="notes-2026.12:run_1")
+
+    assert spec.task == "Read the notes in /data"
+    assert spec.idempotency_key == "notes-2026.12:run_1"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "a",
+        "notes-run-1",
+        "Notes_2026.12.27:abc",
+        "A" * 128,
+    ],
+)
+def test_parse_task_accepts_business_idempotency_keys(key: str) -> None:
+    spec = parse_task(task="task", idempotency_key=key)
+
+    assert spec.idempotency_key == key
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        "   ",
+        " leading-space",
+        "trailing-space ",
+        "-leading-dash",
+        "_leading-underscore",
+        "has space",
+        "has/slash",
+        "ключ",
+        "A" * 129,
+        "bad\nnewline",
+    ],
+)
+def test_parse_task_rejects_invalid_idempotency_keys(key: str) -> None:
+    with pytest.raises(InvalidTaskError):
+        parse_task(task="task", idempotency_key=key)
+
+
+@pytest.mark.parametrize("task", ["", "   ", "\n\t", "x" * 10_001])
+def test_parse_task_rejects_blank_or_oversized_task_text(task: str) -> None:
+    with pytest.raises(InvalidTaskError):
+        parse_task(task=task, idempotency_key="valid-key")
+
+
+def test_run_status_allows_only_forward_transitions() -> None:
+    assert can_transition(RunStatus.QUEUED, RunStatus.RUNNING)
+    assert can_transition(RunStatus.QUEUED, RunStatus.CANCELLED)
+    assert can_transition(RunStatus.RUNNING, RunStatus.QUEUED)
+    assert can_transition(RunStatus.RUNNING, RunStatus.WAITING_HITL)
+    assert can_transition(RunStatus.RUNNING, RunStatus.COMPLETED)
+    assert can_transition(RunStatus.RUNNING, RunStatus.FAILED)
+    assert can_transition(RunStatus.RUNNING, RunStatus.BUDGET_EXCEEDED)
+    assert can_transition(RunStatus.RUNNING, RunStatus.CANCELLED)
+    assert can_transition(RunStatus.WAITING_HITL, RunStatus.RUNNING)
+    assert can_transition(RunStatus.WAITING_HITL, RunStatus.FAILED)
+    assert can_transition(RunStatus.WAITING_HITL, RunStatus.CANCELLED)
+
+
+@pytest.mark.parametrize(
+    ("current", "target"),
+    [
+        (RunStatus.QUEUED, RunStatus.COMPLETED),
+        (RunStatus.QUEUED, RunStatus.FAILED),
+        (RunStatus.QUEUED, RunStatus.QUEUED),
+        (RunStatus.COMPLETED, RunStatus.RUNNING),
+        (RunStatus.COMPLETED, RunStatus.FAILED),
+        (RunStatus.FAILED, RunStatus.COMPLETED),
+        (RunStatus.CANCELLED, RunStatus.RUNNING),
+        (RunStatus.BUDGET_EXCEEDED, RunStatus.QUEUED),
+    ],
+)
+def test_run_status_rejects_invalid_transitions(current: RunStatus, target: RunStatus) -> None:
+    assert not can_transition(current, target)
+    with pytest.raises(InvalidRunTransitionError):
+        require_transition(current, target)
+
+
+def test_terminal_statuses_have_no_outgoing_transitions() -> None:
+    for terminal in (
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.BUDGET_EXCEEDED,
+        RunStatus.CANCELLED,
+    ):
+        assert terminal.is_terminal
+        for target in RunStatus:
+            assert not can_transition(terminal, target)
+    for active in (RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING_HITL):
+        assert not active.is_terminal

@@ -1,0 +1,193 @@
+"""Behavior tests for RunWorker over in-memory repository and scripted runner fakes."""
+
+import asyncio
+import contextlib
+
+from tests.support.fakes import (
+    FakeClock,
+    InMemoryRunRepository,
+    make_keyed_draft,
+)
+
+from agent_runtime.application.errors import AgentExecutionError
+from agent_runtime.application.ports import AgentOutcome, AgentTask
+from agent_runtime.application.run_worker import RunWorker
+from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.runs import RunStatus, RunUsage
+
+VALID_REPORT = NotesReport.model_validate(
+    {
+        "summary": "Notes cover books.",
+        "entities": ["Dune"],
+        "observations": ["Dune is a novel by Frank Herbert."],
+        "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
+    }
+)
+
+
+class ScriptedRunner:
+    """AgentRunner fake returning a configured outcome or raising a configured error."""
+
+    def __init__(
+        self,
+        *,
+        outcome: AgentOutcome | None = None,
+        error: Exception | None = None,
+        block: asyncio.Event | None = None,
+    ) -> None:
+        self.outcome = outcome
+        self.error = error
+        self.block = block
+        self.tasks: list[AgentTask] = []
+        self.started = asyncio.Event()
+
+    async def run(self, task: AgentTask) -> AgentOutcome:
+        self.tasks.append(task)
+        self.started.set()
+        if self.block is not None:
+            await self.block.wait()
+        if self.error is not None:
+            raise self.error
+        assert self.outcome is not None
+        return self.outcome
+
+
+async def _enqueue(
+    repository: InMemoryRunRepository, clock: FakeClock, key: str, task: str = "Read notes"
+) -> str:
+    draft = make_keyed_draft(
+        f"00000000-0000-4000-8000-{len(repository.runs_by_id) + 1:012d}", key, task, clock
+    )
+    run, _ = await repository.create_if_absent(draft)
+    return run.id
+
+
+async def test_process_next_runs_queued_run_and_persists_typed_outcome() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "work-key")
+    runner = ScriptedRunner(
+        outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"role": "user", "content": "Read notes"}],
+            usage=RunUsage(steps=3, input_tokens=300, output_tokens=60),
+        )
+    )
+    worker = RunWorker(repository, runner, clock)
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    assert len(runner.tasks) == 1
+    task = runner.tasks[0]
+    assert task.run_id == run_id
+    assert task.idempotency_key == "work-key"
+    assert task.input == "Read notes"
+    assert task.budget.max_steps > 0
+
+    completed = repository.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.output == VALID_REPORT
+    assert completed.error is None
+    assert completed.message_history == [{"role": "user", "content": "Read notes"}]
+    assert completed.usage.steps == 3
+    assert completed.usage.input_tokens == 300
+    assert completed.usage.output_tokens == 60
+    assert completed.usage.started_at is not None
+    assert completed.finished_at is not None
+    assert completed.finished_at >= completed.usage.started_at
+
+
+async def test_process_next_marks_run_failed_on_agent_execution_error() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "fail-key")
+    runner = ScriptedRunner(
+        error=AgentExecutionError("llm_unavailable", "LLM endpoint is not reachable")
+    )
+    worker = RunWorker(repository, runner, clock)
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.output is None
+    assert failed.error is not None
+    assert failed.error.code == "llm_unavailable"
+    assert failed.error.message == "LLM endpoint is not reachable"
+    assert failed.usage.started_at is not None
+    assert failed.finished_at is not None
+    assert failed.message_history == []
+
+
+async def test_unexpected_runner_exception_marks_failed_without_leaking_details() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "crash-key")
+    runner = ScriptedRunner(error=RuntimeError("token=super-secret-value"))
+    worker = RunWorker(repository, runner, clock)
+
+    await worker.process_next()
+
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "internal_error"
+    assert "super-secret-value" not in failed.error.message
+
+
+async def test_process_next_returns_false_when_queue_is_empty() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    runner = ScriptedRunner(error=AssertionError("must not be called"))
+    worker = RunWorker(repository, runner, clock)
+
+    assert await worker.process_next() is False
+    assert runner.tasks == []
+
+
+async def test_cancelled_run_is_requeued_for_graceful_shutdown() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "cancel-key")
+    block = asyncio.Event()
+    runner = ScriptedRunner(block=block)
+    worker = RunWorker(repository, runner, clock)
+
+    processing = asyncio.create_task(worker.process_next())
+    await runner.started.wait()
+    processing.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await processing
+
+    requeued = repository.runs_by_id[run_id]
+    assert requeued.status is RunStatus.QUEUED
+    assert requeued.error is None
+
+
+async def test_run_forever_polls_queue_and_stops_on_event() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "loop-key")
+    runner = ScriptedRunner(
+        outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[],
+            usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
+        )
+    )
+    worker = RunWorker(repository, runner, clock, poll_interval_s=0.01)
+    stop = asyncio.Event()
+    loop_task = asyncio.create_task(worker.run_forever(stop))
+
+    for _ in range(200):
+        if repository.runs_by_id[run_id].status is RunStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.01)
+
+    stop.set()
+    await asyncio.wait_for(loop_task, timeout=2.0)
+
+    assert repository.runs_by_id[run_id].status is RunStatus.COMPLETED
+    assert len(runner.tasks) == 1

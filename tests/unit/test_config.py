@@ -25,6 +25,9 @@ _ALL_ENV_NAMES = (
     "LLM_BASE_URL",
     "LLM_API_KEY",
     "LLM_MODEL",
+    "MCP_FILESYSTEM_URL",
+    "TOOLS_CONFIG_PATH",
+    "WORKER_POLL_INTERVAL_S",
     "LANGFUSE_TRACING_ENABLED",
     "LANGFUSE_HOST",
     "LANGFUSE_PUBLIC_KEY",
@@ -55,8 +58,11 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.postgres_port == 5432
     assert settings.readiness_timeout_s == 1.5
     assert settings.llm_base_url == "https://api.deepseek.com"
-    assert settings.llm_model == "deepseek-chat"
+    assert settings.llm_model == "deepseek-flash"
     assert settings.llm_api_key.get_secret_value() == ""
+    assert settings.mcp_filesystem_url == "http://mcp-filesystem:3001/mcp"
+    assert settings.tools_config_path == Path("config/tools.yaml")
+    assert settings.worker_poll_interval_s == 0.25
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
 
@@ -84,6 +90,39 @@ def test_settings_rejects_port_out_of_range(
     for name, value in _REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("POSTGRES_PORT", "70000")
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+
+
+def test_settings_reads_s1_runtime_overrides(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LLM_BASE_URL", "http://host.docker.internal:18089")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("MCP_FILESYSTEM_URL", "http://127.0.0.1:3902/mcp")
+    monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
+
+    settings = load_settings(env_file=None)
+
+    assert settings.llm_base_url == "http://host.docker.internal:18089"
+    assert settings.llm_api_key.get_secret_value() == "sk-test"
+    assert settings.mcp_filesystem_url == "http://127.0.0.1:3902/mcp"
+    assert settings.tools_config_path == Path("custom/tools.yaml")
+    assert settings.worker_poll_interval_s == 0.1
+    assert "sk-test" not in repr(settings)
+
+
+def test_settings_rejects_non_positive_worker_poll_interval(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0")
 
     with pytest.raises(ValidationError):
         load_settings(env_file=None)

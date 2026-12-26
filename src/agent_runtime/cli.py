@@ -1,6 +1,8 @@
 """Thin HTTP CLI client for the Agent Runtime API."""
 
+import json
 from typing import Annotated
+from uuid import uuid4
 
 import httpx
 import typer
@@ -12,19 +14,26 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+UrlOption = Annotated[
+    str,
+    typer.Option("--url", envvar="AGENT_RUNTIME_URL", help="Base URL of the HTTP API."),
+]
+
 
 @app.callback()
 def _root() -> None:
     """Agent Runtime CLI: a thin HTTP client to the Agent Runtime API."""
 
 
+def _echo_http_error(action: str, response: httpx.Response) -> None:
+    typer.echo(
+        f"Failed to {action}: HTTP {response.status_code} {response.text}",
+        err=True,
+    )
+
+
 @app.command()
-def health(
-    base_url: Annotated[
-        str,
-        typer.Option("--url", envvar="AGENT_RUNTIME_URL", help="Base URL of the HTTP API."),
-    ] = DEFAULT_BASE_URL,
-) -> None:
+def health(base_url: UrlOption = DEFAULT_BASE_URL) -> None:
     """Check /health and /ready of a running Agent Runtime."""
     base = base_url.rstrip("/")
     try:
@@ -41,6 +50,62 @@ def health(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def run(
+    task: Annotated[str, typer.Argument(help="Task text for the agent.")],
+    key: Annotated[
+        str | None,
+        typer.Option("--key", help="Idempotency key; a unique key is generated when omitted."),
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Submit a Task via POST /runs and print the Run id and status."""
+    base = base_url.rstrip("/")
+    idempotency_key = key if key is not None else f"cli-{uuid4().hex}"
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.post(
+                "/runs",
+                json={"task": task, "idempotency_key": idempotency_key},
+            )
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code not in (200, 202):
+        _echo_http_error("submit Run", response)
+        raise typer.Exit(code=1)
+
+    body = response.json()
+    typer.echo(f"run_id: {body['run_id']}")
+    typer.echo(f"status: {body['status']}")
+
+
+@app.command()
+def status(
+    run_id: Annotated[str, typer.Argument(help="Run id returned by `runtime run`.")],
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Fetch a Run by id via GET /runs/{run_id} and print its JSON state."""
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.get(f"/runs/{run_id}")
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("fetch Run", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     """Console script entry point."""
     app()
+
+
+if __name__ == "__main__":
+    main()
