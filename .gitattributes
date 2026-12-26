@@ -1,0 +1,3 @@
+# Normalize text files to LF so shell scripts and Dockerfiles stay valid on every OS.
+* text=auto eol=lf
+*.ps1 text eol=crlf

@@ -1,0 +1,22 @@
+"""S0 acceptance checks against a running Docker stand (uv run pytest -m e2e)."""
+
+import os
+
+import httpx
+import pytest
+
+pytestmark = pytest.mark.e2e
+
+BASE_URL = os.environ.get("AGENT_RUNTIME_URL", "http://127.0.0.1:8000")
+
+
+def test_health_returns_200() -> None:
+    response = httpx.get(f"{BASE_URL}/health", timeout=5.0)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_ready_returns_200_when_stack_is_healthy() -> None:
+    response = httpx.get(f"{BASE_URL}/ready", timeout=5.0)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "checks": {"database": "ok"}}
