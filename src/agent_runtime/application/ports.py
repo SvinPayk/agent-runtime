@@ -70,19 +70,31 @@ class SkillDocument:
 
 
 @dataclass(frozen=True, slots=True)
-class AgentCardProfile:
-    """Identity and description of an Agent Profile exposed through its A2A Agent Card."""
+class AgentRegistryMetadata:
+    """Descriptive Agent metadata from the Nacos Agent Registry (admin view)."""
 
-    agent_id: AgentId
-    name: str
-    description: str
+    display_name: str | None = None
+    description: str | None = None
+    icon_url: str | None = None
+    provider_name: str | None = None
+    provider_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCardRecord:
+    """Published Agent Registry record backing one A2A Agent Card."""
+
+    agent_name: str
+    version: str
+    metadata: AgentRegistryMetadata
+    native_descriptor: JsonValue
 
 
 class AgentCardSource(Protocol):
-    """Reads the Agent Profile identity/description for serving an A2A Agent Card."""
+    """Reads the published Agent Registry record for serving an A2A Agent Card."""
 
-    async def get_agent_card_profile(self, agent_id: AgentId) -> AgentCardProfile:
-        """Return card identity from the external Agent Profile config."""
+    async def get_agent_card_record(self, agent_id: AgentId) -> AgentCardRecord | None:
+        """Return the latest a2a Agent Registry record, or None when unavailable."""
         ...
 
 

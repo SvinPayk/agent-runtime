@@ -10,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from agent_runtime.application.errors import AgentConfigurationError
 from agent_runtime.application.ports import (
-    AgentCardProfile,
     ConfigDocument,
     ConfigurationSource,
     PromptDocument,
@@ -426,15 +425,6 @@ class AgentConfigResolver:
         """Return required MCP Server ids for an Agent Profile without loading instructions."""
         _, _, profile = await self._load_profile(agent_id)
         return self._required_servers(profile)
-
-    async def get_agent_card_profile(self, agent_id: AgentId) -> AgentCardProfile:
-        """Return Agent Profile identity/description for the A2A Agent Card."""
-        _, _, profile = await self._load_profile(agent_id)
-        return AgentCardProfile(
-            agent_id=agent_id,
-            name=profile.name,
-            description=profile.description or profile.name,
-        )
 
     async def _load_profile(self, agent_id: AgentId) -> tuple[str, ConfigDocument, AgentProfile]:
         data_id = profile_data_id(agent_id)
