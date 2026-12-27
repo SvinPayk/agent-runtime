@@ -349,7 +349,8 @@ MINIMAL_PROFILE_YAML = build_profile_yaml(
     tools=["search_nodes"],
 )
 
-# Operator/coordinator container profile: serves the public loopback API, needs filesystem.
+# Operator/coordinator container profile: serves the public loopback API; selects all
+# read-only filesystem/memory tools so the notes prompt can discover and read files.
 OPERATOR_AGENT_ID = AgentId("operator")
 OPERATOR_PROFILE_YAML = build_profile_yaml(
     agent_id=OPERATOR_AGENT_ID,
@@ -361,7 +362,17 @@ OPERATOR_PROFILE_YAML = build_profile_yaml(
     },
     skills=[],
     output_schema=NOTES_OUTPUT_SCHEMA,
-    tools=["read_text_file", "search_nodes"],
+    tools=[
+        "list_directory",
+        "directory_tree",
+        "search_files",
+        "read_text_file",
+        "read_multiple_files",
+        "get_file_info",
+        "search_nodes",
+        "open_nodes",
+        "read_graph",
+    ],
 )
 
 DEMO_PROFILE_YAMLS: dict[str, str] = {
