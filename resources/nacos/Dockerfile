@@ -8,9 +8,14 @@ RUN rm -rf /home/nacos/data-seed
 COPY entrypoint.sh /home/nacos/bin/entrypoint.sh
 
 # Run as the unprivileged uid 1000 already present in the base image ("ubuntu").
-RUN mkdir -p /home/nacos/data \
+# /home/nacos/work is Tomcat's multipart upload temp dir (Skill ZIP upload).
+# The bundled skill-scanner venv points at /root/.local/share/uv/python, so let uid 1000
+# traverse that interpreter path to keep the standard AI publish pipeline working non-root.
+RUN mkdir -p /home/nacos/data /home/nacos/work \
     && chmod 0755 /home/nacos/bin/entrypoint.sh \
-    && chown -R 1000:1000 /home/nacos/data /home/nacos/logs
+    && chown -R 1000:1000 /home/nacos/data /home/nacos/logs /home/nacos/work \
+    && for dir in /root /root/.local /root/.local/share /root/.local/share/uv /root/.local/share/uv/python; do [ ! -d "$dir" ] || chmod o+x "$dir"; done \
+    && chmod -R o+rX /root/.local/share/uv/python
 
 USER 1000:1000
 
