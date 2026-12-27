@@ -85,6 +85,10 @@ def test_two_profiles_with_different_schemas_and_instructions_run_without_code_c
         )
         assert notes_submitted.status_code == 202, notes_submitted.text
         notes_id = str(cast(dict[str, object], notes_submitted.json())["run_id"])
+        notes_terminal = _wait_terminal(client, notes_id)
+        notes_requests = stub.state.snapshot()
+
+        stub.state.reset()
         minimal_submitted = _submit(
             client,
             task="MINIMAL_OUTPUT: answer with the minimal schema.",
@@ -92,13 +96,11 @@ def test_two_profiles_with_different_schemas_and_instructions_run_without_code_c
         )
         assert minimal_submitted.status_code == 202, minimal_submitted.text
         minimal_id = str(cast(dict[str, object], minimal_submitted.json())["run_id"])
-
-        notes_terminal = _wait_terminal(client, notes_id)
         minimal_terminal = _wait_terminal(client, minimal_id)
+        minimal_requests = stub.state.snapshot()
         notes_audit = _audit(client, notes_id)
         minimal_audit = _audit(client, minimal_id)
 
-    requests = stub.state.snapshot()
     assert notes_terminal["status"] == "completed", notes_terminal
     assert notes_terminal["agent_id"] == "default"
     assert_valid_output(NOTES_OUTPUT_SCHEMA, notes_terminal["output"])
@@ -109,24 +111,20 @@ def test_two_profiles_with_different_schemas_and_instructions_run_without_code_c
     assert minimal_output["answer"] == MINIMAL_ARGS["answer"]
     assert "summary" not in minimal_output
 
-    instructions = [_instruction_text(request) for request in requests]
-    assert any(DEMO_PROMPT_MARKER in text for text in instructions)
-    minimal_instructions = [text for text in instructions if MINIMAL_PROMPT_MARKER in text]
-    assert minimal_instructions
-    for text in minimal_instructions:
-        assert MINIMAL_SKILL_MARKER in text
-        assert DEMO_PROMPT_MARKER not in text
+    notes_instructions = _instruction_text(notes_requests[0])
+    assert DEMO_PROMPT_MARKER in notes_instructions
+    minimal_instructions = _instruction_text(minimal_requests[0])
+    assert MINIMAL_PROMPT_MARKER in minimal_instructions
+    assert MINIMAL_SKILL_MARKER in minimal_instructions
+    assert DEMO_PROMPT_MARKER not in minimal_instructions
 
-    request_texts = [json.dumps(request, ensure_ascii=False) for request in requests]
-    assert any("MINIMAL_OUTPUT_SCHEMA_MARKER_V1" in text for text in request_texts)
-    assert any('"sources"' in text for text in request_texts)
-    minimal_request_texts = [
-        text for text in request_texts if "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" in text
-    ]
-    assert minimal_request_texts
-    for text in minimal_request_texts:
-        assert '"answer"' in text
-        assert '"summary"' not in text
+    minimal_request_text = json.dumps(minimal_requests[0], ensure_ascii=False)
+    assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" in minimal_request_text
+    assert '"answer"' in minimal_request_text
+    assert '"summary"' not in minimal_request_text
+    notes_request_text = json.dumps(notes_requests[0], ensure_ascii=False)
+    assert '"sources"' in notes_request_text
+    assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" not in notes_request_text
 
     notes_created = cast(dict[str, object], notes_audit[0]["payload"])
     minimal_created = cast(dict[str, object], minimal_audit[0]["payload"])

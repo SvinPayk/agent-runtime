@@ -96,10 +96,10 @@ uv run runtime health
 Ожидаемый `/ready` оператора (после заведения `agent.profile.operator`, см. 3.2):
 
 ```json
-{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","nacos":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 ```
 
-Readiness каждого контейнера проверяет Postgres, Nacos и MCP-серверы **своего** профиля (`AGENT_ID`): `agent-operator` (`tools: [read_text_file]`) — `mcp_filesystem`, `agent-default` (`filesystem` + `memory`) — оба MCP-сервера, `agent-minimal` (`tools: [search_nodes]`) — `mcp_memory`. Проверить внутренний контейнер без публикации порта:
+Readiness каждого контейнера проверяет Postgres, Nacos и MCP-серверы **своего** профиля (`AGENT_ID`): `agent-operator` (`tools: [read_text_file, search_nodes]`) — оба MCP-сервера, `agent-default` (`filesystem` + `memory`) — оба MCP-сервера, `agent-minimal` (`tools: [search_nodes]`) — `mcp_memory`. Проверить внутренний контейнер без публикации порта:
 
 ```powershell
 docker compose --profile s2.5 exec -T agent-minimal python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready').read().decode())"
@@ -335,9 +335,10 @@ output_schema:
   required: [summary]
 tools:
   - read_text_file
+  - search_nodes
 ```
 
-(Полный `output_schema` оператора можно взять из профиля `default` шага 3 — важно, чтобы он был валиден по draft 2020-12; `tools: [read_text_file]` даёт readiness `mcp_filesystem`.)
+(Полный `output_schema` оператора можно взять из профиля `default` шага 3 — важно, чтобы он был валиден по draft 2020-12; `tools: [read_text_file, search_nodes]` даёт readiness обоих MCP-серверов.)
 
 Отправьте `POST /runs` с `"agent_id": "minimal"` (или `"default"`) — Run создастся в общей БД, а обработает его контейнер целевого агента (`agent-minimal` / `agent-default`); `POST /runs` без `agent_id` обрабатывает `agent-operator` по профилю `operator`. Тот же generic-образ возвращает `output` формы, валидированной по схеме профиля; `GET /runs/{id}` отдаёт `agent_id`. Профили с разными схемами и Prompt/Skills работают одновременно в одном стенде, а изменение `output_schema` в Nacos влияет только на новые Runs (снимок уже созданного Run хранит старую схему и `output_schema_sha256`).
 

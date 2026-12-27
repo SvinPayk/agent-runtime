@@ -12,7 +12,7 @@ from typing import cast
 
 import httpx
 
-from agent_runtime.domain.agent_config import PromptVariable
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
 from tests.support.fixtures import (
     DEMO_PROFILE_YAMLS,
     DEMO_PROMPT_KEY,
@@ -587,13 +587,9 @@ class NacosConsoleApi:
         for agent_id, profile_yaml in DEMO_PROFILE_YAMLS.items():
             self.publish_agent_profile(agent_id, profile_yaml)
 
-    def restore_demo_profile(self, agent_id: str) -> None:
+    def restore_demo_profile(self, agent_id: AgentId) -> None:
         """Restore a fixed compose agent profile after a test temporarily replaced it."""
         self.publish_agent_profile(agent_id, DEMO_PROFILE_YAMLS[agent_id])
-
-    def ensure_demo_agent(self) -> None:
-        """Backward-compatible alias for ensure_demo_agents."""
-        self.ensure_demo_agents()
 
     def _ensure_prompt(
         self,
@@ -617,10 +613,7 @@ class NacosConsoleApi:
         if governance is not None:
             latest = governance.get("latestVersion")
             if isinstance(latest, str) and latest:
-                try:
-                    detail = self.get_prompt_version(prompt_key, latest)
-                except AssertionError:
-                    detail = {}
+                detail = self.get_prompt_version(prompt_key, latest)
                 if detail.get("template") == template:
                     return
         self.create_and_publish_prompt(

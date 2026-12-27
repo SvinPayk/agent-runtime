@@ -266,7 +266,7 @@ def make_test_snapshot(
 
 # --- Demo notes fixtures (seeded into real Nacos by e2e tests and described in GUIDE.md) ---
 
-DEMO_AGENT_ID = "default"
+DEMO_AGENT_ID = AgentId("default")
 DEMO_PROMPT_KEY = "notes-base"
 DEMO_PROMPT_VERSION = "1.0.0"
 DEMO_PROMPT_TEMPLATE = (
@@ -326,7 +326,7 @@ DEMO_PROFILE_YAML = build_profile_yaml(
 )
 
 # Second agent served by its own compose container (AGENT_ID=minimal).
-MINIMAL_AGENT_ID = "minimal"
+MINIMAL_AGENT_ID = AgentId("minimal")
 MINIMAL_PROMPT_KEY = "minimal-base"
 MINIMAL_PROMPT_VERSION = "1.0.0"
 MINIMAL_PROMPT_MARKER = "MINIMAL_PROMPT_MARKER"
@@ -350,7 +350,7 @@ MINIMAL_PROFILE_YAML = build_profile_yaml(
 )
 
 # Operator/coordinator container profile: serves the public loopback API, needs filesystem.
-OPERATOR_AGENT_ID = "operator"
+OPERATOR_AGENT_ID = AgentId("operator")
 OPERATOR_PROFILE_YAML = build_profile_yaml(
     agent_id=OPERATOR_AGENT_ID,
     name="Operator agent",
@@ -361,7 +361,7 @@ OPERATOR_PROFILE_YAML = build_profile_yaml(
     },
     skills=[],
     output_schema=NOTES_OUTPUT_SCHEMA,
-    tools=["read_text_file"],
+    tools=["read_text_file", "search_nodes"],
 )
 
 DEMO_PROFILE_YAMLS: dict[str, str] = {

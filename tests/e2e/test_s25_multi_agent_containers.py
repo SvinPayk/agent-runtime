@@ -1,5 +1,6 @@
 """S2.5b-5 e2e: multi-agent compose layout, agent_id routing and worker isolation."""
 
+import contextlib
 import json
 import os
 import subprocess
@@ -19,13 +20,17 @@ from tests.support.fixtures import (
     DEMO_PROMPT_MARKER,
     MINIMAL_AGENT_ID,
     MINIMAL_OUTPUT_SCHEMA,
+    MINIMAL_PROMPT_KEY,
     MINIMAL_PROMPT_MARKER,
     MINIMAL_SKILL_MARKER,
+    MINIMAL_SKILL_NAME,
     NOTES_OUTPUT_SCHEMA,
     OPERATOR_AGENT_ID,
     assert_valid_output,
+    build_profile_yaml,
 )
 from tests.support.llm_stub import MINIMAL_ARGS, RunningStub, start_stub
+from tests.support.nacos_api import NacosConsoleApi
 
 pytestmark = pytest.mark.e2e
 
@@ -123,7 +128,7 @@ def _image_id(service: str) -> str:
     return inspected.stdout.strip()
 
 
-def _hidden_marker_request(requests: list[dict[str, object]], marker: str) -> dict[str, object]:
+def _request_with_marker(requests: list[dict[str, object]], marker: str) -> dict[str, object]:
     for request in requests:
         if marker in json.dumps(request, ensure_ascii=False):
             return request
@@ -132,7 +137,7 @@ def _hidden_marker_request(requests: list[dict[str, object]], marker: str) -> di
 
 def test_each_container_readiness_checks_its_own_profile_mcp_servers() -> None:
     expected_checks = {
-        "agent-operator": {"database", "mcp_filesystem", "nacos"},
+        "agent-operator": {"database", "mcp_filesystem", "mcp_memory", "nacos"},
         "agent-default": {"database", "mcp_filesystem", "mcp_memory", "nacos"},
         "agent-minimal": {"database", "mcp_memory", "nacos"},
     }
@@ -228,7 +233,7 @@ def test_post_runs_routes_by_agent_id_and_agents_complete_runs_independently(
     assert_valid_output(NOTES_OUTPUT_SCHEMA, operator_terminal["output"])
 
     requests = stub.state.snapshot()
-    minimal_request = _hidden_marker_request(requests, MINIMAL_PROMPT_MARKER)
+    minimal_request = _request_with_marker(requests, MINIMAL_PROMPT_MARKER)
     minimal_instructions = _instruction_text(minimal_request)
     assert MINIMAL_PROMPT_MARKER in minimal_instructions
     assert MINIMAL_SKILL_MARKER in minimal_instructions
@@ -278,7 +283,19 @@ def test_worker_claims_only_runs_of_its_own_agent_id(stub: RunningStub) -> None:
             default_terminal = wait_terminal(client, default_id)
             assert default_terminal["status"] == "completed", default_terminal
 
-            time.sleep(2.0)
+            # Another Run on a running peer acts as a barrier: the remaining workers keep
+            # polling, yet the minimal Run must stay queued until its own container starts.
+            peer_submitted = submit_run(
+                client,
+                task="Read the notes in /data and build the notes report.",
+                idempotency_key=f"e2e-isolation-peer-{suffix}",
+                agent_id="default",
+            )
+            assert peer_submitted.status_code == 202, peer_submitted.text
+            peer_id = str(cast(dict[str, object], peer_submitted.json())["run_id"])
+            peer_terminal = wait_terminal(client, peer_id)
+            assert peer_terminal["status"] == "completed", peer_terminal
+
             pending = client.get(f"/runs/{minimal_id}")
             assert pending.status_code == 200, pending.text
             pending_body = cast(dict[str, object], pending.json())
@@ -307,6 +324,110 @@ def test_worker_claims_only_runs_of_its_own_agent_id(stub: RunningStub) -> None:
     finally:
         if stopped:
             _compose("start", "agent-minimal", timeout=60)
+
+
+def test_new_agent_is_added_by_profile_and_same_image_container_without_code_changes(
+    stub: RunningStub, nacos_api: NacosConsoleApi
+) -> None:
+    suffix = uuid4().hex[:8]
+    agent_id = f"e2e-new-agent-{suffix}"
+    container_name = f"e2e-new-agent-{suffix}"
+    profile = build_profile_yaml(
+        agent_id=agent_id,
+        name="Dynamic new agent",
+        prompt={"key": MINIMAL_PROMPT_KEY, "label": "latest"},
+        skills=[{"name": MINIMAL_SKILL_NAME, "label": "latest"}],
+        output_schema=MINIMAL_OUTPUT_SCHEMA,
+        tools=["search_nodes"],
+    )
+    container_started = False
+    try:
+        nacos_api.publish_config(f"agent.profile.{agent_id}", profile)
+        started = _compose(
+            "run",
+            "--rm",
+            "-d",
+            "--no-deps",
+            "--name",
+            container_name,
+            "-e",
+            f"AGENT_ID={agent_id}",
+            "-e",
+            f"LLM_BASE_URL=http://host.docker.internal:{STUB_PORT}",
+            "-e",
+            "LLM_API_KEY=stub-key",
+            "agent-minimal",
+            timeout=60,
+        )
+        assert started.returncode == 0, f"{started.stdout}\n{started.stderr}"
+        container_started = True
+
+        deadline = time.monotonic() + 60.0
+        ready_body: dict[str, object] | None = None
+        while time.monotonic() < deadline:
+            exec_ready = subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    container_name,
+                    "python",
+                    "-c",
+                    (
+                        "import urllib.request; "
+                        "print(urllib.request.urlopen('http://127.0.0.1:8000/ready', "
+                        "timeout=5).read().decode())"
+                    ),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if exec_ready.returncode == 0 and exec_ready.stdout.strip():
+                lines = exec_ready.stdout.strip().splitlines()
+                parsed: object = json.loads(lines[-1])
+                assert isinstance(parsed, dict), parsed
+                ready_body = cast(dict[str, object], parsed)
+                break
+            time.sleep(0.5)
+        assert ready_body is not None, f"{container_name} did not become ready"
+        assert ready_body["status"] == "ready", ready_body
+        assert ready_body["checks"] == {"database": "ok", "mcp_memory": "ok", "nacos": "ok"}
+
+        with _client() as client:
+            submitted = submit_run(
+                client,
+                task="MINIMAL_OUTPUT: answer from a dynamically added agent.",
+                agent_id=agent_id,
+                key_prefix="e2e-new-agent",
+            )
+            assert submitted.status_code == 202, submitted.text
+            run_id = str(cast(dict[str, object], submitted.json())["run_id"])
+            terminal = wait_terminal(client, run_id)
+            audit = _audit(client, run_id)
+
+        assert terminal["status"] == "completed", terminal
+        assert terminal["agent_id"] == agent_id
+        assert_valid_output(MINIMAL_OUTPUT_SCHEMA, terminal["output"])
+        created = cast(dict[str, object], audit[0]["payload"])
+        assert created["agent_id"] == agent_id
+        assert any(
+            MINIMAL_PROMPT_MARKER in json.dumps(request, ensure_ascii=False)
+            for request in stub.state.snapshot()
+        )
+    finally:
+        if container_started:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        with contextlib.suppress(Exception):
+            nacos_api.delete_config(f"agent.profile.{agent_id}")
 
 
 def test_operator_api_rejects_unknown_agent_profile_without_creating_run() -> None:

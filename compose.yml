@@ -49,6 +49,32 @@ x-agent-runtime-depends-on: &agent-runtime-depends-on
     condition: service_healthy
     required: false
 
+x-agent-healthcheck: &agent-healthcheck
+  test:
+    [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+    ]
+  interval: 5s
+  timeout: 5s
+  retries: 12
+  start_period: 10s
+
+x-agent-ready-healthcheck: &agent-ready-healthcheck
+  test:
+    [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5)",
+    ]
+  interval: 5s
+  timeout: 5s
+  retries: 12
+  start_period: 15s
+
 x-agent-runtime-common: &agent-runtime-common
   # All agent services share one generic image tag; scenario differences are env-only.
   image: agent-runtime:local
@@ -62,18 +88,6 @@ x-agent-runtime-common: &agent-runtime-common
     - no-new-privileges:true
   restart: unless-stopped
   stop_grace_period: 15s
-  healthcheck:
-    test:
-      [
-        "CMD",
-        "python",
-        "-c",
-        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
-      ]
-    interval: 5s
-    timeout: 5s
-    retries: 12
-    start_period: 10s
 
 services:
   postgres:
@@ -217,6 +231,7 @@ services:
     depends_on: *agent-runtime-depends-on
     ports:
       - "127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000"
+    healthcheck: *agent-healthcheck
 
   # S2.5 multi-agent layout: only the operator container publishes its loopback API.
   # Agent workers (default, minimal) share Postgres/Nacos/MCP and claim only their AGENT_ID.
@@ -230,6 +245,7 @@ services:
     depends_on: *agent-runtime-depends-on
     ports:
       - "127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000"
+    healthcheck: *agent-ready-healthcheck
 
   agent-default:
     <<: *agent-runtime-common
@@ -243,6 +259,7 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    healthcheck: *agent-ready-healthcheck
 
   agent-minimal:
     <<: *agent-runtime-common
@@ -256,6 +273,7 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    healthcheck: *agent-ready-healthcheck
 
 volumes:
   pgdata:

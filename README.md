@@ -106,7 +106,7 @@ docker compose --profile s2.5 up -d --build --wait
 
 # 3. Readiness оператора проверяет Postgres, Nacos и MCP-серверы из agent.profile.operator
 curl.exe http://127.0.0.1:8000/ready
-# {"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","nacos":"ok"}}
+# {"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 # Внутренние контейнеры проверяют свой профиль:
 #   agent-default: database, mcp_filesystem, mcp_memory, nacos
 #   agent-minimal: database, mcp_memory, nacos
@@ -134,11 +134,11 @@ Nacos в локальном стенде:
 - **AI Registry (Prompt/Skill):** Prompt Registry (`/nacos/v3/client/ai/prompt` для чтения runtime; консоль/API `/v3/console/ai/prompt`, `/v3/admin/ai/prompt`) и Skill Registry (`/nacos/v3/client/ai/skills` для ZIP-пакетов Agent Skills; `/v3/console/ai/skills`, `/v3/admin/ai/skills`). Публикация проходит draft → submit/reviewing → publish (после одобрения pipeline `skill-scanner`). В `resources/nacos/Dockerfile` создан writable `/home/nacos/work` для multipart-загрузки и открыт доступ uid 1000 к bundled Python `skill-scanner`, чтобы стандартный review/publish работал в non-root контейнере.
 - **Секреты:** `NACOS_PASSWORD`, `NACOS_AUTH_TOKEN`, `NACOS_AUTH_IDENTITY_KEY/VALUE` живут только в `.env`; в `.env.example` — имена и локальные примеры-заглушки. `NACOS_AUTH_TOKEN` — Base64, декодирующийся минимум в 32 байта. Ключи LLM (`LLM_*`) тоже только в env, не в Agent Profile/Nacos.
 
-Ожидаемые ответы readiness (для s1/s2 и `agent-operator` профиля s2.5; внутренние агенты s2.5 показывают набор `mcp_*` своего профиля):
+Ожидаемые ответы readiness (для s1: filesystem; для s2/s2.5-оператора с профилем, выбирающим оба MCP-сервера; внутренние агенты s2.5 показывают набор `mcp_*` своего профиля):
 
 ```json
 {"status":"ok"}
-{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","nacos":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 ```
 
 Ключи MCP-проверок имеют вид `mcp_<server_id>` и собираются из профиля контейнера (`AGENT_ID`) и `MCP_SERVERS`; при недоступном Nacos/профиле проверяются все серверы из `MCP_SERVERS`. Если Postgres, MCP или Nacos недоступен, `/health` продолжает отвечать `200`, а `/ready` возвращает `503` с `unavailable` в соответствующей проверке:
@@ -221,6 +221,7 @@ Run не создаётся и audit-событие `run.created` не пише�
 | `MCP_SERVERS` | нет (`filesystem=http://mcp-filesystem:3001/mcp` в `.env.example`) | карта `id=url` через запятую или JSON-объект для MCP-серверов из `config/tools.yaml`; для s2+ добавьте `memory=http://mcp-memory:3001/mcp` |
 | `TOOLS_CONFIG_PATH` | нет (`config/tools.yaml`) | путь к YAML-реестру инструментов |
 | `WORKER_POLL_INTERVAL_S` | нет (`0.25`) | период опроса `queued` Runs фоновым воркером, секунды |
+| `RUN_MIGRATIONS` | нет (`true`) | выполнять ли `alembic upgrade head` в `entrypoint.sh`; в compose `s2.5` включено только у `agent-operator`, внутренние воркеры работают с `false` после его healthcheck |
 | `AGENT_ID` | нет (`default`; в `s2.5` задан сервисам: `operator`, `default`, `minimal`) | Agent Profile id, который обслуживает контейнер (`agent.profile.<AGENT_ID>` в Nacos): воркер забирает только его Runs, `/ready` проверяет его MCP-серверы, а `POST /runs` без `agent_id` выбирает его по умолчанию |
 | `NACOS_URL` | нет (`http://nacos:8848`) | адрес Nacos Client/Admin API v3 (корень сервера; суффикс `/nacos` допускается) |
 | `NACOS_NAMESPACE` | нет (`public`) | namespace для конфигов, Prompt и Skill Registry |
