@@ -9,7 +9,14 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from agent_runtime.domain.json import JsonValue, sanitize_json_value
-from agent_runtime.domain.ledger import LedgerDraft, LedgerEntry, LedgerStatus
+from agent_runtime.domain.ledger import (
+    ArgsHash,
+    LeaseOwnerId,
+    LedgerDraft,
+    LedgerEntry,
+    LedgerKey,
+    LedgerStatus,
+)
 from agent_runtime.domain.runs import RunId
 from agent_runtime.infrastructure.json_codec import as_json_value
 from agent_runtime.infrastructure.postgres_tables import tool_ledger_table
@@ -56,14 +63,15 @@ def _require_datetime(value: object, field: str) -> datetime:
 def _row_to_entry(values: RowMapping) -> LedgerEntry:
     result_raw = values["result"]
     error_raw = values["error"]
+    owner_raw = _optional_str(values["owner_id"])
     return LedgerEntry(
-        idempotency_key=_require_str(values["idempotency_key"], "idempotency_key"),
+        idempotency_key=LedgerKey(_require_str(values["idempotency_key"], "idempotency_key")),
         run_id=RunId(_require_uuid_str(values["run_id"], "run_id")),
         task_id=_require_str(values["task_id"], "task_id"),
         tool_name=_require_str(values["tool_name"], "tool_name"),
-        args_hash=_require_str(values["args_hash"], "args_hash"),
+        args_hash=ArgsHash(_require_str(values["args_hash"], "args_hash")),
         status=LedgerStatus(_require_str(values["status"], "status")),
-        owner_id=_optional_str(values["owner_id"]),
+        owner_id=LeaseOwnerId(owner_raw) if owner_raw is not None else None,
         attempt=_require_int(values["attempt"], "attempt"),
         lease_expires_at=_optional_datetime(values["lease_expires_at"], "lease_expires_at"),
         result=as_json_value(result_raw) if result_raw is not None else None,
@@ -109,7 +117,7 @@ class PostgresLedgerRepository:
             row = (await connection.execute(stmt)).mappings().first()
         return None if row is None else _row_to_entry(row)
 
-    async def get(self, idempotency_key: str) -> LedgerEntry | None:
+    async def get(self, idempotency_key: LedgerKey) -> LedgerEntry | None:
         """Fetch one Ledger row by primary key."""
         stmt = select(tool_ledger_table).where(
             tool_ledger_table.c.idempotency_key == idempotency_key
@@ -121,12 +129,12 @@ class PostgresLedgerRepository:
     async def takeover(
         self,
         *,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        args_hash: str,
-        owner_id: str,
+        args_hash: ArgsHash,
+        owner_id: LeaseOwnerId,
         now: datetime,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
@@ -161,8 +169,8 @@ class PostgresLedgerRepository:
     async def heartbeat(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
         """Extend the Lease of a claimed row only when owner_id matches."""
@@ -183,43 +191,67 @@ class PostgresLedgerRepository:
     async def complete(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         result: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
         """Mark a claimed row completed only for its owner and store the sanitized result."""
-        cleaned = sanitize_json_value(result)
-        stmt = (
-            update(tool_ledger_table)
-            .where(
-                tool_ledger_table.c.idempotency_key == idempotency_key,
-                tool_ledger_table.c.status == LedgerStatus.CLAIMED.value,
-                tool_ledger_table.c.owner_id == owner_id,
-            )
-            .values(
-                status=LedgerStatus.COMPLETED.value,
-                result=cleaned,
-                error=None,
-                completed_at=completed_at,
-                lease_expires_at=None,
-            )
-            .returning(tool_ledger_table)
+        return await self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.COMPLETED,
+            result=sanitize_json_value(result),
+            error=None,
+            completed_at=completed_at,
         )
-        async with self._engine.begin() as connection:
-            row = (await connection.execute(stmt)).mappings().one_or_none()
-        return None if row is None else _row_to_entry(row)
 
     async def fail(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         error: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
         """Mark a claimed row failed only for its owner and store the sanitized error."""
-        cleaned = sanitize_json_value(error)
+        return await self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.FAILED,
+            result=None,
+            error=sanitize_json_value(error),
+            completed_at=completed_at,
+        )
+
+    async def mark_uncertain(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        """Mark a claimed row uncertain only for its owner and store the sanitized error."""
+        return await self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.UNCERTAIN,
+            result=None,
+            error=sanitize_json_value(error),
+            completed_at=completed_at,
+        )
+
+    async def _finish(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        status: LedgerStatus,
+        result: JsonValue,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
         stmt = (
             update(tool_ledger_table)
             .where(
@@ -228,9 +260,9 @@ class PostgresLedgerRepository:
                 tool_ledger_table.c.owner_id == owner_id,
             )
             .values(
-                status=LedgerStatus.FAILED.value,
-                result=None,
-                error=cleaned,
+                status=status.value,
+                result=result,
+                error=error,
                 completed_at=completed_at,
                 lease_expires_at=None,
             )

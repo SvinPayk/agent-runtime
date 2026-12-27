@@ -20,7 +20,14 @@ from agent_runtime.domain.hitl import (
     HitlRequestId,
     HitlStatus,
 )
-from agent_runtime.domain.ledger import LedgerDraft, LedgerEntry, LedgerStatus
+from agent_runtime.domain.ledger import (
+    ArgsHash,
+    LeaseOwnerId,
+    LedgerDraft,
+    LedgerEntry,
+    LedgerKey,
+    LedgerStatus,
+)
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -275,7 +282,7 @@ class InMemoryLedgerRepository:
     """In-memory LedgerRepository fake mirroring atomic claim, takeover and owner checks."""
 
     def __init__(self) -> None:
-        self.entries: dict[str, LedgerEntry] = {}
+        self.entries: dict[LedgerKey, LedgerEntry] = {}
 
     async def insert_claim(self, draft: LedgerDraft) -> LedgerEntry | None:
         if draft.idempotency_key in self.entries:
@@ -298,18 +305,18 @@ class InMemoryLedgerRepository:
         self.entries[draft.idempotency_key] = entry
         return entry
 
-    async def get(self, idempotency_key: str) -> LedgerEntry | None:
+    async def get(self, idempotency_key: LedgerKey) -> LedgerEntry | None:
         return self.entries.get(idempotency_key)
 
     async def takeover(
         self,
         *,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        args_hash: str,
-        owner_id: str,
+        args_hash: ArgsHash,
+        owner_id: LeaseOwnerId,
         now: datetime,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
@@ -338,8 +345,8 @@ class InMemoryLedgerRepository:
     async def heartbeat(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
         current = self.entries.get(idempotency_key)
@@ -354,32 +361,61 @@ class InMemoryLedgerRepository:
     async def complete(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         result: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
-        current = self.entries.get(idempotency_key)
-        if current is None or current.status is not LedgerStatus.CLAIMED:
-            return None
-        if current.owner_id != owner_id:
-            return None
-        completed = replace(
-            current,
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
             status=LedgerStatus.COMPLETED,
             result=result,
             error=None,
             completed_at=completed_at,
-            lease_expires_at=None,
         )
-        self.entries[idempotency_key] = completed
-        return completed
 
     async def fail(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.FAILED,
+            result=None,
+            error=error,
+            completed_at=completed_at,
+        )
+
+    async def mark_uncertain(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.UNCERTAIN,
+            result=None,
+            error=error,
+            completed_at=completed_at,
+        )
+
+    def _finish(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        status: LedgerStatus,
+        result: JsonValue,
         error: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
@@ -388,16 +424,16 @@ class InMemoryLedgerRepository:
             return None
         if current.owner_id != owner_id:
             return None
-        failed = replace(
+        finished = replace(
             current,
-            status=LedgerStatus.FAILED,
-            result=None,
+            status=status,
+            result=result,
             error=error,
             completed_at=completed_at,
             lease_expires_at=None,
         )
-        self.entries[idempotency_key] = failed
-        return failed
+        self.entries[idempotency_key] = finished
+        return finished
 
 
 class RecordingA2AClient:

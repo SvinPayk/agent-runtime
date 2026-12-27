@@ -1,15 +1,22 @@
 """ToolGate: the single application gate every Tool call must pass before MCP execution."""
 
+import asyncio
 import contextlib
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import LedgerLeaseConflictError, PolicyViolationError
+from agent_runtime.application.errors import (
+    ConfirmedToolFailure,
+    LedgerLeaseConflictError,
+    PolicyViolationError,
+)
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import LedgerClaimKind, LedgerService
 from agent_runtime.domain.hitl import HitlRequest
 from agent_runtime.domain.json import JsonValue, to_json_value
+from agent_runtime.domain.ledger import LeaseOwnerId, LedgerKey
 from agent_runtime.domain.runs import RunId
 from agent_runtime.domain.tools import (
     WRITE_RISK_TIERS,
@@ -21,12 +28,14 @@ from agent_runtime.domain.tools import (
     ToolSelection,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class ToolExecution:
     """Result of executing a write Tool through the Ledger plus whether MCP was invoked."""
 
-    result: object
+    result: JsonValue
     invoked: bool
 
 
@@ -81,6 +90,9 @@ class ToolGate:
 
         A completed key returns the stored result without calling invoke; an active Lease returns
         a structured refusal without calling invoke; failed/uncertain keys are never retried.
+        A periodic heartbeat renews the Lease during a slow invocation. Only a confirmed Tool
+        failure marks the key ``failed``; ambiguous post-effect failures are recorded as
+        ``uncertain`` so they are never automatically retried or mislabeled as confirmed errors.
         """
         ledger = self._ledger
         if ledger is None:
@@ -90,28 +102,60 @@ class ToolGate:
             owner_id = claim.owner_id
             if owner_id is None:
                 raise RuntimeError("Claimed Ledger row has no Lease owner")
+            key = claim.entry.idempotency_key
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat_loop(ledger=ledger, key=key, owner_id=owner_id)
+            )
             try:
                 raw_result = await invoke()
-                result_value = to_json_value(raw_result)
-            except Exception as exc:
-                error: dict[str, object] = {
-                    "code": "tool_execution_failed",
-                    "error_type": type(exc).__name__,
-                }
+            except ConfirmedToolFailure as exc:
                 with contextlib.suppress(LedgerLeaseConflictError):
                     await ledger.fail(
-                        idempotency_key=claim.entry.idempotency_key,
+                        idempotency_key=key,
                         owner_id=owner_id,
-                        error=error,
+                        error={
+                            "code": "tool_execution_failed",
+                            "error_type": exc.error_type,
+                        },
                     )
+                cause = exc.__cause__
+                if isinstance(cause, Exception):
+                    raise cause from None
                 raise
-            await self.record_tool_called(run_id=run_id, task_id=task_id, tool_name=tool_name)
+            except Exception as exc:
+                # A transport/timeout failure may happen after MCP applied the side effect.
+                await self._mark_uncertain(
+                    ledger=ledger,
+                    key=key,
+                    owner_id=owner_id,
+                    error_code="tool_outcome_uncertain",
+                    error_type=type(exc).__name__,
+                )
+                raise
+            finally:
+                await _stop_heartbeat(heartbeat_task)
+            try:
+                result_value = to_json_value(raw_result)
+            except Exception as exc:
+                # The side effect succeeded; only result serialization failed. Never mark failed.
+                await self._mark_uncertain(
+                    ledger=ledger,
+                    key=key,
+                    owner_id=owner_id,
+                    error_code="tool_result_not_serializable",
+                    error_type=type(exc).__name__,
+                )
+                raise
+            # Complete the Ledger before emitting tool.called: a lease conflict must not leave a
+            # chain with tool.called but no Ledger outcome, and a later audit failure cannot cause
+            # the completed side effect to be invoked again.
             await ledger.complete(
-                idempotency_key=claim.entry.idempotency_key,
+                idempotency_key=key,
                 owner_id=owner_id,
                 result=result_value,
             )
-            return ToolExecution(result=raw_result, invoked=True)
+            await self.record_tool_called(run_id=run_id, task_id=task_id, tool_name=tool_name)
+            return ToolExecution(result=result_value, invoked=True)
         if claim.kind is LedgerClaimKind.REPLAYED:
             return ToolExecution(result=claim.entry.result, invoked=False)
         if claim.kind is LedgerClaimKind.IN_PROGRESS:
@@ -125,6 +169,42 @@ class ToolGate:
         return ToolExecution(
             result=_ledger_refusal(tool_name, RefusalCode.LEDGER_UNCERTAIN), invoked=False
         )
+
+    async def _heartbeat_loop(
+        self,
+        *,
+        ledger: LedgerService,
+        key: LedgerKey,
+        owner_id: LeaseOwnerId,
+    ) -> None:
+        interval_s = ledger.heartbeat_interval.total_seconds()
+        while True:
+            await asyncio.sleep(interval_s)
+            try:
+                await ledger.heartbeat(idempotency_key=key, owner_id=owner_id)
+            except LedgerLeaseConflictError:
+                return
+            except Exception:
+                logger.exception(
+                    "Ledger heartbeat failed",
+                    extra={"idempotency_key": key},
+                )
+
+    async def _mark_uncertain(
+        self,
+        *,
+        ledger: LedgerService,
+        key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error_code: str,
+        error_type: str,
+    ) -> None:
+        with contextlib.suppress(LedgerLeaseConflictError):
+            await ledger.mark_uncertain(
+                idempotency_key=key,
+                owner_id=owner_id,
+                error={"code": error_code, "error_type": error_type},
+            )
 
     def evaluate(self, tool_name: str) -> PolicyEvaluation:
         """Evaluate the Policy for a Tool name."""
@@ -258,6 +338,13 @@ class ToolGate:
             )
             await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
         return request
+
+
+async def _stop_heartbeat(task: asyncio.Task[None]) -> None:
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 def _ledger_refusal(tool_name: str, code: RefusalCode) -> dict[str, JsonValue]:

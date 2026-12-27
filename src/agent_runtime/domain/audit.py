@@ -19,6 +19,7 @@ class AuditEventType(StrEnum):
     LEDGER_CLAIMED = "ledger.claimed"
     LEDGER_COMPLETED = "ledger.completed"
     LEDGER_FAILED = "ledger.failed"
+    LEDGER_UNCERTAIN = "ledger.uncertain"
     LEDGER_REPLAYED = "ledger.replayed"
 
 

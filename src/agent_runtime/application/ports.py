@@ -9,7 +9,13 @@ from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
-from agent_runtime.domain.ledger import LedgerDraft, LedgerEntry
+from agent_runtime.domain.ledger import (
+    ArgsHash,
+    LeaseOwnerId,
+    LedgerDraft,
+    LedgerEntry,
+    LedgerKey,
+)
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -323,19 +329,19 @@ class LedgerRepository(Protocol):
         """Atomically insert a claimed row, or return None when the key already exists."""
         ...
 
-    async def get(self, idempotency_key: str) -> LedgerEntry | None:
+    async def get(self, idempotency_key: LedgerKey) -> LedgerEntry | None:
         """Fetch one Ledger row by its idempotency key, or None when absent."""
         ...
 
     async def takeover(
         self,
         *,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        args_hash: str,
-        owner_id: str,
+        args_hash: ArgsHash,
+        owner_id: LeaseOwnerId,
         now: datetime,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
@@ -345,8 +351,8 @@ class LedgerRepository(Protocol):
     async def heartbeat(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
         """Extend the Lease of a claimed row only when owner_id matches, or return None."""
@@ -355,8 +361,8 @@ class LedgerRepository(Protocol):
     async def complete(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         result: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
@@ -366,10 +372,21 @@ class LedgerRepository(Protocol):
     async def fail(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         error: JsonValue,
         completed_at: datetime,
     ) -> LedgerEntry | None:
         """Mark a claimed row failed only for its owner and store the error."""
+        ...
+
+    async def mark_uncertain(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        """Mark a claimed row uncertain only for its owner and store the error."""
         ...

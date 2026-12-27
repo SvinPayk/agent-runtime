@@ -35,6 +35,7 @@ from tests.support.fixtures import (
 )
 from tests.support.llm_stub import (
     S3_NUL_ARGS,
+    S3_ONCE_ARGS,
     S3_PARALLEL_ARGS,
     S3_REPEAT_ARGS,
     RunningStub,
@@ -51,6 +52,7 @@ BASE_URL = os.environ.get("AGENT_RUNTIME_URL", "http://127.0.0.1:8000").rstrip("
 STUB_PORT = int(os.environ.get("LLM_STUB_PORT", "18089"))
 MCP_STUB_PORT = int(os.environ.get("MCP_STUB_PORT", "18091"))
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SECOND_AGENT_ID = "s3second"
 
 
 @pytest.fixture(scope="module")
@@ -126,11 +128,24 @@ def _ledger_rows(task_id: str) -> list[dict[str, object]]:
     return rows
 
 
-def _submit(client: httpx.Client, *, task: str, key: str) -> tuple[str, str]:
-    response = submit_run(client, task=task, idempotency_key=key, agent_id="default")
+def _submit(
+    client: httpx.Client, *, task: str, key: str, agent_id: str = "default"
+) -> tuple[str, str]:
+    response = submit_run(client, task=task, idempotency_key=key, agent_id=agent_id)
     assert response.status_code == 202, response.text
     body = cast(dict[str, object], response.json())
     return str(body["run_id"]), str(body["status"])
+
+
+def _compose_s3(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", "compose", "--profile", "s3", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 def test_stack_uses_s3_test_policy_with_controlled_mcp(
@@ -172,8 +187,8 @@ def test_repeated_write_replays_stored_result_without_second_mcp_effect(
     assert event_types == [
         "run.created",
         "ledger.claimed",
-        "tool.called",
         "ledger.completed",
+        "tool.called",
         "ledger.replayed",
     ]
     assert [event["tool_name"] for event in audit] == [
@@ -256,8 +271,8 @@ def test_parallel_write_calls_share_one_lease_and_one_mcp_side_effect(
     assert event_types == [
         "run.created",
         "ledger.claimed",
-        "tool.called",
         "ledger.completed",
+        "tool.called",
     ]
     assert "S3_PARALLEL_SECRET_VALUE" not in json.dumps(audit, ensure_ascii=False)
 
@@ -315,3 +330,382 @@ def test_write_args_with_nul_use_escaped_key_and_sanitized_jsonb_result(
     }
     assert "\\u0000" not in json.dumps(audit, ensure_ascii=False)
     assert "nulbyte" not in json.dumps(audit, ensure_ascii=False)
+
+
+def test_application_role_cannot_delete_tool_ledger_rows(
+    ledger_profile: None,
+    stub: RunningStub,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile, stub
+    key = f"e2e-s3-delete-deny-{uuid4().hex}"
+    task = "S3_WRITE_ONCE: write once via the controlled MCP server."
+    with api_client() as client:
+        run_id, _ = _submit(client, task=task, key=key)
+        run = wait_terminal(client, run_id, timeout_s=60.0)
+    assert run["status"] == "completed", run
+    rows = _ledger_rows(key)
+    assert len(rows) == 1
+    ledger_key = str(rows[0]["idempotency_key"])
+    assert mcp_stub.state.snapshot_calls() == [S3_ONCE_ARGS]
+
+    update_result = psql_as_app(
+        f"UPDATE tool_ledger SET tool_name = tool_name WHERE idempotency_key = '{ledger_key}'",
+        profile="s3",
+    )
+    assert update_result.returncode == 0, f"{update_result.stdout}\n{update_result.stderr}"
+
+    delete_result = psql_as_app(
+        f"DELETE FROM tool_ledger WHERE idempotency_key = '{ledger_key}'",
+        profile="s3",
+    )
+    assert delete_result.returncode != 0
+    assert "permission denied" in (delete_result.stdout + delete_result.stderr).lower()
+
+    after = psql_as_app(
+        f"SELECT count(*) FROM tool_ledger WHERE idempotency_key = '{ledger_key}'",
+        profile="s3",
+    )
+    assert after.returncode == 0, f"{after.stdout}\n{after.stderr}"
+    assert after.stdout.strip() == "1"
+
+
+def test_same_business_task_replays_across_different_run_ids_and_agents(
+    ledger_profile: None,
+    nacos_api: NacosConsoleApi,
+    stub: RunningStub,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile, stub
+    second_profile = build_profile_yaml(
+        agent_id=SECOND_AGENT_ID,
+        name="S3 ledger cross-run agent",
+        prompt={"key": DEMO_PROMPT_KEY, "label": "latest"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
+        tools=[STUB_TOOL_NAME],
+    )
+    nacos_api.publish_agent_profile(SECOND_AGENT_ID, second_profile)
+    container_name = f"s3-ledger-second-{uuid4().hex[:8]}"
+    key = f"e2e-s3-cross-run-{uuid4().hex}"
+    task = "S3_WRITE_ONCE: write once via the controlled MCP server."
+    try:
+        with api_client() as client:
+            first_run_id, _ = _submit(client, task=task, key=key)
+            first_run = wait_terminal(client, first_run_id, timeout_s=60.0)
+
+            stack_env = {
+                "MCP_SERVERS": os.environ.get(
+                    "MCP_SERVERS",
+                    "filesystem=http://mcp-filesystem:3001/mcp,"
+                    "memory=http://mcp-memory:3001/mcp,"
+                    f"ledgerstub=http://host.docker.internal:{MCP_STUB_PORT}/mcp",
+                ),
+                "TOOLS_CONFIG_PATH": os.environ.get(
+                    "TOOLS_CONFIG_PATH", "config/tools.s3-test.yaml"
+                ),
+                "LLM_BASE_URL": os.environ.get("LLM_BASE_URL", "http://host.docker.internal:18089"),
+                "LLM_API_KEY": os.environ.get("LLM_API_KEY", "stub-key"),
+            }
+            env_args = [
+                arg for name, value in stack_env.items() for arg in ("-e", f"{name}={value}")
+            ]
+            started = _compose_s3(
+                "run",
+                "-d",
+                "--no-deps",
+                "--name",
+                container_name,
+                "-e",
+                f"AGENT_ID={SECOND_AGENT_ID}",
+                "-e",
+                "RUN_MIGRATIONS=false",
+                *env_args,
+                "agent-runtime",
+                timeout=60,
+            )
+            assert started.returncode == 0, f"{started.stdout}\n{started.stderr}"
+
+            second_run_id, _ = _submit(client, task=task, key=key, agent_id=SECOND_AGENT_ID)
+            assert second_run_id != first_run_id
+            second_run = wait_terminal(client, second_run_id, timeout_s=60.0)
+            second_audit = run_audit(client, second_run_id)
+    finally:
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        with contextlib.suppress(Exception):
+            nacos_api.delete_config(f"agent.profile.{SECOND_AGENT_ID}")
+
+    assert first_run["status"] == "completed", first_run
+    assert second_run["status"] == "completed", second_run
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, second_run["output"])
+    assert mcp_stub.state.snapshot_calls() == [S3_ONCE_ARGS]
+    assert mcp_stub.state.snapshot_side_effects() == [S3_ONCE_ARGS]
+
+    event_types = [str(event["event_type"]) for event in second_audit]
+    assert event_types == ["run.created", "ledger.replayed"]
+    replayed = second_audit[1]
+    expected_key = compute_idempotency_key(task_id=key, tool_name=STUB_TOOL_NAME, args=S3_ONCE_ARGS)
+    assert replayed["actor"] == "runtime"
+    assert replayed["run_id"] == second_run_id
+    assert replayed["task_id"] == key
+    assert replayed["tool_name"] == STUB_TOOL_NAME
+    assert replayed["payload"] == {
+        "idempotency_key": expected_key,
+        "attempt": 1,
+        "status": "completed",
+    }
+
+    rows = _ledger_rows(key)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["idempotency_key"] == expected_key
+    assert row["run_id"] == first_run_id
+    assert row["status"] == "completed"
+    assert row["attempt"] == 1
+    assert row["result"] == {
+        "ok": True,
+        "key": "cross-run-entity",
+        "value": "S3_ONCE_SECRET_VALUE",
+        "effect_id": 1,
+    }
+
+
+_LEDGER_SQL_PROBE = """
+import asyncio
+import os
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import text
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from agent_runtime.domain.ledger import (
+    ArgsHash,
+    LeaseOwnerId,
+    LedgerDraft,
+    LedgerKey,
+    LedgerStatus,
+)
+from agent_runtime.domain.runs import RunId
+from agent_runtime.infrastructure.postgres_ledger import PostgresLedgerRepository
+
+
+async def main() -> None:
+    url = URL.create(
+        drivername="postgresql+asyncpg",
+        username=os.environ["POSTGRES_APP_USER"],
+        password=os.environ["POSTGRES_APP_PASSWORD"],
+        host=os.environ["POSTGRES_HOST"],
+        port=int(os.environ["POSTGRES_PORT"]),
+        database=os.environ["POSTGRES_DB"],
+    )
+    engine = create_async_engine(url)
+    try:
+        run_id = RunId(str(uuid4()))
+        task_id = "sql-probe-" + uuid4().hex
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO runs (id, agent_id, task_id, input, status, "
+                    "message_history, budget, usage, created_at, updated_at) "
+                    "VALUES (:id, 'default', :task_id, 'sql probe', 'completed', "
+                    "'[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now())"
+                ),
+                {"id": UUID(str(run_id)), "task_id": task_id},
+            )
+        repository = PostgresLedgerRepository(engine)
+        now = datetime.now(UTC)
+        owner_a = LeaseOwnerId("sql-owner-a")
+        owner_b = LeaseOwnerId("sql-owner-b")
+        args_hash = ArgsHash("h" * 64)
+        prefix = uuid4().hex
+        base = LedgerDraft(
+            idempotency_key=LedgerKey(prefix + "-1"),
+            run_id=run_id,
+            task_id=task_id,
+            tool_name="sql_tool",
+            args_hash=args_hash,
+            owner_id=owner_a,
+            lease_expires_at=now + timedelta(seconds=60),
+            claimed_at=now,
+        )
+
+        first = await repository.insert_claim(base)
+        assert first is not None
+        assert first.status is LedgerStatus.CLAIMED
+        assert first.attempt == 1
+        assert first.owner_id == owner_a
+        assert (
+            await repository.insert_claim(replace(base, owner_id=owner_b))
+        ) is None
+        loaded = await repository.get(base.idempotency_key)
+        assert loaded is not None
+        assert loaded.owner_id == owner_a
+        assert loaded.attempt == 1
+
+        renewed_expiry = now + timedelta(seconds=120)
+        assert (
+            await repository.heartbeat(
+                idempotency_key=base.idempotency_key,
+                owner_id=owner_b,
+                lease_expires_at=renewed_expiry,
+            )
+        ) is None
+        renewed = await repository.heartbeat(
+            idempotency_key=base.idempotency_key,
+            owner_id=owner_a,
+            lease_expires_at=renewed_expiry,
+        )
+        assert renewed is not None
+        assert renewed.owner_id == owner_a
+        assert renewed.lease_expires_at == renewed_expiry
+
+        assert (
+            await repository.complete(
+                idempotency_key=base.idempotency_key,
+                owner_id=owner_b,
+                result={"stale": True},
+                completed_at=now,
+            )
+        ) is None
+        completed = await repository.complete(
+            idempotency_key=base.idempotency_key,
+            owner_id=owner_a,
+            result={"value": 1, "nested": {"text": "a\\x00b"}},
+            completed_at=now + timedelta(seconds=1),
+        )
+        assert completed is not None
+        assert completed.status is LedgerStatus.COMPLETED
+        assert completed.result == {"value": 1, "nested": {"text": "ab"}}
+        assert completed.lease_expires_at is None
+
+        fail_key = LedgerKey(prefix + "-2")
+        claimed2 = await repository.insert_claim(replace(base, idempotency_key=fail_key))
+        assert claimed2 is not None
+        assert (
+            await repository.fail(
+                idempotency_key=fail_key,
+                owner_id=owner_b,
+                error={"code": "wrong-owner"},
+                completed_at=now,
+            )
+        ) is None
+        failed = await repository.fail(
+            idempotency_key=fail_key,
+            owner_id=owner_a,
+            error={"code": "confirmed"},
+            completed_at=now,
+        )
+        assert failed is not None
+        assert failed.status is LedgerStatus.FAILED
+        assert failed.error == {"code": "confirmed"}
+
+        uncertain_key = LedgerKey(prefix + "-3")
+        claimed3 = await repository.insert_claim(
+            replace(base, idempotency_key=uncertain_key)
+        )
+        assert claimed3 is not None
+        assert (
+            await repository.mark_uncertain(
+                idempotency_key=uncertain_key,
+                owner_id=owner_b,
+                error={"code": "wrong-owner"},
+                completed_at=now,
+            )
+        ) is None
+        uncertain = await repository.mark_uncertain(
+            idempotency_key=uncertain_key,
+            owner_id=owner_a,
+            error={"code": "ambiguous"},
+            completed_at=now,
+        )
+        assert uncertain is not None
+        assert uncertain.status is LedgerStatus.UNCERTAIN
+        assert uncertain.error == {"code": "ambiguous"}
+
+        takeover_key = LedgerKey(prefix + "-4")
+        claimed4 = await repository.insert_claim(
+            replace(base, idempotency_key=takeover_key)
+        )
+        assert claimed4 is not None
+        assert (
+            await repository.takeover(
+                idempotency_key=takeover_key,
+                run_id=run_id,
+                task_id=task_id,
+                tool_name="sql_tool",
+                args_hash=ArgsHash("i" * 64),
+                owner_id=owner_b,
+                now=now + timedelta(seconds=30),
+                lease_expires_at=now + timedelta(seconds=90),
+            )
+        ) is None
+        taken = await repository.takeover(
+            idempotency_key=takeover_key,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name="sql_tool",
+            args_hash=ArgsHash("i" * 64),
+            owner_id=owner_b,
+            now=now + timedelta(seconds=61),
+            lease_expires_at=now + timedelta(seconds=121),
+        )
+        assert taken is not None
+        assert taken.attempt == 2
+        assert taken.owner_id == owner_b
+        assert taken.status is LedgerStatus.CLAIMED
+        assert (
+            await repository.complete(
+                idempotency_key=takeover_key,
+                owner_id=owner_a,
+                result={"stale": True},
+                completed_at=now + timedelta(seconds=62),
+            )
+        ) is None
+        fresh = await repository.complete(
+            idempotency_key=takeover_key,
+            owner_id=owner_b,
+            result={"fresh": True},
+            completed_at=now + timedelta(seconds=62),
+        )
+        assert fresh is not None
+        assert fresh.attempt == 2
+        assert fresh.status is LedgerStatus.COMPLETED
+        assert fresh.result == {"fresh": True}
+    finally:
+        await engine.dispose()
+    print("LEDGER_SQL_OK")
+
+
+asyncio.run(main())
+"""
+
+
+def test_postgres_ledger_repository_atomic_sql_against_real_postgres(
+    ledger_profile: None,
+    stub: RunningStub,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile, stub, mcp_stub
+    # Run the probe through stdin so the script is not affected by shell/argv length limits.
+    result = subprocess.run(
+        ["docker", "compose", "--profile", "s3", "exec", "-T", "agent-runtime", "python", "-"],
+        cwd=REPO_ROOT,
+        input=_LEDGER_SQL_PROBE,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert result.stdout.strip().splitlines()[-1] == "LEDGER_SQL_OK"

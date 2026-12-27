@@ -29,6 +29,10 @@ def _quote_ident(name: str) -> str:
 def _grant_app_role(settings: Settings) -> None:
     app = _quote_ident(settings.postgres_app_user)
     op.execute(f"GRANT SELECT, INSERT, UPDATE ON TABLE tool_ledger TO {app}")
+    # 0002 grants DELETE on future tables via ALTER DEFAULT PRIVILEGES; Ledger rows are
+    # append/update-only for the runtime role, so revoke the inherited privileges explicitly.
+    op.execute(f"REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE tool_ledger FROM {app}")
+    op.execute("REVOKE ALL ON TABLE tool_ledger FROM PUBLIC")
 
 
 def upgrade() -> None:

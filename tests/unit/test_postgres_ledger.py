@@ -7,12 +7,13 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from agent_runtime.domain.ledger import LedgerStatus
+from agent_runtime.domain.ledger import ArgsHash, LedgerKey, LedgerStatus
 from agent_runtime.domain.runs import RunId
 from agent_runtime.infrastructure.postgres_ledger import PostgresLedgerRepository
 
 RUN_ID = RunId("00000000-0000-4000-8000-000000000001")
-KEY = "a" * 64
+KEY = LedgerKey("a" * 64)
+ARGS_HASH = ArgsHash("b" * 64)
 TIMESTAMP = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
 
 
@@ -22,7 +23,7 @@ def _ledger_row() -> dict[str, object]:
         "run_id": UUID(str(RUN_ID)),
         "task_id": "task-1",
         "tool_name": "write_tool",
-        "args_hash": "b" * 64,
+        "args_hash": ARGS_HASH,
         "status": "uncertain",
         "owner_id": None,
         "attempt": 2,
@@ -89,7 +90,7 @@ async def test_get_maps_uncertain_status_and_json_columns() -> None:
     assert entry.run_id == RUN_ID
     assert entry.task_id == "task-1"
     assert entry.tool_name == "write_tool"
-    assert entry.args_hash == "b" * 64
+    assert entry.args_hash == ARGS_HASH
     assert entry.status is LedgerStatus.UNCERTAIN
     assert entry.owner_id is None
     assert entry.attempt == 2

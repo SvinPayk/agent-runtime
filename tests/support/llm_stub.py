@@ -46,6 +46,7 @@ INVALID_FINAL_ARGS: JsonObject = {"unexpected": "invalid output shape"}
 S3_REPEAT_ARGS: JsonObject = {"key": "repeat-entity", "value": "S3_REPEAT_SECRET_VALUE"}
 S3_PARALLEL_ARGS: JsonObject = {"key": "parallel-entity", "value": "S3_PARALLEL_SECRET_VALUE"}
 S3_NUL_ARGS: JsonObject = {"key": "nul-entity", "value": "nul\u0000byte"}
+S3_ONCE_ARGS: JsonObject = {"key": "cross-run-entity", "value": "S3_ONCE_SECRET_VALUE"}
 
 PROMPT_TOKENS = 100
 COMPLETION_TOKENS = 20
@@ -405,6 +406,12 @@ def scripted_completion(body: JsonObject) -> JsonObject:
         if turns == 0:
             return _completion_with_tool_calls(
                 [("call_s3_nul", "stub_write", dict(S3_NUL_ARGS))], model
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    if _conversation_contains(body, "S3_WRITE_ONCE"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [("call_s3_once", "stub_write", dict(S3_ONCE_ARGS))], model
             )
         return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
 
