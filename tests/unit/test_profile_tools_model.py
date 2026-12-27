@@ -163,11 +163,11 @@ def test_profile_rejects_unknown_or_secret_config_with_structured_errors(
     assert "sk-secret" not in error.message
 
 
-def test_output_schema_property_named_like_secret_is_not_rejected() -> None:
+def test_secret_like_fields_anywhere_in_profile_including_output_schema_are_rejected() -> None:
     schema = {
         "type": "object",
-        "properties": {"token": {"type": "string"}},
-        "required": ["token"],
+        "properties": {"api_key": {"type": "string"}},
+        "required": ["api_key"],
     }
     content = build_profile_yaml(
         agent_id="default",
@@ -175,9 +175,12 @@ def test_output_schema_property_named_like_secret_is_not_rejected() -> None:
         output_schema=schema,
     )
 
-    profile = _parse(content)
+    with pytest.raises(AgentConfigurationError) as exc_info:
+        _parse(content)
 
-    assert profile.output_schema == schema
+    error = exc_info.value
+    assert error.code == "agent_profile_invalid"
+    assert "output_schema.properties.api_key" in error.message
 
 
 def test_policy_selection_intersects_git_policy_without_weakening_decisions() -> None:
@@ -440,6 +443,23 @@ async def test_readiness_probes_only_mcp_servers_selected_by_container_profile()
     source.available = False
     fallback = await probe.check_servers()
     assert set(fallback) == {"mcp_filesystem", "mcp_memory"}
+
+    source.available = True
+    source.configs["agent.profile.default"] = ConfigDocument(
+        data_id="agent.profile.default",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=build_profile_yaml(
+            agent_id="default",
+            name="Broken profile",
+            prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
+            skills=[],
+            output_schema=TEST_OUTPUT_SCHEMA,
+            tools=["missing_tool"],
+        ),
+        config_type="yaml",
+    )
+    assert await probe.check_servers() == {"agent_profile": False}
 
 
 def test_snapshot_fixture_includes_model_and_tool_decisions() -> None:

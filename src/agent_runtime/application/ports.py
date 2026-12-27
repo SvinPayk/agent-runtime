@@ -1,6 +1,6 @@
 """Ports (Protocols) that infrastructure adapters implement for the application layer."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
@@ -17,6 +17,7 @@ from agent_runtime.domain.runs import (
     RunId,
     RunUsage,
 )
+from agent_runtime.domain.tools import ToolSelection
 
 
 class DependencyProbe(Protocol):
@@ -123,8 +124,7 @@ class AgentTask:
     instructions: str
     output_schema: dict[str, JsonValue]
     model: ModelConfig
-    mcp_servers: tuple[str, ...] = ()
-    tools: tuple[str, ...] = ()
+    tool_selection: ToolSelection = field(default_factory=ToolSelection)
     required_servers: tuple[str, ...] = ()
 
 

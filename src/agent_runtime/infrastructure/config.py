@@ -55,7 +55,6 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
-        env_ignore_empty=True,
     )
 
     # Owner/admin credentials: used by Postgres init and Alembic migrations.
@@ -92,6 +91,13 @@ class Settings(BaseSettings):
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")
     langfuse_capture_content: bool = False
+
+    @field_validator("llm_temperature", mode="before")
+    @classmethod
+    def _empty_temperature_is_default(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("mcp_servers")
     @classmethod

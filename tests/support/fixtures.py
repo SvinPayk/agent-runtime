@@ -29,6 +29,7 @@ from agent_runtime.domain.tools import (
     ToolRegistry,
     ToolSelection,
     ToolSpec,
+    required_server_ids,
 )
 
 
@@ -229,12 +230,7 @@ def make_test_snapshot(
     skill_names = (TEST_SKILL_A_NAME, TEST_SKILL_B_NAME)
     schema = deepcopy(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA)
     selection = ToolSelection(servers=frozenset(mcp_servers), tools=frozenset(tools))
-    required_servers = tuple(
-        server_id
-        for server_id in TEST_REGISTRY.server_ids
-        if server_id in mcp_servers
-        or any(spec.name in tools for spec in TEST_REGISTRY.for_server(server_id))
-    )
+    required_servers = required_server_ids(TEST_REGISTRY, selection)
     return ProfileSnapshot(
         agent_id=agent_id,
         data_id=f"agent.profile.{agent_id}",

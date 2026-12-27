@@ -75,7 +75,7 @@ _Avoid_: права, permissions
 _Avoid_: фильтр, middleware, перехватчик
 
 **Structured refusal**:
-Структурированный ответ модели на запрещённый вызов Tool: код (`unknown_tool` / `policy_denied` / `human_only` / `tool_unavailable`), сообщение и следующее действие; Tool при этом не исполняется, а в аудит пишется `policy.denied`.
+Структурированный ответ модели на запрещённый вызов Tool: код (`unknown_tool` / `policy_denied` / `human_only` / `tool_unavailable`), сообщение и следующее действие; Tool при этом не исполняется, а в аудит пишется `policy.denied` (для известного, но не выбранного профилем Tool — причина `not_selected_by_profile` и код `tool_unavailable`).
 _Avoid_: ошибка валидации, исключение
 
 **Approval**:

@@ -1,6 +1,6 @@
 """Pydantic AI + DeepSeek adapter executing a Run with its snapshotted config and Tools."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import cast
 
@@ -39,7 +39,6 @@ from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import ModelConfig
 from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunUsage
-from agent_runtime.domain.tools import ToolSelection
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
 from agent_runtime.infrastructure.tool_gate_toolset import (
@@ -89,6 +88,30 @@ def _execution_error(code: str, message: str, exc: AgentRunError) -> AgentExecut
     )
 
 
+def _is_mcp_connection_failure(exc: BaseException) -> bool:
+    """Whether an exception chain describes a failure to reach a selected MCP Server."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ConnectionError, TimeoutError, OSError)):
+            return True
+        failure_type = type(current).__name__.lower()
+        module_root = type(current).__module__.split(".", 1)[0]
+        if "connect" in failure_type and module_root in {
+            "httpx",
+            "httpx2",
+            "httpcore",
+            "httpcore2",
+        }:
+            return True
+        message = str(current).lower()
+        if "failed to connect" in message:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class DeepSeekModelFactory:
     """Builds the env-configured DeepSeek model for each Run's snapshotted model name."""
 
@@ -119,28 +142,17 @@ class PydanticAIAgentRunner:
         self,
         *,
         gate: ToolGate,
-        model: Model | None = None,
-        model_factory: ModelFactory | None = None,
+        model_factory: ModelFactory,
         mcp_servers: Mapping[str, str] | None = None,
         toolset_factory: ToolsetFactory | None = None,
-        static_toolsets: Sequence[AbstractToolset[AgentRunDeps]] = (),
     ) -> None:
         self._gate = gate
-        self._model = model
         self._model_factory = model_factory
         self._mcp_servers = dict(mcp_servers or {})
         self._toolset_factory: ToolsetFactory = toolset_factory or _default_toolset_factory
-        self._static_toolsets = list(static_toolsets)
-
-    def _model_for(self, config: ModelConfig) -> Model | None:
-        if self._model is not None:
-            return self._model
-        if self._model_factory is None:
-            return None
-        return self._model_factory(config)
 
     def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
-        toolsets = list(self._static_toolsets)
+        toolsets: list[AbstractToolset[AgentRunDeps]] = []
         for server_id in task.required_servers:
             url = self._mcp_servers.get(server_id, "").strip()
             if not url:
@@ -149,22 +161,24 @@ class PydanticAIAgentRunner:
                     f"MCP server '{server_id}' selected by the Run snapshot has no configured "
                     "endpoint",
                 )
+            if not url.startswith(("http://", "https://")):
+                raise AgentExecutionError(
+                    "mcp_server_unavailable",
+                    f"MCP server '{server_id}' selected by the Run snapshot has an unsupported "
+                    "endpoint; expected an http(s) URL",
+                )
             toolsets.append(self._toolset_factory(server_id, url, gate))
         return toolsets
 
     async def run(self, task: AgentTask) -> AgentResult:
         """Execute one Run with its snapshotted instructions/schema/model/Tools."""
-        model = self._model_for(task.model)
+        model = self._model_factory(task.model)
         if model is None:
             raise AgentExecutionError(
                 "llm_not_configured",
                 "LLM_API_KEY is not configured; live DeepSeek runs are unavailable",
             )
-        selection = ToolSelection(
-            servers=frozenset(task.mcp_servers),
-            tools=frozenset(task.tools),
-        )
-        gate = self._gate.scoped(selection)
+        gate = self._gate.scoped(task.tool_selection)
         toolsets = self._toolsets_for(task, gate)
         refusal_toolset = build_policy_refusal_toolset(gate)
         structured_output = StructuredDict(deepcopy(task.output_schema), validate=True)
@@ -222,6 +236,15 @@ class PydanticAIAgentRunner:
         except AgentRunError as exc:
             raise _execution_error(
                 "agent_error", f"Agent run failed: {type(exc).__name__}", exc
+            ) from exc
+        except RuntimeError as exc:
+            if _is_mcp_connection_failure(exc):
+                raise AgentExecutionError(
+                    "mcp_server_unavailable",
+                    "An MCP server selected by the Run snapshot is unreachable",
+                ) from exc
+            raise AgentExecutionError(
+                "agent_error", f"Agent run failed: {type(exc).__name__}"
             ) from exc
 
         agent_usage = result.usage

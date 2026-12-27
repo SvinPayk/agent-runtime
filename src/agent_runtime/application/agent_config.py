@@ -32,7 +32,12 @@ from agent_runtime.domain.output_schema import (
     output_schema_sha256,
     validate_output_schema,
 )
-from agent_runtime.domain.tools import PolicyEngine, ToolRegistry, ToolSelection
+from agent_runtime.domain.tools import (
+    PolicyEngine,
+    ToolRegistry,
+    ToolSelection,
+    required_server_ids,
+)
 
 _SECRET_KEY_MARKERS = (
     "apikey",
@@ -188,9 +193,6 @@ def _find_secret_field(value: object, path: str = "") -> str | None:
     if isinstance(value, Mapping):
         for key, item in cast(Mapping[object, object], value).items():
             key_text = str(key)
-            # output_schema describes arbitrary JSON result data, not runtime credentials.
-            if key_text == "output_schema":
-                continue
             child_path = f"{path}.{key_text}" if path else key_text
             if _is_secret_key(key_text):
                 return child_path
@@ -337,7 +339,7 @@ class AgentConfigResolver:
 
     async def resolve(self, agent_id: AgentId) -> ProfileSnapshot:
         """Load and validate all config for an agent; fail with structured errors, no fallback."""
-        config, profile = await self._load_profile(agent_id)
+        data_id, config, profile = await self._load_profile(agent_id)
         required_servers = self._required_servers(profile)
         self._require_endpoints(agent_id, required_servers)
         prompt_doc = await self._source.get_prompt(
@@ -392,7 +394,7 @@ class AgentConfigResolver:
         tool_decisions = PolicyEngine(self._registry, selection).decisions()
         return ProfileSnapshot(
             agent_id=agent_id,
-            data_id=profile_data_id(agent_id),
+            data_id=data_id,
             md5=config.md5,
             sha256=sha256_text(config.content),
             prompt=PromptSnapshot(
@@ -415,10 +417,10 @@ class AgentConfigResolver:
 
     async def resolve_required_servers(self, agent_id: AgentId) -> tuple[str, ...]:
         """Return required MCP Server ids for an Agent Profile without loading instructions."""
-        _, profile = await self._load_profile(agent_id)
+        _, _, profile = await self._load_profile(agent_id)
         return self._required_servers(profile)
 
-    async def _load_profile(self, agent_id: AgentId) -> tuple[ConfigDocument, AgentProfile]:
+    async def _load_profile(self, agent_id: AgentId) -> tuple[str, ConfigDocument, AgentProfile]:
         data_id = profile_data_id(agent_id)
         config = await self._source.get_config(data_id)
         if config is None:
@@ -433,19 +435,14 @@ class AgentConfigResolver:
             registry=self._registry,
             default_model=self._default_model,
         )
-        return config, profile
+        return data_id, config, profile
 
     def _required_servers(self, profile: AgentProfile) -> tuple[str, ...]:
-        selected_servers = set(profile.mcp_servers)
-        selected_tools = set(profile.tools)
-        required: list[str] = []
-        for server_id in self._registry.server_ids:
-            server_tools = self._registry.for_server(server_id)
-            if server_id in selected_servers or any(
-                spec.name in selected_tools for spec in server_tools
-            ):
-                required.append(server_id)
-        return tuple(required)
+        selection = ToolSelection(
+            servers=frozenset(profile.mcp_servers),
+            tools=frozenset(profile.tools),
+        )
+        return required_server_ids(self._registry, selection)
 
     def _require_endpoints(self, agent_id: AgentId, required_servers: tuple[str, ...]) -> None:
         for server_id in required_servers:

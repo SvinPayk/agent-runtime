@@ -34,10 +34,20 @@ class RefusalCode(StrEnum):
     TOOL_UNAVAILABLE = "tool_unavailable"
 
 
+class DecisionReason(StrEnum):
+    """Stable reason explaining an effective Tool Policy decision."""
+
+    ALLOWED = "allowed"
+    APPROVAL_REQUIRED = "approval_required"
+    POLICY_DENIED = "policy_denied"
+    HUMAN_ONLY = "human_only"
+    UNKNOWN_TOOL = "unknown_tool"
+    NOT_SELECTED_BY_PROFILE = "not_selected_by_profile"
+
+
 WRITE_RISK_TIERS = frozenset({RiskTier.IDEMPOTENT_WRITE, RiskTier.NON_IDEMPOTENT_WRITE})
 RESERVED_TOOL_NAMES = frozenset({"final_result", "policy_refusal"})
 _EXPOSED_DECISIONS = frozenset({PolicyDecision.ALLOW, PolicyDecision.REQUIRE_APPROVAL})
-NOT_SELECTED_REASON = "not_selected_by_profile"
 
 NEXT_ACTION_FOR_REFUSAL = (
     "Do not call this tool again. Use only the tools listed in the tool definitions, "
@@ -115,7 +125,7 @@ class ToolDecision:
     policy: PolicyDecision
     selected: bool
     decision: PolicyDecision
-    reason: str
+    reason: DecisionReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,11 +134,22 @@ class PolicyEvaluation:
 
     tool_name: str
     decision: PolicyDecision
-    reason: str
+    reason: DecisionReason
     risk_tier: RiskTier | None
     policy: PolicyDecision | None
     spec: ToolSpec | None
     selected: bool = True
+
+
+def required_server_ids(registry: ToolRegistry, selection: ToolSelection) -> tuple[str, ...]:
+    """Return MCP Server ids needed to serve the selection, in registry order."""
+    required: list[str] = []
+    for server_id in registry.server_ids:
+        if server_id in selection.servers or any(
+            spec.name in selection.tools for spec in registry.for_server(server_id)
+        ):
+            required.append(server_id)
+    return tuple(required)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,11 +183,6 @@ class PolicyEngine:
         self._registry = registry
         self._selection = selection
 
-    @property
-    def registry(self) -> ToolRegistry:
-        """The underlying git-policy Tool registry."""
-        return self._registry
-
     def with_selection(self, selection: ToolSelection) -> "PolicyEngine":
         """Return an engine scoped to one Agent Profile selection."""
         return PolicyEngine(self._registry, selection)
@@ -178,7 +194,7 @@ class PolicyEngine:
             return PolicyEvaluation(
                 tool_name=tool_name,
                 decision=PolicyDecision.DENY,
-                reason="unknown_tool",
+                reason=DecisionReason.UNKNOWN_TOOL,
                 risk_tier=None,
                 policy=None,
                 spec=None,
@@ -187,26 +203,26 @@ class PolicyEngine:
         selected = self._selection is None or self._selection.selects(spec)
         if spec.risk_tier is RiskTier.HUMAN_ONLY or spec.policy is PolicyDecision.HUMAN_ONLY:
             return self._evaluation(
-                tool_name, spec, PolicyDecision.HUMAN_ONLY, "human_only", selected=selected
+                tool_name, spec, PolicyDecision.HUMAN_ONLY, DecisionReason.HUMAN_ONLY, selected
             )
         if spec.policy is PolicyDecision.DENY:
             return self._evaluation(
-                tool_name, spec, PolicyDecision.DENY, "policy_denied", selected=selected
+                tool_name, spec, PolicyDecision.DENY, DecisionReason.POLICY_DENIED, selected
             )
         if not selected:
             # Selection is a narrowing layer: it can hide an allowed Tool but never grant one.
             return self._evaluation(
-                tool_name, spec, PolicyDecision.DENY, NOT_SELECTED_REASON, selected=False
+                tool_name, spec, PolicyDecision.DENY, DecisionReason.NOT_SELECTED_BY_PROFILE, False
             )
         if spec.policy is PolicyDecision.REQUIRE_APPROVAL:
             return self._evaluation(
                 tool_name,
                 spec,
                 PolicyDecision.REQUIRE_APPROVAL,
-                "approval_required",
-                selected=True,
+                DecisionReason.APPROVAL_REQUIRED,
+                True,
             )
-        return self._evaluation(tool_name, spec, PolicyDecision.ALLOW, "allowed", selected=True)
+        return self._evaluation(tool_name, spec, PolicyDecision.ALLOW, DecisionReason.ALLOWED, True)
 
     def decisions(self) -> tuple[ToolDecision, ...]:
         """Return effective Policy decisions for every registered Tool in registry order."""
@@ -253,7 +269,7 @@ class PolicyEngine:
                 code=RefusalCode.HUMAN_ONLY,
                 message=f"Tool {name!r} is reserved for humans and cannot be called by the agent.",
             )
-        if evaluation.reason == NOT_SELECTED_REASON:
+        if evaluation.reason is DecisionReason.NOT_SELECTED_BY_PROFILE:
             return ToolRefusal(
                 tool_name=name,
                 code=RefusalCode.TOOL_UNAVAILABLE,
@@ -276,8 +292,7 @@ class PolicyEngine:
         tool_name: str,
         spec: ToolSpec,
         decision: PolicyDecision,
-        reason: str,
-        *,
+        reason: DecisionReason,
         selected: bool,
     ) -> PolicyEvaluation:
         return PolicyEvaluation(

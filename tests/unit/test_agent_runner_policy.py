@@ -39,6 +39,7 @@ from agent_runtime.domain.tools import (
     PolicyEngine,
     RiskTier,
     ToolRegistry,
+    ToolSelection,
     ToolSpec,
 )
 from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
@@ -77,6 +78,7 @@ class ScriptedModel:
         self.seen_output_parameters: list[list[dict[str, object]]] = []
         self.seen_instructions: list[str] = []
         self.seen_model_settings: list[dict[str, object]] = []
+        self.seen_thinking: list[object] = []
         self.tool_returns: list[list[ToolReturnPart]] = []
 
     def _response(self, parts: list[ToolCallPart]) -> ModelResponse:
@@ -92,6 +94,7 @@ class ScriptedModel:
         )
         self.seen_instructions.append(info.instructions or "")
         self.seen_model_settings.append(dict(info.model_settings or {}))
+        self.seen_thinking.append(info.model_request_parameters.thinking)
         last = messages[-1]
         self.tool_returns.append([part for part in last.parts if isinstance(part, ToolReturnPart)])
         if self._index < len(self._turns):
@@ -179,13 +182,13 @@ class RunnerHarness:
             server_id: str, url: str, gate: ToolGate
         ) -> AbstractToolset[AgentRunDeps]:
             assert server_id == "filesystem"
-            assert url == "fake://filesystem"
+            assert url == "http://fake/mcp"
             return wrap_with_gate(self.inner, server_id=server_id, gate=gate)
 
         self.runner = PydanticAIAgentRunner(
             gate=self.gate,
-            model=FunctionModel(script),
-            mcp_servers={"filesystem": "fake://filesystem"},
+            model_factory=lambda _config: FunctionModel(script),
+            mcp_servers={"filesystem": "http://fake/mcp"},
             toolset_factory=toolset_factory,
         )
 
@@ -208,8 +211,10 @@ class RunnerHarness:
                 instructions=instructions,
                 output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
                 model=model if model is not None else ModelConfig(name="deepseek-flash"),
-                mcp_servers=mcp_servers,
-                tools=tools,
+                tool_selection=ToolSelection(
+                    servers=frozenset(mcp_servers),
+                    tools=frozenset(tools),
+                ),
                 required_servers=required_servers,
             )
         )
@@ -467,7 +472,7 @@ async def test_runner_passes_snapshot_model_to_factory_and_applies_settings() ->
 
     def model_factory(config: ModelConfig) -> FunctionModel:
         seen_models.append(config)
-        return FunctionModel(script)
+        return FunctionModel(script, profile={"supports_thinking": True})
 
     runner = PydanticAIAgentRunner(gate=gate, model_factory=model_factory)
     model_config = ModelConfig(name="alt-model", thinking=True, temperature=0.35)
@@ -488,6 +493,7 @@ async def test_runner_passes_snapshot_model_to_factory_and_applies_settings() ->
     assert isinstance(result, AgentOutcome)
     assert seen_models == [model_config]
     assert script.seen_model_settings[0]["temperature"] == 0.35
+    assert script.seen_thinking[0] is True
 
 
 async def test_runner_fails_with_structured_error_when_selected_mcp_server_has_no_endpoint() -> (
@@ -501,7 +507,11 @@ async def test_runner_fails_with_structured_error_when_selected_mcp_server_has_n
         audit=audit,
         hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
     )
-    runner = PydanticAIAgentRunner(gate=gate, model=FunctionModel(script), mcp_servers={})
+    runner = PydanticAIAgentRunner(
+        gate=gate,
+        model_factory=lambda _config: FunctionModel(script),
+        mcp_servers={},
+    )
 
     with pytest.raises(AgentExecutionError) as exc_info:
         await runner.run(
@@ -521,3 +531,75 @@ async def test_runner_fails_with_structured_error_when_selected_mcp_server_has_n
     error = exc_info.value
     assert error.code == "mcp_server_unavailable"
     assert "filesystem" in error.message
+
+
+async def test_runner_reports_unreachable_mcp_server_as_mcp_server_unavailable() -> None:
+    script = ScriptedModel([])
+    clock = FakeClock()
+    audit = AuditService(InMemoryAuditRepository(), clock)
+    gate = ToolGate(
+        policy=PolicyEngine(ToolRegistry([])),
+        audit=audit,
+        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+    )
+    runner = PydanticAIAgentRunner(
+        gate=gate,
+        model_factory=lambda _config: FunctionModel(script),
+        mcp_servers={"filesystem": "http://127.0.0.1:1/mcp"},
+    )
+
+    with pytest.raises(AgentExecutionError) as exc_info:
+        await runner.run(
+            AgentTask(
+                run_id=RUN_ID,
+                idempotency_key=TASK_ID,
+                input="test task",
+                budget=RunBudget(),
+                agent_id=AgentId("default"),
+                instructions=TEST_INSTRUCTIONS,
+                output_schema=TEST_OUTPUT_SCHEMA,
+                model=ModelConfig(name="deepseek-flash"),
+                tool_selection=ToolSelection(servers=frozenset({"filesystem"})),
+                required_servers=("filesystem",),
+            )
+        )
+
+    error = exc_info.value
+    assert error.code == "mcp_server_unavailable"
+    assert "unreachable" in error.message
+
+
+async def test_runner_rejects_unsupported_mcp_endpoint_scheme_as_mcp_server_unavailable() -> None:
+    script = ScriptedModel([])
+    clock = FakeClock()
+    audit = AuditService(InMemoryAuditRepository(), clock)
+    gate = ToolGate(
+        policy=PolicyEngine(ToolRegistry([])),
+        audit=audit,
+        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+    )
+    runner = PydanticAIAgentRunner(
+        gate=gate,
+        model_factory=lambda _config: FunctionModel(script),
+        mcp_servers={"filesystem": "ws://127.0.0.1:1/mcp"},
+    )
+
+    with pytest.raises(AgentExecutionError) as exc_info:
+        await runner.run(
+            AgentTask(
+                run_id=RUN_ID,
+                idempotency_key=TASK_ID,
+                input="test task",
+                budget=RunBudget(),
+                agent_id=AgentId("default"),
+                instructions=TEST_INSTRUCTIONS,
+                output_schema=TEST_OUTPUT_SCHEMA,
+                model=ModelConfig(name="deepseek-flash"),
+                tool_selection=ToolSelection(servers=frozenset({"filesystem"})),
+                required_servers=("filesystem",),
+            )
+        )
+
+    error = exc_info.value
+    assert error.code == "mcp_server_unavailable"
+    assert "unsupported endpoint" in error.message

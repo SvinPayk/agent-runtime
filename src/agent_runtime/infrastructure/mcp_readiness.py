@@ -6,6 +6,10 @@ from collections.abc import Mapping
 from pydantic_ai.mcp import MCPToolset
 
 from agent_runtime.application.agent_config import AgentConfigResolver
+from agent_runtime.application.errors import (
+    AgentConfigurationError,
+    ConfigurationUnavailableError,
+)
 from agent_runtime.application.ports import DependencyProbe
 from agent_runtime.domain.agent_config import AgentId
 
@@ -61,12 +65,19 @@ class ProfileMcpReadinessProbe:
     async def _selected_servers(self) -> tuple[str, ...] | None:
         try:
             return await self._resolver.resolve_required_servers(self._agent_id)
-        except Exception:
+        except ConfigurationUnavailableError:
             return None
+        except AgentConfigurationError as exc:
+            if exc.code == "agent_profile_not_found":
+                return None
+            raise
 
     async def check_servers(self) -> dict[str, bool]:
         """Return one `mcp_<server_id>` readiness result per required/configured MCP Server."""
-        selected = await self._selected_servers()
+        try:
+            selected = await self._selected_servers()
+        except AgentConfigurationError:
+            return {"agent_profile": False}
         servers = tuple(self._server_urls) if selected is None else selected
         if not servers:
             return {}
@@ -96,17 +107,11 @@ class RuntimeReadinessProbe:
         self._nacos = nacos
         self._mcp = mcp
 
-    async def _safe_check(self, probe: DependencyProbe) -> bool:
-        try:
-            return await probe.check()
-        except Exception:
-            return False
-
     async def check(self) -> dict[str, bool]:
         """Return ordered named checks: database, selected MCP Servers, then nacos."""
         database, nacos, mcp_results = await asyncio.gather(
-            self._safe_check(self._database),
-            self._safe_check(self._nacos),
+            self._database.check(),
+            self._nacos.check(),
             self._mcp.check_servers(),
         )
         results: dict[str, bool] = {"database": database}

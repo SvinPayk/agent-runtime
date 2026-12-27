@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from typing import NewType, cast
 
 from agent_runtime.domain.json import JsonValue, to_json_object
-from agent_runtime.domain.tools import PolicyDecision, RiskTier, ToolDecision
+from agent_runtime.domain.tools import (
+    DecisionReason,
+    PolicyDecision,
+    RiskTier,
+    ToolDecision,
+)
 
 AgentId = NewType("AgentId", str)
 
@@ -149,7 +154,8 @@ class ProfileSnapshot:
         return sha256_text(canonical)
 
 
-def _model_to_json(model: ModelConfig) -> dict[str, JsonValue]:
+def model_config_to_json(model: ModelConfig) -> dict[str, JsonValue]:
+    """Serialize Model settings for snapshots and audit payloads."""
     return {
         "name": model.name,
         "thinking": model.thinking,
@@ -165,13 +171,12 @@ def _tool_decision_to_json(decision: ToolDecision) -> dict[str, JsonValue]:
         "policy": decision.policy.value,
         "selected": decision.selected,
         "decision": decision.decision.value,
-        "reason": decision.reason,
+        "reason": decision.reason.value,
     }
 
 
-def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
+def _snapshot_metadata_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
     return {
-        "agent_id": str(snapshot.agent_id),
         "profile": {
             "data_id": snapshot.data_id,
             "md5": snapshot.md5,
@@ -194,14 +199,21 @@ def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
             }
             for skill in snapshot.skills
         ],
-        "instructions": snapshot.instructions,
-        "output_schema": snapshot.output_schema,
         "output_schema_sha256": snapshot.output_schema_sha256,
-        "model": _model_to_json(snapshot.model),
+        "model": model_config_to_json(snapshot.model),
         "mcp_servers": list(snapshot.mcp_servers),
         "tools": list(snapshot.tools),
         "required_servers": list(snapshot.required_servers),
         "tool_decisions": [_tool_decision_to_json(item) for item in snapshot.tool_decisions],
+    }
+
+
+def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
+    return {
+        "agent_id": str(snapshot.agent_id),
+        **_snapshot_metadata_json(snapshot),
+        "instructions": snapshot.instructions,
+        "output_schema": snapshot.output_schema,
     }
 
 
@@ -216,34 +228,7 @@ def profile_snapshot_audit_summary(snapshot: ProfileSnapshot) -> dict[str, JsonV
     """Return the audit-safe summary: versions, hashes, model and Tool decisions only."""
     return {
         "hash": snapshot.digest,
-        "profile": {
-            "data_id": snapshot.data_id,
-            "md5": snapshot.md5,
-            "sha256": snapshot.sha256,
-        },
-        "prompt": {
-            "key": snapshot.prompt.key,
-            "version": snapshot.prompt.version,
-            "label": snapshot.prompt.label,
-            "md5": snapshot.prompt.md5,
-            "sha256": snapshot.prompt.sha256,
-        },
-        "skills": [
-            {
-                "name": skill.name,
-                "version": skill.version,
-                "label": skill.label,
-                "md5": skill.md5,
-                "sha256": skill.sha256,
-            }
-            for skill in snapshot.skills
-        ],
-        "output_schema_sha256": snapshot.output_schema_sha256,
-        "model": _model_to_json(snapshot.model),
-        "mcp_servers": list(snapshot.mcp_servers),
-        "tools": list(snapshot.tools),
-        "required_servers": list(snapshot.required_servers),
-        "tool_decisions": [_tool_decision_to_json(item) for item in snapshot.tool_decisions],
+        **_snapshot_metadata_json(snapshot),
     }
 
 
@@ -315,6 +300,7 @@ def _parse_tool_decisions(value: object) -> tuple[ToolDecision, ...]:
             decision = PolicyDecision(
                 _require_str(raw.get("decision"), "tool_decisions[].decision")
             )
+            reason = DecisionReason(_require_str(raw.get("reason"), "tool_decisions[].reason"))
         except ValueError as exc:
             raise ValueError(f"profile_snapshot.tool_decisions[] is invalid: {exc}") from exc
         decisions.append(
@@ -325,7 +311,7 @@ def _parse_tool_decisions(value: object) -> tuple[ToolDecision, ...]:
                 policy=policy,
                 selected=_require_bool(raw.get("selected"), "tool_decisions[].selected"),
                 decision=decision,
-                reason=_require_str(raw.get("reason"), "tool_decisions[].reason"),
+                reason=reason,
             )
         )
     return tuple(decisions)
