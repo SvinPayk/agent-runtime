@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
 
+    nacos_url: str = "http://nacos:8848"
+    nacos_namespace: str = "public"
+    nacos_group: str = "DEFAULT_GROUP"
+    nacos_username: str = "nacos"
+    nacos_password: SecretStr
+
     langfuse_tracing_enabled: bool = False
     langfuse_host: str = ""
     langfuse_public_key: SecretStr = SecretStr("")
