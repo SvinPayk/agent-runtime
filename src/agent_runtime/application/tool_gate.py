@@ -115,14 +115,22 @@ class ToolGate:
         )
         return refusal.to_json()
 
-    async def record_tool_called(self, *, run_id: RunId, task_id: str, tool_name: str) -> None:
-        """Record audit tool.called after an allowed MCP Tool invocation succeeded."""
+    async def record_tool_called(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        """Record audit tool.called after an allowed Tool invocation."""
         evaluation = self._policy.evaluate(tool_name)
         await self._audit.record_tool_called(
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
             risk_tier=evaluation.risk_tier,
+            details=details,
         )
 
     async def request_approval(

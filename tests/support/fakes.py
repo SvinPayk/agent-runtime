@@ -82,6 +82,7 @@ class InMemoryRunRepository:
             updated_at=draft.created_at,
             finished_at=None,
             profile_snapshot=draft.profile_snapshot,
+            parent_run_id=draft.parent_run_id,
         )
         self.runs_by_id[draft.id] = run
         self.runs_by_key[conflict_key] = draft.id

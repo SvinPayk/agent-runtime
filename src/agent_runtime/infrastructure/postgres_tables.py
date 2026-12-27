@@ -21,6 +21,7 @@ runs_table = Table(
     metadata,
     Column("id", PgUUID(as_uuid=True), primary_key=True),
     Column("agent_id", Text, nullable=False),
+    Column("parent_run_id", PgUUID(as_uuid=True), ForeignKey("runs.id"), nullable=True),
     Column("task_id", Text, nullable=False),
     Column("input", Text, nullable=False),
     Column("status", Text, nullable=False),
@@ -35,6 +36,7 @@ runs_table = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("finished_at", DateTime(timezone=True), nullable=True),
 )
+Index("runs_parent_run_id_idx", runs_table.c.parent_run_id)
 
 hitl_requests_table = Table(
     "hitl_requests",

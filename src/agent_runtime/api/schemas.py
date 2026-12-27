@@ -84,6 +84,7 @@ class RunResponse(BaseModel):
 
     run_id: str
     agent_id: str
+    parent_run_id: str | None
     status: RunStatus
     output: dict[str, JsonValue] | None
     usage: RunUsageResponse
@@ -98,6 +99,7 @@ class RunResponse(BaseModel):
         return cls(
             run_id=str(run.id),
             agent_id=str(run.agent_id),
+            parent_run_id=str(run.parent_run_id) if run.parent_run_id is not None else None,
             status=run.status,
             output=run.output,
             usage=RunUsageResponse.from_usage(run.usage),

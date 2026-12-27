@@ -58,6 +58,14 @@ class AgentExecutionError(RuntimeError):
         self.usage = usage
 
 
+class A2ADelegationTransportError(RuntimeError):
+    """Raised when the target A2A endpoint or Agent Card cannot be reached."""
+
+
+class A2ADelegationProtocolError(RuntimeError):
+    """Raised when the target A2A endpoint returns an invalid card or protocol response."""
+
+
 class PolicyViolationError(RuntimeError):
     """Raised when runtime code asks for an action Policy does not allow."""
 

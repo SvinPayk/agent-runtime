@@ -3,10 +3,13 @@
 import pytest
 
 from agent_runtime.domain.runs import (
+    InvalidParentRunError,
     InvalidRunTransitionError,
     InvalidTaskError,
+    RunId,
     RunStatus,
     can_transition,
+    parse_parent_run_id,
     parse_task,
     require_transition,
 )
@@ -59,6 +62,18 @@ def test_parse_task_rejects_invalid_idempotency_keys(key: str) -> None:
 def test_parse_task_rejects_blank_or_oversized_task_text(task: str) -> None:
     with pytest.raises(InvalidTaskError):
         parse_task(task=task, idempotency_key="valid-key")
+
+
+def test_parse_parent_run_id_normalizes_uuids_and_rejects_invalid_values() -> None:
+    assert parse_parent_run_id("00000000-0000-4000-8000-00000000000a") == RunId(
+        "00000000-0000-4000-8000-00000000000a"
+    )
+    assert parse_parent_run_id("00000000-0000-4000-8000-00000000000A") == RunId(
+        "00000000-0000-4000-8000-00000000000a"
+    )
+    for invalid in ("", "   ", "not-a-uuid", "00000000-0000-4000-8000"):
+        with pytest.raises(InvalidParentRunError):
+            parse_parent_run_id(invalid)
 
 
 def test_run_status_allows_only_forward_transitions() -> None:

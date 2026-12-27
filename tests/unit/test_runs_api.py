@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
@@ -34,7 +35,14 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.runs import JsonValue, RunError, RunId, RunStatus, RunUsage
+from agent_runtime.domain.runs import (
+    InvalidParentRunError,
+    JsonValue,
+    RunError,
+    RunId,
+    RunStatus,
+    RunUsage,
+)
 
 VALID_OUTPUT: dict[str, JsonValue] = {
     "answer": "Arbitrary validated JSON object",
@@ -455,6 +463,58 @@ async def test_agent_id_is_optional_and_idempotency_key_is_scoped_by_agent() -> 
         "default",
         "second-agent",
     ]
+
+
+async def test_child_run_exposes_parent_run_id_in_get_and_run_created_audit() -> None:
+    harness = ApiHarness()
+    parent = await harness.run_service.submit(
+        task="Parent task", idempotency_key="parent-key", agent_id="default"
+    )
+
+    async with harness.client() as client:
+        parent_response = await client.get(f"/runs/{parent.run.id}")
+        child = await harness.run_service.submit(
+            task="Child task",
+            idempotency_key="child-key",
+            agent_id="default",
+            parent_run_id=str(parent.run.id),
+        )
+        child_response = await client.get(f"/runs/{child.run.id}")
+
+    assert parent_response.json()["parent_run_id"] is None
+    assert child.run.parent_run_id == parent.run.id
+    assert child_response.status_code == 200
+    assert child_response.json()["parent_run_id"] == str(parent.run.id)
+    created_payloads = [
+        event.payload
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.RUN_CREATED
+    ]
+    assert "parent_run_id" not in created_payloads[0]
+    assert created_payloads[1]["agent_id"] == "default"
+    assert created_payloads[1]["parent_run_id"] == str(parent.run.id)
+
+
+async def test_submit_rejects_invalid_or_missing_parent_run_without_creating_child() -> None:
+    harness = ApiHarness()
+
+    with pytest.raises(InvalidParentRunError):
+        await harness.run_service.submit(
+            task="Child task",
+            idempotency_key="bad-parent-shape",
+            agent_id="default",
+            parent_run_id="not-a-uuid",
+        )
+    with pytest.raises(InvalidParentRunError):
+        await harness.run_service.submit(
+            task="Child task",
+            idempotency_key="missing-parent",
+            agent_id="default",
+            parent_run_id="00000000-0000-4000-8000-999999999999",
+        )
+
+    assert harness.repository.runs_by_id == {}
+    assert harness.audit_repository.events == []
 
 
 async def test_invalid_agent_id_returns_422_without_creating_a_run() -> None:

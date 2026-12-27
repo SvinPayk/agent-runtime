@@ -6,6 +6,8 @@
 #   - policy "deny" / "human_only" -> never shown to the model and never executed
 # Anything published by an MCP Server but not listed here stays hidden and uncallable.
 # Write-risk tools must name the verifier used for read-back verification.
+# `runtime: true` marks Tools implemented in-process by the Agent Runtime: they need no
+# MCP_SERVERS endpoint and are not probed by /ready.
 
 servers:
   - id: filesystem
@@ -48,3 +50,11 @@ servers:
         risk_tier: non_idempotent_write
         policy: require_approval
         verify: memory.open_nodes
+
+  - id: runtime
+    runtime: true
+    tools:
+      - name: delegate_to_agent
+        risk_tier: idempotent_write
+        policy: allow
+        verify: delegate_to_agent

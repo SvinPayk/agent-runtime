@@ -1,9 +1,11 @@
 """Ports (Protocols) that infrastructure adapters implement for the application layer."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
+from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
@@ -198,6 +200,32 @@ class AgentRunner(Protocol):
 
     async def run(self, task: AgentTask) -> AgentResult:
         """Run the agent; raise AgentExecutionError for confirmed failures."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class A2ADelegationResult:
+    """Protocol-neutral outcome of one outbound A2A SendMessage delegation."""
+
+    task_id: str
+    state: A2ATaskState
+    output: dict[str, JsonValue] | None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class A2ADelegationClient(Protocol):
+    """Outbound A2A client port: resolves a card URL and sends one blocking message."""
+
+    async def send_message(
+        self,
+        *,
+        agent_card_url: str,
+        message_id: str,
+        text: str,
+        metadata: Mapping[str, str],
+    ) -> A2ADelegationResult:
+        """Send a blocking A2A message and return the resulting Task state/output."""
         ...
 
 

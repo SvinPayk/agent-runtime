@@ -65,6 +65,7 @@ def _valid_profile_mapping(
     model: object = None,
     mcp_servers: object = None,
     tools: object = None,
+    agent_card_url: object = None,
 ) -> str:
     mapping: dict[str, object] = {
         "id": "default",
@@ -79,6 +80,8 @@ def _valid_profile_mapping(
         mapping["mcp_servers"] = mcp_servers
     if tools is not None:
         mapping["tools"] = tools
+    if agent_card_url is not None:
+        mapping["agent_card_url"] = agent_card_url
     return str(yaml.safe_dump(mapping, sort_keys=False))
 
 
@@ -108,6 +111,15 @@ async def test_profile_parses_servers_tools_and_model_with_env_defaults() -> Non
     assert defaults.model == env_model
     assert defaults.mcp_servers == ()
     assert defaults.tools == ()
+    assert defaults.agent_card_url is None
+
+    external = _parse(
+        _valid_profile_mapping(
+            agent_card_url="http://external-a2a:9000/.well-known/agent-card.json"
+        ),
+        env_model,
+    )
+    assert external.agent_card_url == "http://external-a2a:9000/.well-known/agent-card.json"
 
 
 @pytest.mark.parametrize(
@@ -142,6 +154,22 @@ async def test_profile_parses_servers_tools_and_model_with_env_defaults() -> Non
         (
             _valid_profile_mapping(model={"name": "  "}),
             "model.name",
+        ),
+        (
+            _valid_profile_mapping(agent_card_url="ftp://external-a2a/card.json"),
+            "agent_card_url",
+        ),
+        (
+            _valid_profile_mapping(agent_card_url="/relative/card.json"),
+            "agent_card_url",
+        ),
+        (
+            _valid_profile_mapping(agent_card_url="   "),
+            "agent_card_url",
+        ),
+        (
+            _valid_profile_mapping(agent_card_url=123),
+            "agent_card_url",
         ),
         (
             "id: default\nprompt:\n  key: unit-prompt\n  label: latest\n"
@@ -300,6 +328,66 @@ async def test_resolver_snapshots_selected_tools_model_decisions_and_audit_summa
     assert "UNIT_PROMPT_MARKER" not in summary_text
     assert "properties" not in summary_text
     assert "sk-secret" not in summary_text
+
+
+async def test_resolver_treats_runtime_delegate_tool_as_selected_without_mcp_endpoint() -> None:
+    source = make_test_config_source()
+    source.configs["agent.profile.coordinator"] = ConfigDocument(
+        data_id="agent.profile.coordinator",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=build_profile_yaml(
+            agent_id="coordinator",
+            name="Coordinator",
+            prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
+            skills=[],
+            output_schema=NOTES_OUTPUT_SCHEMA,
+            tools=["delegate_to_agent"],
+        ),
+        md5="coordinator-md5",
+        config_type="yaml",
+    )
+    resolver = make_test_resolver(source)
+
+    snapshot = await resolver.resolve(AgentId("coordinator"))
+
+    assert snapshot.tools == ("delegate_to_agent",)
+    assert snapshot.mcp_servers == ()
+    assert snapshot.required_servers == ()
+    decisions = {item.name: item for item in snapshot.tool_decisions}
+    assert decisions["delegate_to_agent"].selected is True
+    assert decisions["delegate_to_agent"].decision is PolicyDecision.ALLOW
+    assert decisions["read_text_file"].decision is PolicyDecision.DENY
+    assert decisions["read_text_file"].reason == "not_selected_by_profile"
+
+
+async def test_readiness_skips_runtime_delegate_tool_that_has_no_mcp_endpoint() -> None:
+    source = make_test_config_source()
+    source.configs["agent.profile.coordinator"] = ConfigDocument(
+        data_id="agent.profile.coordinator",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=build_profile_yaml(
+            agent_id="coordinator",
+            name="Coordinator",
+            prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
+            skills=[],
+            output_schema=NOTES_OUTPUT_SCHEMA,
+            tools=["delegate_to_agent"],
+        ),
+        config_type="yaml",
+    )
+    probe = ProfileMcpReadinessProbe(
+        resolver=make_test_resolver(source),
+        agent_id=AgentId("coordinator"),
+        server_urls={
+            "filesystem": f"http://127.0.0.1:{_unused_port()}/mcp",
+            "memory": f"http://127.0.0.1:{_unused_port()}/mcp",
+        },
+        timeout_s=0.05,
+    )
+
+    assert await probe.check_servers() == {}
 
 
 async def test_resolver_reports_missing_endpoint_for_selected_mcp_server() -> None:

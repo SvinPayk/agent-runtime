@@ -36,6 +36,9 @@ _ALL_ENV_NAMES = (
     "TOOLS_CONFIG_PATH",
     "WORKER_POLL_INTERVAL_S",
     "AGENT_ID",
+    "A2A_PORT",
+    "A2A_PUBLIC_URL",
+    "A2A_CLIENT_TIMEOUT_S",
     "LANGFUSE_TRACING_ENABLED",
     "LANGFUSE_HOST",
     "LANGFUSE_PUBLIC_KEY",
@@ -93,6 +96,8 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.tools_config_path == Path("config/tools.yaml")
     assert settings.worker_poll_interval_s == 0.25
     assert settings.agent_id == "default"
+    assert settings.a2a_port == 8001
+    assert settings.a2a_client_timeout_s == 60.0
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
     assert settings.nacos_url == "http://nacos:8848"
@@ -157,6 +162,7 @@ def test_settings_reads_s1_runtime_overrides(
     monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
     monkeypatch.setenv("AGENT_ID", "second-agent")
+    monkeypatch.setenv("A2A_CLIENT_TIMEOUT_S", "12.5")
     monkeypatch.setenv("NACOS_URL", "http://127.0.0.1:38848")
     monkeypatch.setenv("NACOS_NAMESPACE", "agent-runtime-ns")
     monkeypatch.setenv("NACOS_GROUP", "AGENT_RUNTIME_GROUP")
@@ -178,6 +184,7 @@ def test_settings_reads_s1_runtime_overrides(
     assert settings.tools_config_path == Path("custom/tools.yaml")
     assert settings.worker_poll_interval_s == 0.1
     assert settings.agent_id == "second-agent"
+    assert settings.a2a_client_timeout_s == 12.5
     assert settings.nacos_url == "http://127.0.0.1:38848"
     assert settings.nacos_namespace == "agent-runtime-ns"
     assert settings.nacos_group == "AGENT_RUNTIME_GROUP"

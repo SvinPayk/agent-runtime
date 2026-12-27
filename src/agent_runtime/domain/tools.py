@@ -47,6 +47,7 @@ class DecisionReason(StrEnum):
 
 WRITE_RISK_TIERS = frozenset({RiskTier.IDEMPOTENT_WRITE, RiskTier.NON_IDEMPOTENT_WRITE})
 RESERVED_TOOL_NAMES = frozenset({"final_result", "policy_refusal"})
+RUNTIME_SERVER_ID = "runtime"
 _EXPOSED_DECISIONS = frozenset({PolicyDecision.ALLOW, PolicyDecision.REQUIRE_APPROVAL})
 
 NEXT_ACTION_FOR_REFUSAL = (
@@ -64,6 +65,7 @@ class ToolSpec:
     risk_tier: RiskTier
     policy: PolicyDecision
     verifier: str | None = None
+    runtime: bool = False
 
 
 class ToolRegistry:
@@ -83,6 +85,11 @@ class ToolRegistry:
         self._by_name = by_name
         self._by_server = {server: tuple(items) for server, items in by_server.items()}
         self._server_ids = tuple(by_server)
+        self._runtime_server_ids = frozenset(
+            server
+            for server, items in self._by_server.items()
+            if server == RUNTIME_SERVER_ID or any(item.runtime for item in items)
+        )
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
@@ -91,8 +98,13 @@ class ToolRegistry:
 
     @property
     def server_ids(self) -> tuple[str, ...]:
-        """MCP Server ids present in the registry, in registration order."""
+        """Server ids present in the registry, in registration order."""
         return self._server_ids
+
+    @property
+    def runtime_server_ids(self) -> frozenset[str]:
+        """Server ids whose Tools are provided in-process by the runtime, not MCP."""
+        return self._runtime_server_ids
 
     def get(self, tool_name: str) -> ToolSpec | None:
         """Return the spec of a registered tool, or None for an unknown tool."""
@@ -142,9 +154,15 @@ class PolicyEvaluation:
 
 
 def required_server_ids(registry: ToolRegistry, selection: ToolSelection) -> tuple[str, ...]:
-    """Return MCP Server ids needed to serve the selection, in registry order."""
+    """Return MCP Server ids needed to serve the selection, in registry order.
+
+    Runtime-owned servers (such as the in-process delegation Tool) never need an MCP
+    endpoint or readiness probe, so they are excluded.
+    """
     required: list[str] = []
     for server_id in registry.server_ids:
+        if server_id in registry.runtime_server_ids:
+            continue
         if server_id in selection.servers or any(
             spec.name in selection.tools for spec in registry.for_server(server_id)
         ):
