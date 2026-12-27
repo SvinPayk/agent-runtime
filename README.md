@@ -2,11 +2,11 @@
 
 Локальный Docker-стенд агентского рантайма с governance-механиками: политика инструментов, Ledger идемпотентности, durable HITL, append-only аудит и бюджеты. Стенд собирается по слайсам `S0…S5`; план и принятые решения — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), [PRINCIPLES.md](PRINCIPLES.md), [GLOSSARY.md](GLOSSARY.md) и [docs/adr/](docs/adr/). Пошаговое практическое руководство по текущему состоянию — в [GUIDE.md](GUIDE.md).
 
-Сейчас реализованы **S0 «Живой каркас стенда»**, **S1 «Базовый runtime»** и **S2 «Policy, Risk tier и аудит»**: `agent-runtime` (FastAPI + фоновый воркер + CLI), `postgres`, `mcp-filesystem` и `mcp-memory` поднимаются профилем `s2`; агент на Pydantic AI + DeepSeek читает демо-заметки через read-only MCP и возвращает типизированный `NotesReport` (`summary`, `entities`, `observations`, `sources`). Реестр `config/tools.yaml` задаёт Risk tier, Policy и верификатор для каждого Tool; действует deny-by-default, каждый вызов проходит через `PolicyEngine`/`ToolGate` и оставляет запись в append-only `audit_events`. Чтение `mcp-memory` разрешено, а write-вызовы (`create_entities`, `add_observations`) требуют Approval: без него MCP не вызывается, Run уходит в `waiting_hitl`, а pending-запрос виден в `GET /hitl?status=pending` и CLI `runtime inbox` (возобновление — в S4). Run, его история и audit-цепочка доступны через API и CLI.
+Сейчас реализованы **S0 «Живой каркас стенда»**, **S1 «Базовый runtime»**, **S2 «Policy, Risk tier и аудит»** и **S2.5a-1 «Nacos в Docker-стенде и обязательная зависимость readiness»**: `agent-runtime` (FastAPI + фоновый воркер + CLI), `postgres`, `mcp-filesystem`, `mcp-memory` и `nacos` поднимаются профилем `s2.5`; агент на Pydantic AI + DeepSeek читает демо-заметки через read-only MCP и возвращает типизированный `NotesReport` (`summary`, `entities`, `observations`, `sources`). Реестр `config/tools.yaml` задаёт Risk tier, Policy и верификатор для каждого Tool; действует deny-by-default, каждый вызов проходит через `PolicyEngine`/`ToolGate` и оставляет запись в append-only `audit_events`. Чтение `mcp-memory` разрешено, а write-вызовы (`create_entities`, `add_observations`) требуют Approval: без него MCP не вызывается, Run уходит в `waiting_hitl`, а pending-запрос виден в `GET /hitl?status=pending` и CLI `runtime inbox` (возобновление — в S4). Run, его история и audit-цепочка доступны через API и CLI. Локальный Nacos 3.3.1 — обязательный конфиг-источник для новых Runs: `GET /ready` публикует проверку `nacos`, порт чтения конфигурации/промптов/скиллов живёт в `application` (адаптер Client/Admin API v3 — в `infrastructure`), а при недоступном Nacos новые Runs не создаются/не стартуют (`503` с кодом `nacos_unavailable`). Переезд Prompt/Skill/Agent Profile в Nacos — следующие тикеты S2.5a.
 
 ## Предусловия
 
-- **Docker Desktop** запущен (Docker 29+, Compose v5+). Образы `node:24-alpine`, `postgres:18-alpine`, `python:3.12-slim` и `ghcr.io/astral-sh/uv:0.11.13` скачиваются при первой сборке.
+- **Docker Desktop** запущен (Docker 29+, Compose v5+). Образы `node:24-alpine`, `postgres:18-alpine`, `python:3.12-slim`, `nacos/nacos-server:v3.3.1` и `ghcr.io/astral-sh/uv:0.11.13` скачиваются при первой сборке.
 - **uv** и **Python 3.12** — для локальных гейтов качества (`uv sync` создаёт `.venv`).
 - **Ключ DeepSeek** (`LLM_API_KEY`) — нужен только для живых прогонов агента; для e2e со stub и тестов по умолчанию не требуется.
 - Ключи **Langfuse Cloud** опциональны: трейсинг по умолчанию выключен (`LANGFUSE_TRACING_ENABLED=false`), содержимое сообщений не отправляется (`LANGFUSE_CAPTURE_CONTENT=false`).
@@ -16,15 +16,15 @@
 ```powershell
 # 1. Локальный .env (в git не попадает; в репозитории только .env.example)
 Copy-Item .env.example .env
-# Задайте в .env как минимум POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD и LLM_API_KEY
+# Задайте в .env как минимум POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, NACOS_PASSWORD и LLM_API_KEY
 # (для живого DeepSeek: LLM_BASE_URL=https://api.deepseek.com, LLM_MODEL=deepseek-flash)
 # MCP_MEMORY_URL оставьте пустым для профиля s1 (filesystem only) или задайте
-# http://mcp-memory:3001/mcp для профиля s2.
+# http://mcp-memory:3001/mcp для профиля s2/s2.5.
 
-# 2. Поднять стенд S1 и дождаться healthy всех трёх сервисов
+# 2. Поднять стенд S1 (postgres + nacos + mcp-filesystem + agent-runtime) и дождаться healthy
 docker compose --profile s1 up -d --build --wait
 
-# 3. Проверить liveness и readiness (Postgres + MCP)
+# 3. Проверить liveness и readiness (Postgres + MCP + Nacos)
 curl.exe http://127.0.0.1:8000/health
 curl.exe http://127.0.0.1:8000/ready
 # или: uv run runtime health
@@ -52,17 +52,18 @@ docker compose --profile s1 down -v
 ### Быстрый старт S2 (Policy, аудит, `mcp-memory`)
 
 ```powershell
-# 1. В .env (из .env.example) задайте POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, LLM_API_KEY
-#    и включите knowledge-graph MCP Server:
+# 1. В .env (из .env.example) задайте POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, NACOS_PASSWORD,
+#    LLM_API_KEY и включите knowledge-graph MCP Server:
 #      MCP_MEMORY_URL=http://mcp-memory:3001/mcp
-#    (в .env.example значение пустое, чтобы профили s0/s1 оставались filesystem-only)
+#    (в .env.example MCP_MEMORY_URL пустой, чтобы профили s0/s1 оставались filesystem-only;
+#     остальные Nacos-переменные уже заполнены локальными примерами)
 
-# 2. Поднять стенд S2: postgres + mcp-filesystem + mcp-memory + agent-runtime
+# 2. Поднять стенд S2: postgres + nacos + mcp-filesystem + mcp-memory + agent-runtime
 docker compose --profile s2 up -d --build --wait
 
-# 3. Readiness проверяет Postgres и оба MCP Server
+# 3. Readiness проверяет Postgres, оба MCP Server и Nacos
 curl.exe http://127.0.0.1:8000/ready
-# {"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok"}}
+# {"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
 
 # 4. Read-вызовы mcp-memory/mcp-filesystem разрешены; write-вызов уходит в Approval
 uv run runtime run "Прочитай заметки в /data и сохрани сущности в граф знаний" --key notes-s2-1
@@ -76,41 +77,90 @@ uv run runtime audit <run_id>       # GET /runs/{run_id}/audit (JSON, по по�
 curl.exe -s http://127.0.0.1:8000/hitl?status=pending
 curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
 
-# 6. Остановить стенд и удалить данные Postgres и графа знаний
+# 6. Остановить стенд и удалить данные Postgres, Nacos и графа знаний
 docker compose --profile s2 down -v
 ```
 
-В S2 попытка write **не исполняется**: `mcp-memory` не получает вызов, `memory.jsonl` в томе `memory-data` остаётся пустым/отсутствует, создаётся pending HITL-запрос (`kind=approval`, payload с аргументами Tool, TTL 24 ч), Run переходит в `waiting_hitl`, в аудите появляются `policy.approval_required` и `hitl.requested`. Одобрение/отклонение и resume Run появятся в S4; сейчас waiting Run остаётся pending. Профиль `s1` продолжает работать с одним `mcp-filesystem` (при пустом `MCP_MEMORY_URL`), профиль `s0` не изменился.
+В S2 попытка write **не исполняется**: `mcp-memory` не получает вызов, `memory.jsonl` в томе `memory-data` остаётся пустым/отсутствует, создаётся pending HITL-запрос (`kind=approval`, payload с аргументами Tool, TTL 24 ч), Run переходит в `waiting_hitl`, в аудите появляются `policy.approval_required` и `hitl.requested`. Одобрение/отклонение и resume Run появятся в S4; сейчас waiting Run остаётся pending. Профиль `s1` продолжает работать с одним `mcp-filesystem` (при пустом `MCP_MEMORY_URL`), профиль `s0` не изменился. Профили `s1`/`s2` тоже поднимают `nacos`, потому что Nacos обязателен для новых Runs.
 
-Ожидаемые ответы readiness:
+### Быстрый старт S2.5 (Nacos — обязательный конфиг-источник)
+
+Профиль `s2.5` — профиль нового слайса: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`. Скопированный из `.env.example` файл `.env` уже содержит локальные примеры Nacos-переменных; для полного сценария S2 задайте `MCP_MEMORY_URL=http://mcp-memory:3001/mcp`.
+
+```powershell
+# 1. В .env (из .env.example) уже есть локальные примеры:
+#    NACOS_URL=http://nacos:8848, NACOS_NAMESPACE=public, NACOS_GROUP=DEFAULT_GROUP,
+#    NACOS_USERNAME=nacos, NACOS_PASSWORD=change-me-nacos, NACOS_CONSOLE_PORT=8080,
+#    NACOS_AUTH_TOKEN=<Base64 >= 32 байт>, NACOS_AUTH_IDENTITY_KEY/VALUE.
+#    Для локального стенда достаточно значений из .env.example; для любого внешнего
+#    Nacos задайте свои секреты только в .env (в git он не попадает).
+
+# 2. Поднять стенд S2.5 (сборка Nacos-образа ~0.6 ГБ, первый старт ~30-60 с)
+docker compose --profile s2.5 up -d --build --wait
+
+# 3. Readiness проверяет Postgres, MCP Server'ы и Nacos
+curl.exe http://127.0.0.1:8000/ready
+# {"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
+
+# 4. Консоль Nacos (только loopback): http://127.0.0.1:8080
+#    Логин: NACOS_USERNAME / NACOS_PASSWORD из .env (по умолчанию nacos / change-me-nacos).
+#    Admin-пользователь создаётся автоматически при первом старте из NACOS_PASSWORD.
+
+# 5. Остановить, сохранив данные (pgdata, memory-data, nacos-data)
+docker compose --profile s2.5 down
+
+# Полный сброс, включая конфиги Nacos (volume nacos-data), Postgres и граф знаний
+docker compose --profile s2.5 down -v
+```
+
+Nacos в локальном стенде:
+
+- **Консоль и Console API:** `http://127.0.0.1:${NACOS_CONSOLE_PORT:-8080}` (публикуется только на loopback). **Client/Admin API v3:** `http://nacos:8848/nacos/v3/...` — только внутри docker-сети; gRPC `9848` тоже внутренний.
+- **Учётные данные:** логин в консоль — `NACOS_USERNAME`/`NACOS_PASSWORD` из `.env` (по умолчанию `nacos`/`change-me-nacos`). В Nacos 3.3 auth включён по умолчанию и дефолтного пароля нет: `resources/nacos/entrypoint.sh` при первом старте (пока нет глобального администратора) вызывает `POST /nacos/v3/auth/user/admin` с `NACOS_PASSWORD`; повторный вызов на существующем томе безопасен. Runtime логинится через `POST /nacos/v3/auth/user/login` и передаёт `accessToken` в заголовке `accessToken`.
+- **Данные:** named volume `nacos-data` монтируется в `/home/nacos/data` (embedded Derby: конфиги, namespace, история версий). Том переживает `docker compose down`; `down -v` сбрасывает его вместе с `pgdata` и `memory-data`. Встроенные seed-skills/agent-specs из образа удалены, чтобы не раздувать том.
+- **Секреты:** `NACOS_PASSWORD`, `NACOS_AUTH_TOKEN`, `NACOS_AUTH_IDENTITY_KEY/VALUE` живут только в `.env`; в `.env.example` — имена и локальные примеры-заглушки. `NACOS_AUTH_TOKEN` — Base64, декодирующийся минимум в 32 байта.
+
+Ожидаемые ответы readiness (для s1/s2/s2.5):
 
 ```json
 {"status":"ok"}
-{"status":"ready","checks":{"database":"ok","mcp":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp":"ok","nacos":"ok"}}
 ```
 
-Если Postgres или MCP недоступен, `/health` продолжает отвечать `200`, а `/ready` возвращает `503` с `unavailable` в соответствующей проверке:
+Если Postgres, MCP или Nacos недоступен, `/health` продолжает отвечать `200`, а `/ready` возвращает `503` с `unavailable` в соответствующей проверке:
 
 ```json
-{"status":"not_ready","checks":{"database":"ok","mcp":"unavailable"}}
+{"status":"not_ready","checks":{"database":"ok","mcp":"unavailable","nacos":"ok"}}
+{"status":"not_ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"unavailable"}}
 ```
+
+При недоступном Nacos создание/старт нового Run завершается явной ошибкой `nacos_unavailable` (fallback-промптов/конфигов в коде нет):
+
+```http
+POST /runs
+503 Service Unavailable
+{"error":{"code":"nacos_unavailable","message":"Nacos configuration source is unavailable"}}
+```
+
+Run не создаётся и audit-событие `run.created` не пишется. Если Run уже был поставлен в очередь, а Nacos стал недоступен до старта воркера, Run помечается `failed` с `error.code = "nacos_unavailable"`. Уже завершённые Runs и ожидающие HITL Runs не затрагиваются.
 
 `runtime run` отправляет Task асинхронно (`202`, статус `queued`) и печатает `run_id` и `status`; `runtime status <run_id>` опрашивает `GET /runs/{run_id}` и печатает JSON со статусом, `output`, `usage` (`steps`, `input_tokens`, `output_tokens`, `started_at`) и `error`. Повторный `POST /runs` с тем же `idempotency_key` возвращает `200` и тот же Run, дубль не создаётся.
 
 ### Профиль S0
 
-Профиль `s0` по-прежнему поднимает только `postgres` и `agent-runtime` (без `mcp-filesystem`). `/health` отвечает `200`, а `/ready` честно возвращает `503` с `{"database":"ok","mcp":"unavailable"}`: без MCP рантайм не готов исполнять Runs.
+Профиль `s0` по-прежнему поднимает только `postgres` и `agent-runtime` (без `mcp-filesystem` и `nacos`). `/health` отвечает `200`, а `/ready` честно возвращает `503` с `{"database":"ok","mcp":"unavailable","nacos":"unavailable"}`: без MCP и Nacos рантайм не готов исполнять Runs.
 
 ### Что поднимается
 
 | Сервис | Профили | Порты | Назначение |
 |---|---|---|---|
-| `agent-runtime` | `s0–s5` | `127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000` | FastAPI + фоновый воркер + CLI; при старте применяет `alembic upgrade head` от admin-роли, а работает в Postgres под restricted-ролью `POSTGRES_APP_USER` |
-| `postgres` | `s0–s5` | **не публикуется на хост** | состояние рантайма (`runs`, `hitl_requests`, `audit_events`), named volume `pgdata` (`/var/lib/postgresql`) |
-| `mcp-filesystem` | `s1–s5` | **не публикуется на хост** (`expose: 3001`) | официальный reference MCP Server по Streamable HTTP (`/mcp`), пакет `@modelcontextprotocol/server-filesystem@2.6.0`, `--read-only`, заметки `./notes:/data:ro` |
-| `mcp-memory` | `s2–s5` | **не публикуется на хост** (`expose: 3001`) | официальный reference MCP Server по Streamable HTTP (`/mcp`), пакет `@modelcontextprotocol/server-memory@2.2.4`, knowledge graph в `/data/memory.jsonl`, named volume `memory-data:/data` |
+| `agent-runtime` | `s0–s5` (+ `s2.5`) | `127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000` | FastAPI + фоновый воркер + CLI; при старте применяет `alembic upgrade head` от admin-роли, а работает в Postgres под restricted-ролью `POSTGRES_APP_USER` |
+| `postgres` | `s0–s5` (+ `s2.5`) | **не публикуется на хост** | состояние рантайма (`runs`, `hitl_requests`, `audit_events`), named volume `pgdata` (`/var/lib/postgresql`) |
+| `nacos` | `s1–s5` (+ `s2.5`) | `127.0.0.1:${NACOS_CONSOLE_PORT:-8080}:8080` (консоль/Console API); `8848` и `9848` **не публикуются на хост** (`expose`) | Nacos 3.3.1 standalone (embedded Derby), auth включён (Client/Admin/Console), healthcheck `/nacos/v3/admin/core/state/readiness` + инициализированный admin, `restart: unless-stopped`, `stop_grace_period: 30s`, named volume `nacos-data:/home/nacos/data` |
+| `mcp-filesystem` | `s1–s5` (+ `s2.5`) | **не публикуется на хост** (`expose: 3001`) | официальный reference MCP Server по Streamable HTTP (`/mcp`), пакет `@modelcontextprotocol/server-filesystem@2.6.0`, `--read-only`, заметки `./notes:/data:ro` |
+| `mcp-memory` | `s2–s5` (+ `s2.5`) | **не публикуется на хост** (`expose: 3001`) | официальный reference MCP Server по Streamable HTTP (`/mcp`), пакет `@modelcontextprotocol/server-memory@2.2.4`, knowledge graph в `/data/memory.jsonl`, named volume `memory-data:/data` |
 
-Все контейнеры работают non-root, с `cap_drop: ALL`, `no-new-privileges:true`, healthcheck, `restart: unless-stopped` и `stop_grace_period`. `agent-runtime` стартует после `postgres: condition: service_healthy` и (в профилях с MCP) `mcp-filesystem`/`mcp-memory: condition: service_healthy` (`required: false`, чтобы профили `s0`/`s1` оставались рабочими). Наружу публикуется только loopback-порт API.
+Все контейнеры работают non-root (Nacos — под uid 1000 из базового образа), с `cap_drop: ALL`, `no-new-privileges:true`, healthcheck, `restart: unless-stopped` и `stop_grace_period`. `agent-runtime` стартует после `postgres: condition: service_healthy` и (в профилях с MCP/Nacos) `mcp-filesystem`/`mcp-memory`/`nacos: condition: service_healthy` (`required: false`, чтобы профиль `s0` оставался рабочим). Наружу публикуются только loopback-порты API и консоли Nacos.
 
 Каждый Docker-ресурс — отдельная папка со своим `Dockerfile` в `resources/<name>/` (см. [ADR 0003](docs/adr/0003-docker-resource-layout.md)). Для `agent-runtime` контекст сборки — корень репозитория (код приложения лежит в `src/`, реестр инструментов — в `config/`), `Dockerfile` остаётся в `resources/agent-runtime/`.
 
@@ -146,6 +196,14 @@ docker compose --profile s2 down -v
 | `MCP_MEMORY_URL` | нет (пусто) | Streamable HTTP endpoint `mcp-memory`; пусто → memory не подключён (профили s0/s1), для s2+ задайте `http://mcp-memory:3001/mcp` |
 | `TOOLS_CONFIG_PATH` | нет (`config/tools.yaml`) | путь к YAML-реестру инструментов |
 | `WORKER_POLL_INTERVAL_S` | нет (`0.25`) | период опроса `queued` Runs фоновым воркером, секунды |
+| `NACOS_URL` | нет (`http://nacos:8848`) | адрес Nacos Client/Admin API v3 (корень сервера; суффикс `/nacos` допускается) |
+| `NACOS_NAMESPACE` | нет (`public`) | namespace для конфигов, Prompt и Skill Registry |
+| `NACOS_GROUP` | нет (`DEFAULT_GROUP`) | группа Config Center для dataId конфигов (AI Prompt/Skill используют namespace) |
+| `NACOS_USERNAME` | нет (`nacos`) | пользователь Nacos, под которым runtime логинится и получает `accessToken` |
+| `NACOS_PASSWORD` | да (`${NACOS_PASSWORD:?}` в compose; только `.env`) | пароль Nacos-пользователя; им же инициализируется admin `nacos` локального контейнера |
+| `NACOS_CONSOLE_PORT` | нет (`8080`, только compose) | loopback-порт хоста для консоли/Console API Nacos |
+| `NACOS_AUTH_TOKEN` | да для локального Nacos (compose; только `.env`) | Base64-секрет подписи токенов Nacos (≥ 32 байт после декодирования) |
+| `NACOS_AUTH_IDENTITY_KEY`, `NACOS_AUTH_IDENTITY_VALUE` | да для локального Nacos (compose; только `.env`) | server identity для внутренних запросов Nacos |
 | `LANGFUSE_TRACING_ENABLED`, `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_CAPTURE_CONTENT` | нет | трейсинг Langfuse Cloud (S5), по умолчанию выключен |
 
 ## Разработка и гейты качества
@@ -185,21 +243,27 @@ uv run pytest -m e2e
 
 Для ручной проверки stub можно запустить отдельно: `uv run python -m tests.support.llm_stub --port 18089` (тогда `pytest -m e2e` одновременно не запускайте — порт занят).
 
-### E2E S2: policy, audit, `mcp-memory` и scripted LLM stub
+### E2E S2/S2.5: policy, audit, `mcp-memory`, Nacos и scripted LLM stub
 
 ```powershell
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
 $env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
-docker compose --profile s2 up -d --build --wait
+docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 # Только S0/S1-сценарии на профиле s1:
 # uv run pytest -m e2e tests/e2e/test_s0_stack.py tests/e2e/test_s1_runs.py
 ```
 
-`tests/e2e/test_s2_policy_audit.py` проверяет на реальном compose-стеке (Postgres + `mcp-filesystem` + `mcp-memory` + `agent-runtime`, без внешней сети):
+Nacos-e2e читает `NACOS_USERNAME`/`NACOS_PASSWORD`/`NACOS_NAMESPACE`/`NACOS_GROUP`/`NACOS_CONSOLE_PORT` из окружения, а при отсутствии — из `.env`. `tests/e2e/test_s25_nacos.py` проверяет:
 
-- `/ready` проверяет Postgres и оба MCP Server;
+- создание и чтение конфига через Console API Nacos (`http://127.0.0.1:${NACOS_CONSOLE_PORT:-8080}/v3/console/cs/config`) с логином/`accessToken`, `/ready` `200` с `nacos: ok`;
+- остановку реального контейнера `nacos`: `/ready` `503` с `nacos: unavailable` (при `/health` `200`), отказ нового `POST /runs` с `503` и `{"error":{"code":"nacos_unavailable",...}}`;
+- возврат Nacos: `/ready` снова `200` со всеми `ok`.
+
+`tests/e2e/test_s2_policy_audit.py` проверяет на реальном compose-стеке (Postgres + `mcp-filesystem` + `mcp-memory` + `nacos` + `agent-runtime`, без внешней сети):
+
+- `/ready` проверяет Postgres, оба MCP Server и Nacos;
 - попытка write (`create_entities`/`add_observations`) → Run `waiting_hitl`, pending Approval в `GET /hitl?status=pending` и `runtime inbox`, `memory.jsonl` в томе `memory-data` не создан/пуст (data-level проверка через `docker compose exec mcp-memory`), в аудите есть `policy.approval_required` и `hitl.requested`, аргументы не попали в audit payload;
 - read-вызовы обоих серверов (`read_graph`, `read_text_file`) → `tool.called`, Run `completed`;
 - скрытые/неизвестные Tool (`delete_entities`, `write_file`) не показываются модели, не исполняются, модель получает структурированный отказ `{tool, code, message, next_action}`, аудит получает `policy.denied`;
@@ -213,7 +277,7 @@ uv run pytest -m e2e
 # В .env: POSTGRES_PASSWORD=..., LLM_BASE_URL=https://api.deepseek.com,
 #         LLM_API_KEY=<ключ>, LLM_MODEL=deepseek-flash
 # Уберите временные LLM_* из окружения оболочки, если задавали их для stub.
-docker compose --profile s1 up -d --build --wait
+docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m llm
 ```
 
@@ -244,12 +308,13 @@ notes/                           # 6 демо-заметок (книги, пут
 resources/
   agent-runtime/Dockerfile       # python:3.12-slim + uv, non-root, entrypoint.sh
   postgres/Dockerfile            # postgres:18-alpine + init/
+  nacos/Dockerfile               # nacos/nacos-server:v3.3.1, non-root uid 1000, entrypoint.sh (admin init)
   mcp-filesystem/Dockerfile      # node:24-alpine + pinned server-filesystem, non-root
   mcp-memory/Dockerfile          # node:24-alpine + pinned server-memory, non-root, /data volume
 src/agent_runtime/
   domain/                        # чистые правила и типы: reports, runs, tools (PolicyEngine), audit, hitl, json
-  application/                   # порты (Protocol), RunService, RunWorker, ToolGate, AuditService, HitlService, readiness
-  infrastructure/                # адаптеры: Postgres (runs/hitl/audit), Pydantic AI/DeepSeek, MCP+ToolGate toolset, config, YAML
+  application/                   # порты (Protocol), ConfigurationSource, RunService, RunWorker, ToolGate, AuditService, HitlService, readiness
+  infrastructure/                # адаптеры: Postgres (runs/hitl/audit), Nacos v3, Pydantic AI/DeepSeek, MCP+ToolGate toolset, config, YAML
   api/                           # FastAPI-приложение и схемы
   composition.py                 # composition root
   cli.py                         # тонкий HTTP-клиент (`runtime health|run|status|audit|inbox`)
@@ -263,6 +328,9 @@ docs/                            # план, ADR, критика
 - [x] **S0. Каркас и Docker** — живой стенд, `/health`, `/ready`, Alembic, гейты качества, README.
 - [x] **S1. Базовый runtime** — Pydantic AI + DeepSeek + `mcp-filesystem` (read-only), `NotesReport`, `runs`, `POST /runs` / `GET /runs/{id}`, фоновый воркер, CLI `run`/`status`, e2e со scripted stub.
 - [x] **S2. Policy, risk tiers, audit, `mcp-memory`** — реестр с risk tier/policy/verifier, `PolicyEngine` + `ToolGate`, deny-by-default и структурированный отказ, append-only `audit_events` (restricted app role), `hitl_requests` + pending Approval без исполнения write, `mcp-memory` в compose `s2`, `GET /runs/{id}/audit`, `GET /hitl?status=pending`, CLI `audit`/`inbox`, e2e на реальном стеке.
+- [x] **S2.5a-1. Nacos в Docker-стенде** — ресурс `resources/nacos` (v3.3.1, named volume, healthcheck, non-root), профиль `s2.5`, env `NACOS_*`, порт `ConfigurationSource` + Nacos v3 адаптер (config, AI Prompt/Skill registry, login/`accessToken`), проверка `nacos` в `/ready`, явная ошибка `nacos_unavailable` при создании/старте нового Run, e2e на реальном контейнере.
+- [ ] S2.5a (продолжение). Prompt/Skill/Agent Profile и JSON Schema из Nacos, снимок конфигурации Run.
+- [ ] S2.5b. A2A, агенты в отдельных контейнерах, Coordinator Agent.
 - [ ] S3. Ledger: идемпотентность, Lease, read-after-crash.
 - [ ] S4. Durable HITL.
 - [ ] S5. Наблюдаемость, бюджеты, гигиена.
