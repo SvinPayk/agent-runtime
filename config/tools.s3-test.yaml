@@ -1,0 +1,60 @@
+# S3 Ledger e2e test registry.
+# Same production servers/tools as config/tools.yaml, plus a controlled test MCP server
+# (`ledgerstub`) whose write Tool is explicitly allowed so the Ledger write path can be
+# exercised end-to-end before S4 approval resume exists. Never use this file in production.
+servers:
+  - id: filesystem
+    tools:
+      - name: list_directory
+        risk_tier: read_only
+        policy: allow
+      - name: directory_tree
+        risk_tier: read_only
+        policy: allow
+      - name: search_files
+        risk_tier: read_only
+        policy: allow
+      - name: read_text_file
+        risk_tier: read_only
+        policy: allow
+      - name: read_multiple_files
+        risk_tier: read_only
+        policy: allow
+      - name: get_file_info
+        risk_tier: read_only
+        policy: allow
+
+  - id: memory
+    tools:
+      - name: search_nodes
+        risk_tier: read_only
+        policy: allow
+      - name: open_nodes
+        risk_tier: read_only
+        policy: allow
+      - name: read_graph
+        risk_tier: read_only
+        policy: allow
+      - name: create_entities
+        risk_tier: non_idempotent_write
+        policy: require_approval
+        verify: memory.open_nodes
+      - name: add_observations
+        risk_tier: non_idempotent_write
+        policy: require_approval
+        verify: memory.open_nodes
+
+  - id: runtime
+    runtime: true
+    tools:
+      - name: delegate_to_agent
+        risk_tier: idempotent_write
+        policy: allow
+        verify: delegate_to_agent
+
+  - id: ledgerstub
+    tools:
+      - name: stub_write
+        risk_tier: non_idempotent_write
+        policy: allow
+        verify: ledgerstub.read_back

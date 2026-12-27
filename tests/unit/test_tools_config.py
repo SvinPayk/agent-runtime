@@ -312,6 +312,26 @@ def test_config_rejects_duplicate_tool_names_reserved_names_and_unknown_fields()
         )
 
 
+def test_s3_test_registry_keeps_production_policy_and_adds_allowed_stub_write() -> None:
+    config = load_tools_config(REPO_ROOT / "config" / "tools.s3-test.yaml")
+    engine = PolicyEngine(config.to_registry())
+
+    assert [server.id for server in config.servers] == [
+        "filesystem",
+        "memory",
+        "runtime",
+        "ledgerstub",
+    ]
+    stub = engine.evaluate("stub_write")
+    assert stub.decision is PolicyDecision.ALLOW
+    assert stub.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+    assert stub.spec is not None
+    assert stub.spec.verifier is not None
+    assert engine.evaluate("create_entities").decision is PolicyDecision.REQUIRE_APPROVAL
+    assert engine.evaluate("add_observations").decision is PolicyDecision.REQUIRE_APPROVAL
+    assert engine.evaluate("delegate_to_agent").decision is PolicyDecision.ALLOW
+
+
 def test_load_tools_config_reports_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_tools_config(tmp_path / "missing.yaml")
