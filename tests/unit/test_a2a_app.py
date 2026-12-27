@@ -6,7 +6,6 @@ from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
-    InMemoryHitlRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_test_config_source,
@@ -15,7 +14,6 @@ from tests.support.fakes import (
 
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     AgentCardRecord,
     AgentProviderInfo,
@@ -32,7 +30,6 @@ def _service() -> A2AService:
     ids = SequentialIdGenerator()
     repository = InMemoryRunRepository(clock)
     audit = AuditService(InMemoryAuditRepository(), clock)
-    HitlService(InMemoryHitlRepository(), clock, ids)
     source = make_test_config_source()
     run_service = RunService(
         repository,

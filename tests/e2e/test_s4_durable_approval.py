@@ -30,7 +30,7 @@ import httpx
 import pytest
 from tests.support.e2e import BASE_URL, psql_as_app, submit_run
 from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, assert_valid_output
-from tests.support.llm_stub import RunningStub, start_stub
+from tests.support.llm_stub import RunningStub, start_stub, tool_messages_text
 
 pytestmark = pytest.mark.e2e
 
@@ -147,36 +147,74 @@ def _psql(sql: str) -> subprocess.CompletedProcess[str]:
     return psql_as_app(sql, profile="s4")
 
 
+def _select_json_rows(sql: str) -> list[dict[str, object]]:
+    result = _psql(sql)
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    rows: list[dict[str, object]] = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped:
+            parsed: object = json.loads(stripped)
+            assert isinstance(parsed, dict), parsed
+            rows.append(cast(dict[str, object], parsed))
+    return rows
+
+
 def _hitl_rows(run_id: str) -> list[dict[str, object]]:
-    result = _psql(
+    return _select_json_rows(
         "SELECT row_to_json(t)::text FROM hitl_requests t "
         f"WHERE run_id = '{run_id}' ORDER BY created_at"
     )
-    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
-    rows: list[dict[str, object]] = []
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if stripped:
-            parsed: object = json.loads(stripped)
-            assert isinstance(parsed, dict), parsed
-            rows.append(cast(dict[str, object], parsed))
-    return rows
 
 
 def _ledger_rows(task_id: str) -> list[dict[str, object]]:
-    result = _psql(
+    return _select_json_rows(
         "SELECT row_to_json(t)::text FROM tool_ledger t "
         f"WHERE task_id = '{task_id}' ORDER BY claimed_at"
     )
-    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
-    rows: list[dict[str, object]] = []
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if stripped:
-            parsed: object = json.loads(stripped)
-            assert isinstance(parsed, dict), parsed
-            rows.append(cast(dict[str, object], parsed))
-    return rows
+
+
+def _run_row(run_id: str) -> dict[str, object]:
+    rows = _select_json_rows(f"SELECT row_to_json(t)::text FROM runs t WHERE id = '{run_id}'")
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def _container_started_at(container_id: str) -> str:
+    inspected = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_id],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert inspected.returncode == 0, inspected.stderr
+    return inspected.stdout.strip()
+
+
+def _kill_and_restart_runtime() -> None:
+    listed = _compose("ps", "-q", "agent-runtime")
+    assert listed.returncode == 0, listed.stderr
+    container_id = listed.stdout.strip()
+    assert container_id, "agent-runtime container is not running"
+    started_before = _container_started_at(container_id)
+    killed = subprocess.run(
+        ["docker", "kill", container_id],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert killed.returncode == 0, killed.stderr
+    up = _compose("up", "-d", "--wait", timeout=240)
+    assert up.returncode == 0, f"{up.stdout}\n{up.stderr}"
+    _wait_for_ready()
+    listed_after = _compose("ps", "-q", "agent-runtime")
+    assert listed_after.returncode == 0, listed_after.stderr
+    container_after = listed_after.stdout.strip()
+    assert container_after, "agent-runtime container is not running after restart"
+    started_after = _container_started_at(container_after)
+    assert started_after != started_before
 
 
 def _memory_lines() -> list[str]:
@@ -205,24 +243,6 @@ def _assert_valid_notes(run: dict[str, object]) -> dict[str, object]:
     output = cast(dict[str, object], run["output"])
     assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
     return output
-
-
-def _tool_texts(request_body: dict[str, object]) -> list[str]:
-    messages = request_body.get("messages")
-    if not isinstance(messages, list):
-        return []
-    texts: list[str] = []
-    for item in cast(list[object], messages):
-        if not isinstance(item, dict):
-            continue
-        message = cast(dict[str, object], item)
-        if message.get("role") != "tool":
-            continue
-        content = message.get("content")
-        texts.append(
-            content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-        )
-    return texts
 
 
 def _event_types(events: list[dict[str, object]]) -> list[str]:
@@ -283,6 +303,16 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
         assert expires_at - created_at == timedelta(hours=24)
         events_before_restart = _audit(client, run_id)
 
+    stored_run = _run_row(run_id)
+    assert stored_run["status"] == "waiting_hitl"
+    stored_conversation = cast(dict[str, object], stored_run["conversation"])
+    deferred = cast(dict[str, object], stored_conversation["deferred_tool_requests"])
+    approvals = cast(list[object], deferred["approvals"])
+    assert [cast(dict[str, object], item)["tool_call_id"] for item in approvals] == [
+        "call_s4_create"
+    ]
+    stored_history = cast(list[object], stored_run["message_history"])
+    assert stored_history
     assert _memory_records_for(entity_name) == []
     assert _ledger_rows(key) == []
     requests_before_restart = stub.state.snapshot()
@@ -293,47 +323,16 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
         "hitl.requested",
     ]
 
-    listed = _compose("ps", "-q", "agent-runtime")
-    assert listed.returncode == 0, listed.stderr
-    container_id = listed.stdout.strip()
-    assert container_id, "agent-runtime container is not running"
-    started_before = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_id],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert started_before.returncode == 0, started_before.stderr
-    killed = subprocess.run(
-        ["docker", "kill", container_id],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert killed.returncode == 0, killed.stderr
-    up = _compose("up", "-d", "--wait", timeout=240)
-    assert up.returncode == 0, f"{up.stdout}\n{up.stderr}"
-    _wait_for_ready()
-    listed_after = _compose("ps", "-q", "agent-runtime")
-    assert listed_after.returncode == 0, listed_after.stderr
-    container_after = listed_after.stdout.strip()
-    started_after = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_after],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert started_after.returncode == 0, started_after.stderr
-    assert started_after.stdout.strip() != started_before.stdout.strip()
+    _kill_and_restart_runtime()
 
     with _client() as client:
         pending_after = _hitl_for_run(client, run_id)
         assert [entry["id"] for entry in pending_after] == [hitl_id]
         assert pending_after[0]["status"] == "pending"
         assert _audit(client, run_id) == events_before_restart
+    restarted_run = _run_row(run_id)
+    assert restarted_run["conversation"] == stored_run["conversation"]
+    assert restarted_run["message_history"] == stored_run["message_history"]
     assert len(_hitl_rows(run_id)) == 1
     assert len(stub.state.snapshot()) == 1, "restart while waiting must not call the LLM"
 
@@ -396,7 +395,7 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
     requests = stub.state.snapshot()
     assert len(requests) == 2
     assert any("create_entities" in json.dumps(request) for request in requests[1:])
-    assert _tool_texts(requests[1]), "resumed model request must contain the tool result"
+    assert tool_messages_text(requests[1]), "resumed model request must contain the tool result"
     assert len(_hitl_rows(run_id)) == 1
 
 
@@ -448,7 +447,7 @@ def test_rejected_approval_never_calls_mcp_and_completes_with_refusal_report(
 
     requests = stub.state.snapshot()
     assert len(requests) == 2
-    tool_texts = _tool_texts(requests[1])
+    tool_texts = tool_messages_text(requests[1])
     assert tool_texts
     assert any("Отклонено человеком" in text and "не сохранять" in text for text in tool_texts), (
         tool_texts
@@ -565,6 +564,99 @@ def test_repeated_resume_replays_ledger_without_second_memory_record(
     replayed = next(event for event in events if event["event_type"] == "ledger.replayed")
     assert replayed["tool_name"] == "create_entities"
     assert len(stub.state.snapshot()) == 3
+
+
+def test_kill_during_resumed_execution_recovers_and_replays_ledger_once(
+    stub: RunningStub,
+) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        _wait_for_status(client, run_id, {"waiting_hitl"})
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        hitl_id = str(pending[0]["id"])
+
+    stub.state.block_next_response(marker=f"S4_WRITE:{token}", min_turns=1)
+    try:
+        with _client() as client:
+            resolved = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        assert resolved.status_code == 200, resolved.text
+        assert stub.state.block_entered.wait(timeout=60.0), "resume never reached the LLM"
+        with _client() as client:
+            running = _wait_for_status(client, run_id, {"running"})
+        assert running["status"] == "running"
+
+        _kill_and_restart_runtime()
+    finally:
+        stub.state.release_blocked_response()
+
+    with _client() as client:
+        completed = _wait_for_status(client, run_id, {"completed", "failed"})
+        events = _audit(client, run_id)
+
+    assert completed["status"] == "completed", completed
+    assert completed["error"] is None
+    _assert_valid_notes(completed)
+    assert len(_memory_records_for(entity_name)) == 1
+    ledger_rows = _ledger_rows(key)
+    assert len(ledger_rows) == 1
+    assert ledger_rows[0]["status"] == "completed"
+    assert ledger_rows[0]["attempt"] == 1
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.resolved",
+        "ledger.claimed",
+        "ledger.completed",
+        "tool.called",
+        "ledger.replayed",
+    ]
+    assert len(_hitl_rows(run_id)) == 1
+    assert len(stub.state.snapshot()) == 3
+
+
+def test_expired_hitl_left_with_waiting_run_is_healed(stub: RunningStub) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        _wait_for_status(client, run_id, {"waiting_hitl"})
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        hitl_id = str(pending[0]["id"])
+
+    # Simulate a crash after HITL expiry committed but before the waiting Run failed.
+    mark = _psql(
+        f"UPDATE hitl_requests SET status = 'expired', resolved_at = now() WHERE id = '{hitl_id}'"
+    )
+    assert mark.returncode == 0, f"{mark.stdout}\n{mark.stderr}"
+
+    with _client() as client:
+        failed = _wait_for_status(client, run_id, {"failed", "completed"}, timeout_s=30.0)
+        late_resolve = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        events = _audit(client, run_id)
+
+    assert failed["status"] == "failed", failed
+    failed_error = cast(dict[str, object], failed["error"])
+    assert failed_error["code"] == "hitl_expired"
+    assert failed["output"] is None
+    assert failed["finished_at"] is not None
+    assert late_resolve.status_code == 409
+    assert "expired" in str(late_resolve.json()["detail"])
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.expired",
+    ]
+    assert _memory_records_for(entity_name) == []
+    assert _ledger_rows(key) == []
+    assert len(stub.state.snapshot()) == 1
 
 
 def test_resolve_endpoint_validation_over_http() -> None:

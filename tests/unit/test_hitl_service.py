@@ -1,5 +1,6 @@
 """HitlService verification, approval resolution and TTL expiry over in-memory fakes."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -9,6 +10,7 @@ from tests.support.fakes import (
     InMemoryHitlRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_hitl_service,
     make_keyed_draft,
 )
 
@@ -74,7 +76,7 @@ async def test_request_verification_creates_pending_24h_request_with_determinist
 ):
     clock = FakeClock(tick_s=0)
     repository = InMemoryHitlRepository()
-    service = HitlService(repository, clock, SequentialIdGenerator())
+    service = make_hitl_service(clock, hitl_repository=repository)
 
     request, created = await service.request_verification(
         run_id=RUN_ID,
@@ -243,6 +245,59 @@ async def test_expire_overdue_expires_only_due_requests_and_fails_waiting_run() 
     assert audit_repository.events[0].hitl_request_id == due.id
 
     assert await service.expire_overdue() == []
+
+
+async def test_expire_overdue_heals_expired_hitl_left_with_waiting_run() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_approval(
+        run_id=run_id, tool_call_id="call_crashed", tool_name="create_entities", args=ARGS
+    )
+    # Simulate a crash after the HITL row commit but before audit/Run failure.
+    hitl_repository.requests[request.id] = replace(
+        hitl_repository.requests[request.id],
+        status=HitlStatus.EXPIRED,
+        resolved_at=clock.now(),
+    )
+
+    assert await service.expire_overdue() == []
+
+    failed = runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "hitl_expired"
+    assert [event.event_type for event in audit_repository.events] == [AuditEventType.HITL_EXPIRED]
+    assert audit_repository.events[0].hitl_request_id == request.id
+
+    assert await service.expire_overdue() == []
+    assert len(audit_repository.events) == 1
+
+
+async def test_expire_overdue_fails_waiting_run_without_duplicate_expired_audit() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_approval(
+        run_id=run_id, tool_call_id="call_audited", tool_name="create_entities", args=ARGS
+    )
+    clock.advance(timedelta(hours=25))
+    expired = await hitl_repository.expire_due(now=clock.now())
+    assert [entry.id for entry in expired] == [request.id]
+    audit = AuditService(audit_repository, clock)
+    await audit.record_hitl_expired(run_id=run_id, task_id="hitl-service-key", request=expired[0])
+
+    assert await service.expire_overdue() == []
+
+    failed = runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "hitl_expired"
+    assert [event.event_type for event in audit_repository.events] == [AuditEventType.HITL_EXPIRED]
 
 
 async def test_resolve_unknown_id_and_unsupported_kind() -> None:

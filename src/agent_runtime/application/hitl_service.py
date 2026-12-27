@@ -18,14 +18,17 @@ from agent_runtime.application.ports import (
     IdGenerator,
     RunRepository,
 )
-from agent_runtime.domain.audit import ACTOR_USER
+from agent_runtime.domain.audit import ACTOR_USER, AuditEventType
 from agent_runtime.domain.hitl import (
     DEFAULT_APPROVAL_TTL,
+    ApprovalResolutionVerdict,
     HitlDraft,
     HitlKind,
     HitlRequest,
     HitlRequestId,
     HitlStatus,
+    approval_resolution_verdict,
+    approval_response,
 )
 from agent_runtime.domain.json import sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey
@@ -41,8 +44,8 @@ class HitlService:
         clock: Clock,
         ids: IdGenerator,
         *,
-        audit: AuditService | None = None,
-        runs: RunRepository | None = None,
+        audit: AuditService,
+        runs: RunRepository,
     ) -> None:
         self._repository = repository
         self._clock = clock
@@ -126,26 +129,18 @@ class HitlService:
         """Apply a one-time approval decision; repeat, expired or non-approval -> conflict/error."""
         now = self._clock.now()
         request = await self.get(hitl_id)
-        if request.kind is not HitlKind.APPROVAL:
+        verdict = approval_resolution_verdict(request, now=now)
+        if verdict is ApprovalResolutionVerdict.UNSUPPORTED_KIND:
             raise HitlUnsupportedKindError(hitl_id, request.kind)
-        if request.status is HitlStatus.RESOLVED:
+        if verdict is ApprovalResolutionVerdict.ALREADY_RESOLVED:
             raise HitlConflictError()
-        if request.status is HitlStatus.EXPIRED:
+        if verdict is ApprovalResolutionVerdict.EXPIRED:
+            await self._expire_on_resolve(hitl_id, now=now)
             raise HitlExpiredError(hitl_id)
-        if request.expires_at is not None and request.expires_at <= now:
-            expired = await self._repository.expire_if_pending(hitl_id, now=now)
-            if expired is not None:
-                await self._after_expired(expired, now=now)
-                raise HitlExpiredError(hitl_id)
-            current = await self._repository.get(hitl_id)
-            if current is not None and current.status is HitlStatus.EXPIRED:
-                raise HitlExpiredError(hitl_id)
-            raise HitlConflictError()
 
-        response = sanitize_json_object({"approved": approved, "comment": _clean_comment(comment)})
         resolved = await self._repository.resolve_if_pending(
             hitl_id,
-            response=response,
+            response=approval_response(approved=approved, comment=comment),
             decided_by=decided_by,
             resolved_at=now,
             now=now,
@@ -155,23 +150,23 @@ class HitlService:
             if current is not None and current.status is HitlStatus.EXPIRED:
                 raise HitlExpiredError(hitl_id)
             raise HitlConflictError()
-        if self._audit is not None:
-            run = await self._fetch_run(resolved.run_id)
-            await self._audit.record_hitl_resolved(
-                run_id=resolved.run_id,
-                task_id=str(run.idempotency_key) if run is not None else None,
-                request=resolved,
-                approved=approved,
-                decided_by=decided_by,
-            )
+        run = await self._runs.get(resolved.run_id)
+        await self._audit.record_hitl_resolved(
+            run_id=resolved.run_id,
+            task_id=_task_id(run),
+            request=resolved,
+            approved=approved,
+            decided_by=decided_by,
+        )
         return resolved
 
     async def expire_overdue(self) -> list[HitlRequest]:
-        """Expire every pending HITL request whose TTL elapsed and fail its waiting Run."""
+        """Expire due pending HITL requests and heal waiting Runs left by a crash window."""
         now = self._clock.now()
         expired = await self._repository.expire_due(now=now)
         for request in expired:
             await self._after_expired(request, now=now)
+        await self._recover_expired_waiting_runs(now=now)
         return expired
 
     async def resolved_approval_decisions(self, run_id: RunId) -> tuple[DeferredDecision, ...]:
@@ -206,28 +201,59 @@ class HitlService:
             )
         return tuple(decisions)
 
-    async def _after_expired(self, request: HitlRequest, *, now: datetime) -> None:
-        run = await self._fetch_run(request.run_id)
-        if self._audit is not None:
-            await self._audit.record_hitl_expired(
-                run_id=request.run_id,
-                task_id=str(run.idempotency_key) if run is not None else None,
-                request=request,
-            )
-        if self._runs is not None:
-            await self._runs.fail_waiting_hitl(
-                request.run_id,
-                error=RunError(
-                    code="hitl_expired",
-                    message=f"HITL request {request.id} expired before a decision",
-                ),
-                finished_at=now,
-            )
+    async def _expire_on_resolve(self, hitl_id: HitlRequestId, *, now: datetime) -> None:
+        expired = await self._repository.expire_if_pending(hitl_id, now=now)
+        if expired is not None:
+            await self._after_expired(expired, now=now)
+            return
+        current = await self._repository.get(hitl_id)
+        if current is not None and current.status is HitlStatus.EXPIRED:
+            return
+        raise HitlConflictError()
 
-    async def _fetch_run(self, run_id: RunId) -> Run | None:
-        if self._runs is None:
-            return None
-        return await self._runs.get(run_id)
+    async def _after_expired(self, request: HitlRequest, *, now: datetime) -> None:
+        run = await self._runs.get(request.run_id)
+        await self._audit.record_hitl_expired(
+            run_id=request.run_id,
+            task_id=_task_id(run),
+            request=request,
+        )
+        await self._fail_waiting_run(request=request, now=now)
+
+    async def _recover_expired_waiting_runs(self, *, now: datetime) -> None:
+        for run in await self._runs.list_waiting_hitl_with_expired_hitl():
+            requests = [
+                request
+                for request in await self._repository.list_by_run(run.id)
+                if request.status is HitlStatus.EXPIRED
+            ]
+            if not requests:
+                continue
+            events = await self._audit.list_for_run(run.id)
+            audited_ids = {
+                event.hitl_request_id
+                for event in events
+                if event.event_type == AuditEventType.HITL_EXPIRED
+            }
+            for request in requests:
+                if request.id in audited_ids:
+                    continue
+                await self._audit.record_hitl_expired(
+                    run_id=request.run_id,
+                    task_id=_task_id(run),
+                    request=request,
+                )
+            await self._fail_waiting_run(request=requests[0], now=now)
+
+    async def _fail_waiting_run(self, *, request: HitlRequest, now: datetime) -> None:
+        await self._runs.fail_waiting_hitl(
+            request.run_id,
+            error=RunError(
+                code="hitl_expired",
+                message=f"HITL request {request.id} expired before a decision",
+            ),
+            finished_at=now,
+        )
 
     async def _create_pending(
         self,
@@ -252,8 +278,5 @@ class HitlService:
         return await self._repository.create_if_absent(draft)
 
 
-def _clean_comment(comment: str | None) -> str | None:
-    if comment is None:
-        return None
-    cleaned = comment.replace("\x00", "").strip()
-    return cleaned or None
+def _task_id(run: Run | None) -> str | None:
+    return str(run.idempotency_key) if run is not None else None

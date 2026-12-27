@@ -19,6 +19,7 @@ from tests.support.fakes import (
     InMemoryLedgerRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_hitl_service,
     make_keyed_draft,
 )
 from tests.support.fixtures import (
@@ -126,7 +127,14 @@ class AdapterHarness:
         self.ledger_repository = InMemoryLedgerRepository()
         self.audit = AuditService(self.audit_repository, self.clock)
         audit = self.audit
-        hitl = HitlService(self.hitl_repository, self.clock, ids)
+        self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
+        hitl = HitlService(
+            self.hitl_repository,
+            self.clock,
+            ids,
+            audit=audit,
+            runs=self.runs,
+        )
         self.ledger = LedgerService(
             repository=self.ledger_repository,
             audit=audit,
@@ -538,6 +546,7 @@ async def test_unknown_recovery_pauses_run_through_runner_and_worker() -> None:
         harness.clock,
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
+        hitl=make_hitl_service(harness.clock, run_repository=repository),
     )
 
     assert await worker.process_next() is True

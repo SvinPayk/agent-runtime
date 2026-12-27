@@ -30,14 +30,19 @@ def to_json_object(value: object) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], converted)
 
 
+def strip_nul(value: str) -> str:
+    """Remove NUL characters so PostgreSQL text and jsonb accept the string."""
+    return value.replace("\x00", "")
+
+
 def sanitize_json_value(value: JsonValue) -> JsonValue:
     """Strip NUL characters from every string and key so jsonb accepts the value."""
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return strip_nul(value)
     if isinstance(value, list):
         return [sanitize_json_value(item) for item in value]
     if isinstance(value, dict):
-        return {key.replace("\x00", ""): sanitize_json_value(item) for key, item in value.items()}
+        return {strip_nul(key): sanitize_json_value(item) for key, item in value.items()}
     return value
 
 

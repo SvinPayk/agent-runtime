@@ -38,7 +38,13 @@ class _Harness:
         self.ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.hitl = HitlService(InMemoryHitlRepository(), self.clock, self.ids)
+        self.hitl = HitlService(
+            InMemoryHitlRepository(),
+            self.clock,
+            self.ids,
+            audit=self.audit,
+            runs=self.repository,
+        )
         self.config_source = make_test_config_source()
         self.run_service = RunService(
             self.repository,

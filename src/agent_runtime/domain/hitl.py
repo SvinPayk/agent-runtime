@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import NewType
 
+from agent_runtime.domain.json import strip_nul
 from agent_runtime.domain.runs import JsonValue, RunId
 
 HitlRequestId = NewType("HitlRequestId", str)
@@ -84,3 +85,43 @@ class HitlDraft:
     payload: dict[str, JsonValue]
     expires_at: datetime | None
     created_at: datetime
+
+
+class ApprovalResolutionVerdict(StrEnum):
+    """Pure domain decision for a one-time approval resolution attempt."""
+
+    ALLOWED = "allowed"
+    UNSUPPORTED_KIND = "unsupported_kind"
+    ALREADY_RESOLVED = "already_resolved"
+    EXPIRED = "expired"
+
+
+def is_hitl_expired(request: HitlRequest, *, now: datetime) -> bool:
+    """Return True when a pending HITL request's TTL has elapsed at now."""
+    return request.expires_at is not None and request.expires_at <= now
+
+
+def approval_resolution_verdict(
+    request: HitlRequest, *, now: datetime
+) -> ApprovalResolutionVerdict:
+    """Classify whether a HITL request can still receive an approval decision."""
+    if request.kind is not HitlKind.APPROVAL:
+        return ApprovalResolutionVerdict.UNSUPPORTED_KIND
+    if request.status is HitlStatus.RESOLVED:
+        return ApprovalResolutionVerdict.ALREADY_RESOLVED
+    if request.status is HitlStatus.EXPIRED or is_hitl_expired(request, now=now):
+        return ApprovalResolutionVerdict.EXPIRED
+    return ApprovalResolutionVerdict.ALLOWED
+
+
+def clean_approval_comment(comment: str | None) -> str | None:
+    """Normalize an operator comment for durable storage: NUL-free, trimmed, blank as None."""
+    if comment is None:
+        return None
+    cleaned = strip_nul(comment).strip()
+    return cleaned or None
+
+
+def approval_response(*, approved: bool, comment: str | None) -> dict[str, JsonValue]:
+    """Build the stored response object of one approval decision."""
+    return {"approved": approved, "comment": clean_approval_comment(comment)}

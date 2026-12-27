@@ -201,30 +201,24 @@ class PostgresHitlRepository:
         self, hitl_id: HitlRequestId, *, now: datetime
     ) -> HitlRequest | None:
         """Atomically expire one pending HITL request whose TTL elapsed."""
-        stmt = (
-            update(hitl_requests_table)
-            .where(
-                hitl_requests_table.c.id == UUID(str(hitl_id)),
-                hitl_requests_table.c.status == HitlStatus.PENDING.value,
-                hitl_requests_table.c.expires_at.is_not(None),
-                hitl_requests_table.c.expires_at <= now,
-            )
-            .values(status=HitlStatus.EXPIRED.value, resolved_at=now)
-            .returning(hitl_requests_table)
-        )
-        async with self._engine.begin() as connection:
-            row = (await connection.execute(stmt)).mappings().one_or_none()
-        return None if row is None else _row_to_hitl(row)
+        expired = await self._expire(now=now, hitl_id=hitl_id)
+        return expired[0] if expired else None
 
     async def expire_due(self, *, now: datetime) -> list[HitlRequest]:
         """Atomically expire every pending HITL request whose TTL elapsed."""
+        return await self._expire(now=now, hitl_id=None)
+
+    async def _expire(self, *, now: datetime, hitl_id: HitlRequestId | None) -> list[HitlRequest]:
+        conditions = [
+            hitl_requests_table.c.status == HitlStatus.PENDING.value,
+            hitl_requests_table.c.expires_at.is_not(None),
+            hitl_requests_table.c.expires_at <= now,
+        ]
+        if hitl_id is not None:
+            conditions.insert(0, hitl_requests_table.c.id == UUID(str(hitl_id)))
         stmt = (
             update(hitl_requests_table)
-            .where(
-                hitl_requests_table.c.status == HitlStatus.PENDING.value,
-                hitl_requests_table.c.expires_at.is_not(None),
-                hitl_requests_table.c.expires_at <= now,
-            )
+            .where(*conditions)
             .values(status=HitlStatus.EXPIRED.value, resolved_at=now)
             .returning(hitl_requests_table)
         )
