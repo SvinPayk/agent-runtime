@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
 from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
+from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import (
     HitlDraft,
@@ -89,9 +90,13 @@ class InMemoryRunRepository:
     async def get(self, run_id: RunId) -> Run | None:
         return self.runs_by_id.get(run_id)
 
-    async def claim_next_queued(self) -> Run | None:
+    async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
         queued = sorted(
-            (run for run in self.runs_by_id.values() if run.status is RunStatus.QUEUED),
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.QUEUED and run.agent_id == agent_id
+            ),
             key=lambda run: (run.created_at, run.id),
         )
         if not queued:

@@ -178,8 +178,8 @@ class RunRepository(Protocol):
         """Fetch a Run by id, or None when it does not exist."""
         ...
 
-    async def claim_next_queued(self) -> Run | None:
-        """Atomically move the oldest queued Run to running and return it."""
+    async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
+        """Atomically move the oldest queued Run of one agent to running and return it."""
         ...
 
     async def pause_for_hitl(
