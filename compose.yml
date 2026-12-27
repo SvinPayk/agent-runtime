@@ -2,7 +2,78 @@
 #   docker compose --profile s0 up -d --wait
 #   docker compose --profile s1 up -d --wait
 #   docker compose --profile s2 up -d --wait
-#   docker compose --profile s2.5 up -d --wait
+#   docker compose --profile s2.5 up -d --wait (multi-agent: operator + default + minimal)
+
+x-agent-runtime-environment: &agent-runtime-environment
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
+  POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+  POSTGRES_APP_USER: "${POSTGRES_APP_USER:-agent_runtime_app}"
+  POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}"
+  POSTGRES_DB: "${POSTGRES_DB:?set POSTGRES_DB in .env}"
+  NACOS_URL: "${NACOS_URL:-http://nacos:8848}"
+  NACOS_NAMESPACE: "${NACOS_NAMESPACE:-public}"
+  NACOS_GROUP: "${NACOS_GROUP:-DEFAULT_GROUP}"
+  NACOS_USERNAME: "${NACOS_USERNAME:-nacos}"
+  NACOS_PASSWORD: "${NACOS_PASSWORD:?set NACOS_PASSWORD in .env}"
+  READINESS_TIMEOUT_S: "${READINESS_TIMEOUT_S:-2}"
+  LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
+  LLM_API_KEY: "${LLM_API_KEY:-}"
+  LLM_MODEL: "${LLM_MODEL:-deepseek-flash}"
+  LLM_THINKING: "${LLM_THINKING:-false}"
+  LLM_TEMPERATURE: "${LLM_TEMPERATURE:-}"
+  MCP_SERVERS: "${MCP_SERVERS:-filesystem=http://mcp-filesystem:3001/mcp}"
+  TOOLS_CONFIG_PATH: "${TOOLS_CONFIG_PATH:-config/tools.yaml}"
+  WORKER_POLL_INTERVAL_S: "${WORKER_POLL_INTERVAL_S:-0.25}"
+  PYDANTIC_AI_NO_BANNER: "1"
+  LANGFUSE_TRACING_ENABLED: "${LANGFUSE_TRACING_ENABLED:-false}"
+  LANGFUSE_HOST: "${LANGFUSE_HOST:-}"
+  LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
+  LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-}"
+  LANGFUSE_CAPTURE_CONTENT: "${LANGFUSE_CAPTURE_CONTENT:-false}"
+
+x-agent-runtime-depends-on: &agent-runtime-depends-on
+  postgres:
+    condition: service_healthy
+  mcp-filesystem:
+    # Optional so the s0 profile still starts without the s1 MCP Server.
+    condition: service_healthy
+    required: false
+  mcp-memory:
+    # Optional so s0/s1 profiles still start without the s2 MCP Server.
+    condition: service_healthy
+    required: false
+  nacos:
+    # Optional so the s0 profile still starts without Nacos; s1/s2/s2.5 include it.
+    condition: service_healthy
+    required: false
+
+x-agent-runtime-common: &agent-runtime-common
+  # All agent services share one generic image tag; scenario differences are env-only.
+  image: agent-runtime:local
+  build:
+    # Context is the repository root because the application code lives there.
+    context: .
+    dockerfile: resources/agent-runtime/Dockerfile
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+  stop_grace_period: 15s
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python",
+        "-c",
+        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+      ]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 10s
 
 services:
   postgres:
@@ -135,76 +206,56 @@ services:
       retries: 12
       start_period: 10s
 
+  # Single agent runtime used by s0-s2 (and future slices): serves POST /runs default AGENT_ID.
   agent-runtime:
-    build:
-      # Context is the repository root because the application code lives there.
-      context: .
-      dockerfile: resources/agent-runtime/Dockerfile
-    profiles: ["s0", "s1", "s2", "s2.5", "s3", "s4", "s5"]
+    <<: *agent-runtime-common
+    profiles: ["s0", "s1", "s2", "s3", "s4", "s5"]
     environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
-      POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
-      POSTGRES_APP_USER: "${POSTGRES_APP_USER:-agent_runtime_app}"
-      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}"
-      POSTGRES_DB: "${POSTGRES_DB:?set POSTGRES_DB in .env}"
-      NACOS_URL: "${NACOS_URL:-http://nacos:8848}"
-      NACOS_NAMESPACE: "${NACOS_NAMESPACE:-public}"
-      NACOS_GROUP: "${NACOS_GROUP:-DEFAULT_GROUP}"
-      NACOS_USERNAME: "${NACOS_USERNAME:-nacos}"
-      NACOS_PASSWORD: "${NACOS_PASSWORD:?set NACOS_PASSWORD in .env}"
-      READINESS_TIMEOUT_S: "${READINESS_TIMEOUT_S:-2}"
-      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
-      LLM_API_KEY: "${LLM_API_KEY:-}"
-      LLM_MODEL: "${LLM_MODEL:-deepseek-flash}"
-      LLM_THINKING: "${LLM_THINKING:-false}"
-      LLM_TEMPERATURE: "${LLM_TEMPERATURE:-}"
-      MCP_SERVERS: "${MCP_SERVERS:-filesystem=http://mcp-filesystem:3001/mcp}"
-      TOOLS_CONFIG_PATH: "${TOOLS_CONFIG_PATH:-config/tools.yaml}"
-      WORKER_POLL_INTERVAL_S: "${WORKER_POLL_INTERVAL_S:-0.25}"
+      <<: *agent-runtime-environment
       AGENT_ID: "${AGENT_ID:-default}"
-      PYDANTIC_AI_NO_BANNER: "1"
-      LANGFUSE_TRACING_ENABLED: "${LANGFUSE_TRACING_ENABLED:-false}"
-      LANGFUSE_HOST: "${LANGFUSE_HOST:-}"
-      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
-      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-}"
-      LANGFUSE_CAPTURE_CONTENT: "${LANGFUSE_CAPTURE_CONTENT:-false}"
+      RUN_MIGRATIONS: "true"
+    depends_on: *agent-runtime-depends-on
     ports:
       - "127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000"
+
+  # S2.5 multi-agent layout: only the operator container publishes its loopback API.
+  # Agent workers (default, minimal) share Postgres/Nacos/MCP and claim only their AGENT_ID.
+  agent-operator:
+    <<: *agent-runtime-common
+    profiles: ["s2.5"]
+    environment:
+      <<: *agent-runtime-environment
+      AGENT_ID: operator
+      RUN_MIGRATIONS: "true"
+    depends_on: *agent-runtime-depends-on
+    ports:
+      - "127.0.0.1:${AGENT_RUNTIME_PORT:-8000}:8000"
+
+  agent-default:
+    <<: *agent-runtime-common
+    profiles: ["s2.5"]
+    environment:
+      <<: *agent-runtime-environment
+      AGENT_ID: default
+      RUN_MIGRATIONS: "false"
     depends_on:
-      postgres:
+      agent-operator:
         condition: service_healthy
-      mcp-filesystem:
-        # Optional so the s0 profile still starts without the s1 MCP Server.
+    expose:
+      - "8000"
+
+  agent-minimal:
+    <<: *agent-runtime-common
+    profiles: ["s2.5"]
+    environment:
+      <<: *agent-runtime-environment
+      AGENT_ID: minimal
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      agent-operator:
         condition: service_healthy
-        required: false
-      mcp-memory:
-        # Optional so s0/s1 profiles still start without the s2 MCP Server.
-        condition: service_healthy
-        required: false
-      nacos:
-        # Optional so the s0 profile still starts without Nacos; s1/s2/s2.5 include it.
-        condition: service_healthy
-        required: false
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-    stop_grace_period: 15s
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
-        ]
-      interval: 5s
-      timeout: 5s
-      retries: 12
-      start_period: 10s
+    expose:
+      - "8000"
 
 volumes:
   pgdata:
