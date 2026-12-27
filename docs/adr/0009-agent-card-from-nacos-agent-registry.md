@@ -4,6 +4,8 @@
 
 **Заменяет:** часть ADR 0008 про источник Agent Card (Agent Profile → Nacos Agent Registry).
 
+**Уточнение:** [ADR 0010](0010-coordinator-a2a-delegation.md) добавляет в Agent Profile опциональный `agent_card_url` — только как адрес внешнего Agent Card для делегирования; содержимое карточки локальных агентов по-прежнему берётся отсюда, из Nacos Agent Registry.
+
 ## Контекст
 
 В ADR 0008 Agent Card собирался из identity/description Agent Profile (`name`, `description`) и синтезировал одну A2A AgentSkill из профиля. Это смешивало конфигурацию исполнения Run (Prompt, Skills-инструкции, `output_schema`, Tool, модель) с протокольным дескриптором обнаружения A2A. Нужно управлять Agent Card отдельно в штатном Nacos Agent Registry 3.3.1: описательные поля и список A2A AgentSkill должны обновляться без рестарта контейнера, а транспортно-протокольные поля карточки должны всегда соответствовать фактическим возможностям рантайма и не могли быть подменены значением из Nacos. Agent Profile остаётся источником Prompt/Skills/`output_schema`/Tool/модели; `name`/`description` профиля больше не влияют на карточку, отдельных A2A-полей в профиле нет. AgentSpecs Registry в этом изменении не используется.
