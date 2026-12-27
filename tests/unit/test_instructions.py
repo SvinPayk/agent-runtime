@@ -17,6 +17,19 @@ from agent_runtime.domain.instructions import (
     compose_instructions,
     render_prompt_template,
 )
+from agent_runtime.domain.json import JsonValue
+from agent_runtime.domain.output_schema import output_schema_sha256
+
+_SCHEMA_V1: dict[str, JsonValue] = {
+    "type": "object",
+    "properties": {"summary": {"type": "string"}},
+    "required": ["summary"],
+}
+_SCHEMA_V2: dict[str, JsonValue] = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+}
 
 
 def test_render_prompt_template_substitutes_overrides_and_defaults() -> None:
@@ -65,7 +78,13 @@ def test_compose_instructions_is_order_sensitive_and_handles_no_skills() -> None
     assert compose_instructions("Only base.", []) == "Only base."
 
 
-def _snapshot(*, prompt_sha: str = "prompt-hash", skill_sha: str = "skill-hash") -> ProfileSnapshot:
+def _snapshot(
+    *,
+    prompt_sha: str = "prompt-hash",
+    skill_sha: str = "skill-hash",
+    output_schema: dict[str, JsonValue] | None = None,
+) -> ProfileSnapshot:
+    schema = output_schema if output_schema is not None else _SCHEMA_V1
     return ProfileSnapshot(
         agent_id=AgentId("default"),
         data_id=profile_data_id(AgentId("default")),
@@ -88,6 +107,8 @@ def _snapshot(*, prompt_sha: str = "prompt-hash", skill_sha: str = "skill-hash")
             ),
         ),
         instructions="Base prompt.\n\nSkill one.",
+        output_schema=schema,
+        output_schema_sha256=output_schema_sha256(schema),
     )
 
 
@@ -99,6 +120,7 @@ def test_profile_snapshot_digest_is_stable_and_changes_with_any_part() -> None:
     assert len(base.digest) == 64
     assert base.digest != _snapshot(prompt_sha="other-prompt").digest
     assert base.digest != _snapshot(skill_sha="other-skill").digest
+    assert base.digest != _snapshot(output_schema=_SCHEMA_V2).digest
 
 
 def test_profile_snapshot_digest_changes_when_instructions_change() -> None:
@@ -111,6 +133,8 @@ def test_profile_snapshot_digest_changes_when_instructions_change() -> None:
         prompt=base.prompt,
         skills=base.skills,
         instructions="Different instructions.",
+        output_schema=base.output_schema,
+        output_schema_sha256=base.output_schema_sha256,
     )
 
     assert base.digest != changed.digest
@@ -124,6 +148,8 @@ def test_profile_snapshot_json_roundtrip_keeps_versions_hashes_and_instructions(
 
     assert restored == snapshot
     assert payload["hash"] == snapshot.digest
+    assert payload["output_schema"] == _SCHEMA_V1
+    assert payload["output_schema_sha256"] == output_schema_sha256(_SCHEMA_V1)
     prompt = payload["prompt"]
     assert isinstance(prompt, dict)
     assert prompt["version"] == "1.0.0"

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import NewType, cast
 
-from agent_runtime.domain.json import JsonValue
+from agent_runtime.domain.json import JsonValue, to_json_value
 
 AgentId = NewType("AgentId", str)
 
@@ -74,6 +74,7 @@ class AgentProfile:
     id: AgentId
     name: str
     prompt: PromptReference
+    output_schema: dict[str, JsonValue]
     skills: tuple[SkillReference, ...] = ()
 
 
@@ -101,7 +102,7 @@ class SkillSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ProfileSnapshot:
-    """Immutable snapshot of the Agent Profile, Prompt, Skills and composed instructions."""
+    """Immutable snapshot of the Agent Profile, Prompt, Skills, schema and instructions."""
 
     agent_id: AgentId
     data_id: str
@@ -110,6 +111,8 @@ class ProfileSnapshot:
     prompt: PromptSnapshot
     skills: tuple[SkillSnapshot, ...]
     instructions: str
+    output_schema: dict[str, JsonValue]
+    output_schema_sha256: str
 
     @property
     def digest(self) -> str:
@@ -149,6 +152,8 @@ def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
             for skill in snapshot.skills
         ],
         "instructions": snapshot.instructions,
+        "output_schema": snapshot.output_schema,
+        "output_schema_sha256": snapshot.output_schema_sha256,
     }
 
 
@@ -185,6 +190,7 @@ def profile_snapshot_audit_summary(snapshot: ProfileSnapshot) -> dict[str, JsonV
             }
             for skill in snapshot.skills
         ],
+        "output_schema_sha256": snapshot.output_schema_sha256,
     }
 
 
@@ -210,6 +216,16 @@ def _optional_str(value: object, field: str) -> str | None:
     if value is None:
         return None
     return _require_str(value, field)
+
+
+def _require_json_object(value: object, field: str) -> dict[str, JsonValue]:
+    try:
+        converted = to_json_value(value)
+    except ValueError as exc:
+        raise ValueError(f"profile_snapshot.{field} must be a JSON object: {exc}") from exc
+    if not isinstance(converted, dict):
+        raise ValueError(f"profile_snapshot.{field} must be a JSON object")
+    return cast(dict[str, JsonValue], converted)
 
 
 def profile_snapshot_from_json(value: object) -> ProfileSnapshot:
@@ -245,4 +261,6 @@ def profile_snapshot_from_json(value: object) -> ProfileSnapshot:
         prompt=prompt,
         skills=tuple(skills),
         instructions=_require_str(raw.get("instructions"), "instructions"),
+        output_schema=_require_json_object(raw.get("output_schema"), "output_schema"),
+        output_schema_sha256=_require_str(raw.get("output_schema_sha256"), "output_schema_sha256"),
     )
