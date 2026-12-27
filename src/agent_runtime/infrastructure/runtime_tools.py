@@ -6,6 +6,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
 from agent_runtime.application.delegation import DelegationService
+from agent_runtime.application.errors import DelegationHitlPendingError
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps
@@ -33,6 +34,27 @@ def _delegation_audit_details(*, agent_id: str, result: dict[str, JsonValue]) ->
         if isinstance(code, str):
             details["error_code"] = code
     return details
+
+
+def _child_waiting_hitl_error(result: dict[str, JsonValue]) -> DelegationHitlPendingError | None:
+    if result.get("ok") is not False:
+        return None
+    raw_error = result.get("error")
+    if not isinstance(raw_error, dict):
+        return None
+    error = cast(dict[str, JsonValue], raw_error)
+    if error.get("code") != "child_waiting_hitl":
+        return None
+    agent_id = result.get("agent_id")
+    task_id = result.get("task_id")
+    status = result.get("status")
+    message = error.get("message")
+    return DelegationHitlPendingError(
+        agent_id=agent_id if isinstance(agent_id, str) else "",
+        task_id=task_id if isinstance(task_id, str) else None,
+        status=status if isinstance(status, str) else "waiting_hitl",
+        message=message if isinstance(message, str) else None,
+    )
 
 
 def build_runtime_toolset(
@@ -82,6 +104,9 @@ def build_runtime_toolset(
             tool_name=DELEGATE_TOOL_NAME,
             details=_delegation_audit_details(agent_id=agent_id, result=result),
         )
+        paused = _child_waiting_hitl_error(result)
+        if paused is not None:
+            raise paused
         return result
 
     return FunctionToolset[AgentRunDeps](tools=[delegate_to_agent], id=DELEGATE_TOOLSET_ID)

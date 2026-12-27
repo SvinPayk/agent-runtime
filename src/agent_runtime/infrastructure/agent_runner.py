@@ -28,7 +28,7 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.application.delegation import DelegationService
-from agent_runtime.application.errors import AgentExecutionError
+from agent_runtime.application.errors import AgentExecutionError, DelegationHitlPendingError
 from agent_runtime.application.ports import (
     AgentOutcome,
     AgentPausedOutcome,
@@ -215,6 +215,21 @@ class PydanticAIAgentRunner:
                 )
         except AgentExecutionError:
             raise
+        except DelegationHitlPendingError as exc:
+            return AgentPausedOutcome(
+                approvals=(),
+                conversation={
+                    "delegation_hitl": {
+                        "agent_id": exc.agent_id,
+                        "child_run_id": exc.task_id,
+                        "status": exc.status,
+                        "code": exc.code,
+                        "message": exc.message,
+                    }
+                },
+                message_history=[],
+                usage=RunUsage(),
+            )
         except UsageLimitExceeded as exc:
             raise _execution_error(
                 "step_limit_exceeded",

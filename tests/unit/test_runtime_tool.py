@@ -11,6 +11,7 @@ from tests.support.fakes import (
     FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    InMemoryRunRepository,
     RecordingA2AClient,
     SequentialIdGenerator,
     make_profile_document,
@@ -20,6 +21,7 @@ from tests.support.fixtures import (
     TEST_PROMPT_KEY,
     assert_valid_output,
     build_profile_yaml,
+    make_test_snapshot,
 )
 
 from agent_runtime.application.audit_service import AuditService
@@ -28,13 +30,23 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     A2ADelegationResult,
     AgentOutcome,
+    AgentPausedOutcome,
+    AgentResult,
     AgentTask,
 )
+from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.a2a import A2ATaskState, derive_delegation_key
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
+from agent_runtime.domain.hitl import HitlStatus
+from agent_runtime.domain.runs import (
+    IdempotencyKey,
+    RunBudget,
+    RunDraft,
+    RunId,
+    RunStatus,
+)
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
@@ -89,7 +101,9 @@ class CoordinatorHarness:
         self.audit_repository = InMemoryAuditRepository()
         ids = SequentialIdGenerator()
         audit = AuditService(self.audit_repository, self.clock)
-        hitl = HitlService(InMemoryHitlRepository(), self.clock, ids)
+        self.hitl_repository = InMemoryHitlRepository()
+        self.hitl = HitlService(self.hitl_repository, self.clock, ids)
+        hitl = self.hitl
         registry = ToolRegistry(
             [
                 ToolSpec(
@@ -137,8 +151,8 @@ class CoordinatorHarness:
         )
         self.selection = ToolSelection(tools=frozenset(selected_tools))
 
-    async def run(self) -> AgentOutcome:
-        result = await self.runner.run(
+    async def run_result(self) -> AgentResult:
+        return await self.runner.run(
             AgentTask(
                 run_id=RUN_ID,
                 idempotency_key=TASK_ID,
@@ -152,6 +166,9 @@ class CoordinatorHarness:
                 required_servers=(),
             )
         )
+
+    async def run(self) -> AgentOutcome:
+        result = await self.run_result()
         assert isinstance(result, AgentOutcome)
         return result
 
@@ -330,3 +347,157 @@ async def test_invalid_explicit_idempotency_key_returns_structured_error_without
     events = harness.audit_repository.events
     assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
     assert events[0].payload["error_code"] == "invalid_idempotency_key"
+
+
+async def test_child_waiting_hitl_pauses_parent_without_second_model_turn() -> None:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_delegate",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "write something"},
+                )
+            ]
+        ]
+    )
+    harness = CoordinatorHarness(
+        script,
+        client=RecordingA2AClient(
+            result=A2ADelegationResult(
+                task_id="00000000-0000-4000-8000-0000000000cc",
+                state=A2ATaskState.INPUT_REQUIRED,
+                output=None,
+            )
+        ),
+    )
+
+    result = await harness.run_result()
+
+    assert isinstance(result, AgentPausedOutcome)
+    assert result.approvals == ()
+    assert isinstance(result.conversation, dict)
+    assert isinstance(result.message_history, list)
+    assert result.usage.steps == 0
+    assert len(script.seen_tools) == 1, "parent model must not get a finalizing second turn"
+    assert len(harness.client.calls) == 1
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
+    assert events[0].tool_name == "delegate_to_agent"
+    assert events[0].payload == {
+        "decision": "allow",
+        "risk_tier": "idempotent_write",
+        "target_agent_id": "minimal",
+        "child_run_id": "00000000-0000-4000-8000-0000000000cc",
+        "task_id": "00000000-0000-4000-8000-0000000000cc",
+        "delegation_ok": False,
+        "child_status": "waiting_hitl",
+        "error_code": "child_waiting_hitl",
+    }
+    assert await harness.hitl.list_by_status(HitlStatus.PENDING) == []
+
+
+async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_request() -> None:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_delegate",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "write something"},
+                )
+            ]
+        ]
+    )
+    harness = CoordinatorHarness(
+        script,
+        client=RecordingA2AClient(
+            result=A2ADelegationResult(
+                task_id="00000000-0000-4000-8000-0000000000cc",
+                state=A2ATaskState.INPUT_REQUIRED,
+                output=None,
+            )
+        ),
+    )
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = RunId("00000000-0000-4000-8000-0000000000dd")
+    snapshot = make_test_snapshot(
+        agent_id=AgentId("coordinator"),
+        mcp_servers=(),
+        tools=("delegate_to_agent",),
+    )
+    await repository.create_if_absent(
+        RunDraft(
+            id=run_id,
+            agent_id=AgentId("coordinator"),
+            idempotency_key=IdempotencyKey("coord-worker-1"),
+            input="COORDINATE_DELEGATE agent=minimal task=write something",
+            profile_snapshot=snapshot,
+            budget=RunBudget(),
+            created_at=clock.now(),
+        )
+    )
+    worker = RunWorker(
+        repository,
+        harness.runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=AgentId("coordinator"),
+    )
+
+    assert await worker.process_next() is True
+
+    waiting = repository.runs_by_id[run_id]
+    assert waiting.status is RunStatus.WAITING_HITL
+    assert waiting.output is None
+    assert waiting.error is None
+    assert waiting.finished_at is None
+    assert isinstance(waiting.conversation, dict)
+    assert len(script.seen_tools) == 1
+    assert await harness.hitl.list_by_status(HitlStatus.PENDING) == []
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
+    assert events[0].payload["error_code"] == "child_waiting_hitl"
+    assert events[0].payload["child_status"] == "waiting_hitl"
+
+
+async def test_child_failed_delegation_still_returns_error_result_and_parent_completes() -> None:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_delegate",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "fail this"},
+                )
+            ]
+        ]
+    )
+    harness = CoordinatorHarness(
+        script,
+        client=RecordingA2AClient(
+            result=A2ADelegationResult(
+                task_id="00000000-0000-4000-8000-0000000000ee",
+                state=A2ATaskState.FAILED,
+                output=None,
+                error_code="invalid_output",
+                error_message="Model output was invalid",
+            )
+        ),
+    )
+
+    result = await harness.run()
+
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert len(script.seen_tools) == 2
+    tool_return = script.tool_returns[1][0]
+    content = tool_return.content
+    assert isinstance(content, dict)
+    payload = cast(dict[str, object], content)
+    assert payload["ok"] is False
+    error = cast(dict[str, object], payload["error"])
+    assert error["code"] == "child_failed"
+    assert error["child_error_code"] == "invalid_output"
+    assert payload["status"] == "failed"
+    assert await harness.hitl.list_by_status(HitlStatus.PENDING) == []
