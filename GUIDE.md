@@ -1,4 +1,4 @@
-# Гайд: как запустить и проверить Agent Runtime (S0–S4a)
+# Гайд: как запустить и проверить Agent Runtime (S0–S4b)
 
 Практическое руководство по текущему состоянию проекта. Подробные детали и таблица переменных — в [README.md](README.md), план — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), решения — в [docs/adr/](docs/adr/).
 
@@ -11,7 +11,8 @@
 | **S2** | Реестр инструментов `config/tools.yaml` (deny-by-default), `PolicyEngine` + `ToolGate`, структурированный отказ для скрытых/запрещённых Tool, `mcp-memory` (чтение разрешено, write требует Approval), pending HITL-очередь, append-only `audit_events` под restricted-ролью Postgres, `GET /runs/{id}/audit`, `GET /hitl?status=pending`, CLI `audit`/`inbox`. |
 | **S3a** | Ledger write-вызовов (`tool_ledger`, миграция `0006`): канонический JSON и типизированный `LedgerKey` без `run_id`, атомарные claim/Lease-takeover/heartbeat, owner-only complete/fail/mark_uncertain, периодический heartbeat во время вызова MCP, replay сохранённого результата с `ledger.replayed`, интеграция в ToolGate после Policy (MCP-backed write Tool), статусы `claimed/completed/failed/uncertain` (`failed` только для подтверждённых ошибок, неоднозначные — `uncertain`), audit events Ledger без сырых аргументов/результатов; runtime-owned `delegate_to_agent` и read-only Tool не оборачиваются. |
 | **S3b** | Read-after-crash и `uncertain` (тикет #6): порт `WriteVerifier` (принимает `run_id`) с `applied | not_applied | unknown`, `McpWriteVerifier` для `memory.add_observations`/`create_entities` через `open_nodes` и общего контракта `{"found": bool}` (структурированный warning при сбое без аргументов/секретов, ограниченный таймаут read-вызова ~10 с), takeover просроченного Lease помечается `recovering` и до вызова MCP проверяет эффект под уже работающим heartbeat (applied → `completed` с read-back без повтора MCP; not_applied → вызов под новым `attempt`/Lease; unknown → `uncertain`), эскалация любого uncertain в pending HITL `kind=verification` (payload tool/args/reason/error_code/idempotency_key, TTL 24 ч, идемпотентность, audit `hitl.requested`) только после успешного `mark_uncertain` (конфликт Lease пробрасывается без HITL) и пауза Run в `waiting_hitl` через `LedgerUncertainError` → `AgentPausedOutcome` с маркером `ledger_uncertain`; `failed` не смешивается с `uncertain` и не повторяется. |
-| **S4a** | Durable Approval (тикет #7): `POST /hitl/{id}/resolve` и CLI `approve`/`reject` с однократным атомарным решением (повтор/истечение → `409`), TTL 24 ч → `expired` + Run `failed`/`hitl_expired`, audit `hitl.resolved`/`hitl.expired` без аргументов; беседа (`runs.conversation` с `deferred_tool_requests`) и `message_history` в Postgres, воркер не держит ожидающий Run в памяти; `claim_next_resumable` и `PydanticAIAgentRunner.resume` через `ConversationTypeAdapter` + `DeferredToolResults`: approve идёт через ToolGate/Ledger (повторный resume → `ledger.replayed`), reject не вызывает MCP, модель получает «Отклонено человеком…» и Run завершается отчётом об отказе; рестарт в `waiting_hitl` не создаёт дубль HITL и не вызывает LLM; `ask_human`/verification confirm/резюм родителя — вне тикета. |
+| **S4a** | Durable Approval (тикет #7): `POST /hitl/{id}/resolve` и CLI `approve`/`reject` с однократным атомарным решением (повтор/истечение → `409`), TTL 24 ч → `expired` + Run `failed`/`hitl_expired`, audit `hitl.resolved`/`hitl.expired` без аргументов; беседа (`runs.conversation` с `deferred_tool_requests`) и `message_history` в Postgres, воркер не держит ожидающий Run в памяти; `claim_next_resumable` и `PydanticAIAgentRunner.resume` через `ConversationTypeAdapter` + `DeferredToolResults`: approve идёт через ToolGate/Ledger (повторный resume → `ledger.replayed`), reject не вызывает MCP, модель получает «Отклонено человеком…» и Run завершается отчётом об отказе; рестарт в `waiting_hitl` не создаёт дубль HITL и не вызывает LLM. |
+| **S4b** | Input-required и Post-action verification (тикет #8): runtime-Tool `ask_human(question)` (`CallDeferred(kind="question")`) → HITL `input` с вопросом, ответ `{"text": …}` через API и CLI `answer` возобновляет Run, ожидание переживает рестарт; после успешного `non_idempotent_write` (включая Ledger replay) создаётся идемпотентный HITL `verification` с receipt `{tool, args, read_back}`, Run `waiting_hitl` до решения: `confirmed: true` (CLI `confirm`) → `completed`, `confirmed: false` → `failed`/`verification_rejected` с причиной, повтор → `409`, TTL; рестарт в ожидании verification не дублирует HITL и не повторяет запись. |
 | **S2.5a-1** | Локальный Nacos 3.3.1 как Docker-ресурс (профиль `s2.5`, свой Dockerfile, named volume `nacos-data`, healthcheck, non-root), порт чтения конфигурации в `application` и Nacos v3 адаптер в `infrastructure` (логин/`accessToken`, config, AI Prompt/Skill Registry), проверка `nacos` в `/ready`, явная ошибка `nacos_unavailable` для новых Runs при недоступном Nacos. |
 | **S2.5a-2** | Prompt, Skill и Agent Profile управляются в Nacos (AI Prompt/Skill Registry + Config Center) без текстов инструкций в коде; итоговые инструкции Run собираются детерминированно (Prompt + Skills в объявленном порядке, подстановка переменных); Run хранит `agent_id` и снимок профиля/промпта/скиллов (версии/хэши/инструкции); `POST /runs` принимает опциональный `agent_id`, идемпотентность ограничена `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id` и сводку снимка без текстов и секретов. |
 | **S2.5a-3** | Schema-driven JSON output: обязательная `output_schema` (JSON Schema draft 2020-12) в Agent Profile линтуется при загрузке (`output_schema_invalid` при ошибке), Pydantic AI динамически строит structured output по снимку схемы (`StructuredDict(validate=True)` + `jsonschema`), невалидный ответ модели возвращается ей на исправление, после retry — `failed`/`invalid_output` с сохранёнными usage/history/error; `output` в API и Postgres JSONB — произвольный валидированный JSON-объект; снимок хранит полную схему и её SHA-256, audit-сводка — только хэш. |
@@ -28,10 +29,10 @@
 - **Результат Run — произвольный JSON-объект по `output_schema` профиля**: ядро не знает про заметки; другой агент с другой схемой, Prompt/Skills, набором Tool и моделью добавляется только конфигурацией в Nacos. Профиль видит только выбранные им Tool из разрешённых `config/tools.yaml`; профиль без `mcp_servers`/`tools` не видит ни одного Tool. Имена MCP-серверов и их эндпоинты не захардкожены в ядре: серверы перечислены в `config/tools.yaml`, эндпоинты — в env `MCP_SERVERS`.
 - **Multi-agent контейнеры (`s2.5`)**: каждый Agent Profile обслуживается своим Docker-контейнером из одного generic-образа (`AGENT_ID=operator|default|minimal|coordinator`), наружу на loopback опубликован API только у `agent-operator`; остальные агенты доступны только во внутренней сети. Воркер каждого контейнера выбирает из общей таблицы `runs` только строки своего `agent_id`; чужой Run останется `queued`, пока его контейнер не запущен.
 - **Coordinator Agent (`s2.5b-7`)**: `agent-coordinator` — обычный контейнер того же образа с профилем `agent.profile.coordinator` (Prompt/Skills/`output_schema` в Nacos), который выбирает только runtime-Tool `delegate_to_agent` и не имеет доступа к MCP-инструментам других агентов. Делегирование всегда идёт по A2A HTTP (даже между локальными контейнерами), дочерний Run получает `parent_run_id` и `agent_id` цели, повторный вызов с тем же idempotency key переиспользует того же ребёнка (разные ключи создают разные дочерние Runs даже при одинаковом тексте задачи), а внешний A2A-агент регистрируется в Nacos через `agent_card_url` в Agent Profile. Связь parent/child видна в `GET /runs/{id}` и audit-цепочке; неизвестный агент/недоступный эндпоинт дают структурированную ошибку Tool без падения родительского Run. Подробности — раздел 3.3 и [ADR 0010](docs/adr/0010-coordinator-a2a-delegation.md).
-- **HITL-делегирование (`s2.5b-8`)**: если делегированный ребёнок на write-вызове с `require_approval` уходит в `waiting_hitl`, его A2A Task становится `TASK_STATE_INPUT_REQUIRED`, создаётся pending Approval ребёнка, а родительский Run также переходит в `waiting_hitl` без успешного `output` и без собственного HITL-запроса. Модель родителя не получает Tool-result для финального ответа (второго хода модели нет); Approval ребёнка остаётся человеческим и решается через API/CLI (S4a: approve возобновляет ребёнка через Ledger, reject завершает его отчётом об отказе), а родительский Run с маркером `delegation_hitl` остаётся в `waiting_hitl` до отдельного resume родителя (S4b). Подробности — раздел 3.4 и [ADR 0011](docs/adr/0011-hitl-delegation-parent-pause.md).
+- **HITL-делегирование (`s2.5b-8`)**: если делегированный ребёнок на write-вызове с `require_approval` уходит в `waiting_hitl`, его A2A Task становится `TASK_STATE_INPUT_REQUIRED`, создаётся pending Approval ребёнка, а родительский Run также переходит в `waiting_hitl` без успешного `output` и без собственного HITL-запроса. Модель родителя не получает Tool-result для финального ответа (второго хода модели нет); Approval ребёнка остаётся человеческим и решается через API/CLI (S4a: approve возобновляет ребёнка через Ledger, reject завершает его отчётом об отказе), а родительский Run с маркером `delegation_hitl` остаётся в `waiting_hitl` до отдельного resume родителя (вне тикета #8). Подробности — раздел 3.4 и [ADR 0011](docs/adr/0011-hitl-delegation-parent-pause.md).
 - **A2A 1.0 сервер каждого агента**: Agent Card (из Nacos Agent Registry, с нормализацией структурных полей рантаймом) и JSON-RPC (`SendMessage`/`GetTask`) слушают внутренний порт `A2A_PORT=8001` в том же процессе, что и API; на хост он не публикуется ни у одного контейнера. A2A Task хранится в Postgres (`a2a_tasks`) и связан с Run 1:1 (`taskId` = `run_id`); артефакт `output` содержит валидированный JSON результата. Ошибка Agent Card (`agent_card_not_found`/`agent_card_invalid`/`nacos_unavailable`) не влияет на исполнение Runs и набор проверок `/ready`. Внешние auth/mTLS/OAuth, streaming, push-notifications, gRPC/REST и `CancelTask` (отмена Run — S5) вне scope; `CancelTask` отклоняется без изменения состояния.
-- Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются до решения человека**: Run останавливается в `waiting_hitl`, создаётся pending Approval, беседа и `message_history` сохраняются в `runs`. `runtime approve`/`POST /hitl/{id}/resolve` (`{"approved": true}`) возобновляет Run из сохранённой беседы (в том числе после рестарта контейнера) через ToolGate/Ledger (ровно одна запись в графе; повторный resume получает `ledger.replayed`); `runtime reject` не вызывает MCP, возвращает модели «Отклонено человеком…» и завершает Run валидным отчётом об отказе. Решение однократно (повтор → `409`); по истечении TTL 24 ч заявка становится `expired`, Run — `failed`/`hitl_expired`. Pending `verification` (эскалация `uncertain`, S3b) остаётся на паузе до следующего тикета — его подтверждение в S4b.
-- **Ограничения и переносимость:** durable-слой (Postgres-репозитории, фоновый воркер, ожидание HITL, пауза родителя при `child_waiting_hitl`) остаётся за портами `application` (`RunRepository.pause_for_hitl`, `RunWorker`, `AgentRunner`, A2A-порты); контракт A2A Task ↔ Run, Agent Profile/Prompt/Skill в Nacos, Policy/ToolGate и аудит не зависят от способа оркестрации, поэтому позже durable-слой можно заменить Temporal-адаптером без переписывания A2A-клиента, профилей и API (ADR 0001, 0008, 0010, 0011). Вне scope MVP: внешняя аутентификация A2A, streaming, push-notifications, gRPC/REST, `CancelTask` (S5), auto-resume родителя при HITL-делегировании и input-required (`ask_human`), подтверждение `verification` (S4b).
+- Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются до решения человека**: Run останавливается в `waiting_hitl`, создаётся pending Approval, беседа и `message_history` сохраняются в `runs`. `runtime approve`/`POST /hitl/{id}/resolve` (`{"approved": true}`) возобновляет Run из сохранённой беседы (в том числе после рестарта контейнера) через ToolGate/Ledger (ровно одна запись в графе; повторный resume получает `ledger.replayed`), после чего для `non_idempotent_write` создаётся HITL `verification` с receipt (Tool, аргументы, read-back) и Run остаётся в `waiting_hitl`, пока человек не подтвердит receipt (`runtime confirm` → `completed`) или не отклонит (`confirmed: false` → `failed`/`verification_rejected`); `runtime reject` Approval не вызывает MCP, возвращает модели «Отклонено человеком…» и завершает Run валидным отчётом об отказе. Решение однократно (повтор → `409`); по истечении TTL 24 ч заявка любого вида становится `expired`, Run — `failed`/`hitl_expired`. Агент, у которого профиль выбирает `ask_human`, может задать уточняющий вопрос: создаётся HITL `kind=input`, Run ждёт в `waiting_hitl`, ответ `runtime answer`/`{"text": …}` возобновляет Run; ожидание переживает рестарт без дубля HITL.
+- **Ограничения и переносимость:** durable-слой (Postgres-репозитории, фоновый воркер, ожидание HITL, пауза родителя при `child_waiting_hitl`) остаётся за портами `application` (`RunRepository.pause_for_hitl`, `RunWorker`, `AgentRunner`, A2A-порты); контракт A2A Task ↔ Run, Agent Profile/Prompt/Skill в Nacos, Policy/ToolGate и аудит не зависят от способа оркестрации, поэтому позже durable-слой можно заменить Temporal-адаптером без переписывания A2A-клиента, профилей и API (ADR 0001, 0008, 0010, 0011). Вне scope MVP: внешняя аутентификация A2A, streaming, push-notifications, gRPC/REST, `CancelTask` (S5), auto-resume родителя при HITL-делегировании.
 - **Ledger (`S3a`/`S3b`)** работает для MCP-backed write Tool после разрешения Policy (после Approval, включая resume S4a): `claim → (read-after-crash при takeover) → MCP → complete/fail`, Lease с TTL 60 с, периодический heartbeat во время вызова MCP, takeover просроченного Lease с `attempt+1`, replay после `completed` без вызова MCP. Read-only Tool и runtime-owned `delegate_to_agent` (собственная A2A-идемпотентность) идут прежним путём. `failed` — только подтверждённая ошибка, неоднозначные исходы и ошибки сериализации результата — `uncertain` с HITL-эскалацией `verification` и паузой Run в `waiting_hitl`; `WriteVerifier`/read-after-crash поддерживает `applied | not_applied | unknown`; бюджеты, отмена, Langfuse и мини-eval — S5.
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
 
@@ -269,6 +270,8 @@ skills:
 mcp_servers:
   - filesystem
   - memory
+tools:
+  - ask_human
 output_schema:
   $schema: https://json-schema.org/draft/2020-12/schema
   title: NotesReport
@@ -331,7 +334,7 @@ model:
   temperature: 0.2
 ```
 
-- `mcp_servers` открывает все разрешённые git-Policy Tool перечисленных серверов; `tools` открывает конкретные Tool (и подключает их серверы). Эффективные Tool — пересечение с `config/tools.yaml`: `deny`/`human_only`/`require_approval` нельзя ослабить, невыбранный Tool не показывается модели и не исполняется (вызов получает структурированный отказ `tool_unavailable` и `policy.denied` с причиной `not_selected_by_profile`). Профиль без `mcp_servers`/`tools` не видит ни одного Tool.
+- `mcp_servers` открывает все разрешённые git-Policy Tool перечисленных серверов; `tools` открывает конкретные Tool (и подключает их серверы). Runtime-owned Tool (`delegate_to_agent`, `ask_human`) выбираются только явным именем в `tools`, не через `mcp_servers`; без имени они модели не показываются. Эффективные Tool — пересечение с `config/tools.yaml`: `deny`/`human_only`/`require_approval` нельзя ослабить, невыбранный Tool не показывается модели и не исполняется (вызов получает структурированный отказ `tool_unavailable` и `policy.denied` с причиной `not_selected_by_profile`). Профиль без `mcp_servers`/`tools` не видит ни одного Tool.
 - Неизвестный сервер/Tool, дубликаты, невалидный `model` или секретоподобное поле (`api_key`, `password`, `token`, `secret`, `credential`, …) дают `503`/`agent_profile_invalid` без создания Run. Выбранный сервер без эндпоинта в `MCP_SERVERS` даёт `503`/`mcp_server_unavailable`.
 - `model` можно задать строкой (`model: deepseek-flash`) или объектом `{name, thinking, temperature}`; незаданные поля наследуются от env-дефолтов `LLM_MODEL`, `LLM_THINKING`, `LLM_TEMPERATURE`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env.
 - Снимок Run фиксирует выбранную модель (`model`), `mcp_servers`, `tools`, `required_servers` и `tool_decisions` по каждому зарегистрированному Tool; audit `run.created` содержит `agent_id`, `model` и сводку снимка с хэшами/версиями, `required_servers` и `tool_decisions` без текстов Prompt/Skills, полной схемы и секретов. Правки профиля в Nacos влияют только на новые Runs.
@@ -554,7 +557,7 @@ docker compose --profile s2.5 exec -T mcp-memory sh -c "if [ -f /data/memory.jso
 
 - Повторный `SendMessage` ребёнку с тем же `messageId` (или metadata `idempotency_key`) возвращает тот же `taskId`/Run в состоянии `TASK_STATE_INPUT_REQUIRED` (`metadata.runStatus=waiting_hitl`) и не создаёт второй Run/HITL и не вызывает LLM ребёнка повторно. Повторный `POST /runs` с тем же ключом родителя возвращает `200` и тот же `parent_id`.
 - `docker compose --profile s2.5 restart agent-default agent-coordinator` не теряет состояние: `GetTask` ребёнка остаётся `TASK_STATE_INPUT_REQUIRED`, оба Run — `waiting_hitl`, pending Approval один, audit-цепочки не меняются.
-- Решение Approval принимает человек через общий durable-механизм (S4a, ADR 0013): approve/reject ребёнка возобновляет или завершает ребёнка через Ledger/без MCP, а родительский Run с маркером `delegation_hitl` остаётся в `waiting_hitl` до отдельного resume родителя (S4b); автоматического обхода Approval нет. Ошибки недоступного/неизвестного агента и `child_failed`/`child_cancelled` по-прежнему возвращаются модели структурированной ошибкой Tool и не переводят родителя в `waiting_hitl`.
+- Решение Approval принимает человек через общий durable-механизм (S4a, ADR 0013): approve/reject ребёнка возобновляет или завершает ребёнка через Ledger/без MCP, а родительский Run с маркером `delegation_hitl` остаётся в `waiting_hitl` до отдельного resume родителя (вне тикета #8); автоматического обхода Approval нет. Ошибки недоступного/неизвестного агента и `child_failed`/`child_cancelled` по-прежнему возвращаются модели структурированной ошибкой Tool и не переводят родителя в `waiting_hitl`.
 
 ## 4. Сценарий A — живой DeepSeek
 
@@ -631,12 +634,17 @@ uv run runtime audit <run_id>
 ```powershell
 # Одобрить: Run возобновится из сохранённой беседы, вызов пройдёт через ToolGate/Ledger
 uv run runtime approve <hitl_id>
+uv run runtime inbox                 # теперь pending verification с receipt (tool, args, read_back)
+uv run runtime confirm <verification_hitl_id>
 uv run runtime status <run_id>       # completed, output — валидный отчёт
-uv run runtime audit <run_id>        # hitl.resolved -> ledger.claimed -> ledger.completed -> tool.called
+uv run runtime audit <run_id>        # hitl.resolved -> ledger.claimed -> ledger.completed -> tool.called -> hitl.requested -> hitl.resolved
 
-# Или отклонить: MCP не вызывается, модель получает «Отклонено человеком…», Run — completed с отказом
+# Или отклонить Approval: MCP не вызывается, модель получает «Отклонено человеком…», Run — completed с отказом
 uv run runtime reject <hitl_id> --comment "не сохранять"
 uv run runtime status <run_id>
+
+# Отклонить receipt verification: Run — failed с причиной verification_rejected
+uv run runtime confirm <verification_hitl_id> --reject --comment "неверная запись"
 
 # Повторное решение по той же заявке -> 409
 uv run runtime approve <hitl_id>
@@ -645,7 +653,22 @@ uv run runtime approve <hitl_id>
 docker compose --profile s4 exec -T mcp-memory sh -c "cat /data/memory.jsonl"
 ```
 
-TTL по умолчанию 24 часа: просроченная pending-заявка переходит в `expired` (audit `hitl.expired`), Run — в `failed` с `error.code = "hitl_expired"`, а поздний `approve`/`reject` возвращает `409`. Если такой write-вызов делегирован координатором (раздел 3.4), в `waiting_hitl` остаются оба Run — ребёнок и родитель, pending Approval один (у ребёнка); решение по нему возобновляет/завершает ребёнка, а родитель с маркером `delegation_hitl` ожидает resume родителя (S4b). Подробности — [ADR 0013](docs/adr/0013-durable-approval-resume.md).
+После успешного `non_idempotent_write` создаётся HITL `kind=verification` с `payload`
+`{tool, args, read_back: {outcome, result}, reason, idempotency_key}` (receipt); Run остаётся
+`waiting_hitl`, пока человек не подтвердит `confirmed: true` (Run возобновляется и доходит до
+`completed`) или не отклонит `confirmed: false` (Run `failed` с `error.code =
+"verification_rejected"` и причиной в message). Рестарт в ожидании verification не создаёт
+дубль HITL-запроса и не повторяет запись (`memory.jsonl` — одна запись, Ledger `completed`,
+`attempt=1`).
+
+TTL по умолчанию 24 часа: просроченная pending-заявка любого вида (`approval`, `input`,
+`verification`) переходит в `expired` (audit `hitl.expired`), Run — в `failed` с
+`error.code = "hitl_expired"`, а поздний `approve`/`reject`/`answer`/`confirm` возвращает
+`409`. Если такой write-вызов делегирован координатором (раздел 3.4), в `waiting_hitl`
+остаются оба Run — ребёнок и родитель, pending Approval один (у ребёнка); решение по нему
+возобновляет/завершает ребёнка, а родитель с маркером `delegation_hitl` ожидает отдельного
+resume родителя (вне тикета #8). Подробности — [ADR 0013](docs/adr/0013-durable-approval-resume.md)
+и [ADR 0014](docs/adr/0014-input-required-and-post-action-verification.md).
 
 ### 4.3. Чтение графа знаний
 
@@ -654,6 +677,22 @@ TTL по умолчанию 24 часа: просроченная pending-зая
 ### 4.4. Запрещённые инструменты
 
 Модель видит только разрешённые `config/tools.yaml` инструменты, выбранные профилем (`mcp_servers`/`tools`). Удаление/изменение сущностей (`delete_entities`, `delete_observations`, …), запись файлов (`write_file`, `edit_file`, …) и любые Tool вне выбора профиля скрыты. Даже если модель назовёт скрытый Tool, MCP не вызывается: модель получает структурированный отказ `{tool, code, message, next_action}`, а в аудит пишется `policy.denied` (`unknown_tool` для незарегистрированного или `not_selected_by_profile` для известного, но не выбранного Tool).
+
+### 4.5. Input-required: вопрос человеку через `ask_human`
+
+Встроенный runtime-Tool `ask_human(question)` включается в Agent Profile явным именем (`tools: [ask_human]`; в демо-профиле `agent.profile.default` из раздела 3.2 он уже выбран). Со scripted stub используйте задачу с маркером `S4_ASK:<token>`:
+
+```powershell
+uv run runtime run "S4_ASK:demo: ask the operator for the value" --key demo-ask-1
+uv run runtime status <run_id>       # waiting_hitl
+uv run runtime inbox                 # pending HITL kind=input, tool_name=ask_human, payload.question
+# рестарт контейнера в waiting_hitl не теряет вопрос и не создаёт дубль HITL
+uv run runtime answer <hitl_id> "demo-answer"
+uv run runtime status <run_id>       # completed, output содержит ответ человека
+uv run runtime audit <run_id>        # run.created -> hitl.requested -> hitl.resolved (decision=answered)
+```
+
+Ответ передаётся как `POST /hitl/{id}/resolve {"text": "..."}` (CLI `runtime answer <hitl_id> "<text>"`); повторный ответ → `409`, TTL 24 часа → `expired` и Run `failed`/`hitl_expired`. Модель получает ответ как tool result и продолжает беседу с того же места; `message_history` и `conversation` хранятся в `runs`. Подробности — [ADR 0014](docs/adr/0014-input-required-and-post-action-verification.md).
 
 ## 5. Сценарий B — без ключа DeepSeek (scripted stub)
 
@@ -667,7 +706,8 @@ TTL по умолчанию 24 часа: просроченная pending-зая
 - `S2_READ` — `read_graph` + `read_text_file` → `completed`;
 - `S2_DENIED` — попытка вызвать `delete_entities` и `write_file` → структурированный отказ;
 - `S2_NUL_WRITE` — write с `\u0000` в аргументах → проверка санитизации;
-- `S4_WRITE:<token>` — `create_entities` для `S4Entity-<token>` → `waiting_hitl`; после approve модель получает tool result и возвращает отчёт, после reject видит «Отклонено человеком» и возвращает отчёт об отказе;
+- `S4_WRITE:<token>` — `create_entities` для `S4Entity-<token>` → Approval → после approve запись через Ledger и receipt `verification` → `waiting_hitl`; после `confirm` модель получает read-back и возвращает отчёт, после reject Approval видит «Отклонено человеком» и возвращает отчёт об отказе;
+- `S4_ASK:<token>` — `ask_human` с вопросом → HITL `input`; после `runtime answer` модель получает ответ и возвращает отчёт с ним;
 - `FORCE_TEXT` — свободный текст без output-tool → `failed`/`invalid_output`.
 
 ### 5.1. Автоматический e2e-прогон
@@ -812,7 +852,7 @@ uv run pytest -m e2e tests/e2e/test_s3_ledger.py
 | `GET` | `/runs/{run_id}` | `agent_id`, статус, `output` (валидированный JSON-объект по `output_schema`), `usage`, `error` |
 | `GET` | `/runs/{run_id}/audit` | упорядоченная цепочка Audit event Run |
 | `GET` | `/hitl?status=pending` | очередь HITL-запросов (`status`: `pending`/`resolved`/`expired`) |
-| `POST` | `/hitl/{hitl_id}/resolve` `{approved: bool, comment?}` | однократное решение по Approval: `200` с обновлённой заявкой; `404` неизвестный id, `409` уже решено или истекло, `422` невалидное тело или kind не `approval` |
+| `POST` | `/hitl/{hitl_id}/resolve` `{approved: bool, comment?}` / `{text: string}` / `{confirmed: bool, comment?}` | однократное kind-специфичное решение: Approval (`approved`), input-required (`text`), verification (`confirmed`); `200` с обновлённой заявкой; `404` неизвестный id, `409` уже решено или истекло, `422` невалидное тело или kind не подходит телу |
 
 Пример через `curl.exe`:
 
@@ -825,6 +865,10 @@ curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Typ
   -d '{"approved":true,"comment":"ok"}'
 curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Type: application/json" `
   -d '{"approved":false,"comment":"no"}'
+curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Type: application/json" `
+  -d '{"text":"ответ человека"}'
+curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Type: application/json" `
+  -d '{"confirmed":true,"comment":"ok"}'
 curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
 ```
 
@@ -841,6 +885,8 @@ CLI — тонкий HTTP-клиент (можно запускать на хо�
 | `runtime inbox` | показать pending HITL-очередь |
 | `runtime approve <hitl_id> [--comment <text>]` | одобрить Approval (однократно; повтор/истечение → код возврата 1) |
 | `runtime reject <hitl_id> [--comment <text>]` | отклонить Approval (MCP не вызывается, модель получает «Отклонено человеком…») |
+| `runtime answer <hitl_id> "<text>"` | ответить на вопрос input-required (однократно; повтор → код возврата 1) |
+| `runtime confirm <hitl_id> [--reject] [--comment <text>]` | подтвердить receipt verification (`--reject` — отклонить, Run `failed`/`verification_rejected`) |
 
 ## 9. Гейты качества и тесты
 
@@ -864,7 +910,9 @@ E2E-набор проверяет S0, S1, S2, S2.5a-1, S2.5a-2, S2.5a-3, S2.5a-4
 
 S3a Ledger (`tests/e2e/test_s3_ledger.py`, профиль `s3` с `config/tools.s3-test.yaml` и управляемым MCP stub) проверяет повторный/параллельный write через HTTP API: один MCP-вызов/один side effect, replay с `ledger.replayed`, отказ `ledger_in_progress` при активном Lease, NUL-аргументы и санитизированный `jsonb`-результат, строку `tool_ledger` (ключ без `run_id`, `status/attempt/result`), audit/CLI-цепочку, запрет `DELETE` на `tool_ledger` для роли приложения, реальные SQL-инварианты репозитория на Postgres и cross-run replay в другом агенте; миграция `0006` проверена upgrade/downgrade.
 
-S4a Durable Approval (`tests/e2e/test_s4_durable_approval.py`, профиль `s4` с production-реестром `config/tools.yaml` и реальными `mcp-memory`/`mcp-filesystem`/Postgres) проверяет через HTTP API/CLI и `psql` под restricted-ролью: Run до Approval → `docker kill` `agent-runtime` + `docker compose --profile s4 up -d --wait` → заявка/беседа/аудит сохранены, дубля HITL и повторного вызова LLM нет → `runtime approve` → Run `completed`, ровно одна запись в `memory.jsonl`, одна строка `tool_ledger` (`completed`, `attempt=1`), audit `run.created → policy.approval_required → hitl.requested → hitl.resolved → ledger.claimed → ledger.completed → tool.called`, повторный `resolve` → `409`; reject через CLI → MCP/Ledger не вызваны, модель получила «Отклонено человеком…», Run `completed` с отчётом об отказе, audit только `hitl.resolved` (`rejected`); TTL → `expired`/Run `failed`/`hitl_expired`/аудит `hitl.expired`/поздний `resolve` → `409`; повторный resume возвращённого в `waiting_hitl` Run → `ledger.replayed` без второй записи в графе; валидация `POST /hitl/{id}/resolve` (`404`/`422`).
+S4a Durable Approval (`tests/e2e/test_s4_durable_approval.py`, профиль `s4` с production-реестром `config/tools.yaml` и реальными `mcp-memory`/`mcp-filesystem`/Postgres) проверяет через HTTP API/CLI и `psql` под restricted-ролью: Run до Approval → `docker kill` `agent-runtime` + `docker compose --profile s4 up -d --wait` → заявка/беседа/аудит сохранены, дубля HITL и повторного вызова LLM нет → `runtime approve` → запись через Ledger и receipt verification → `waiting_hitl` → `runtime confirm` → Run `completed`, ровно одна запись в `memory.jsonl`, одна строка `tool_ledger` (`completed`, `attempt=1`), audit `run.created → policy.approval_required → hitl.requested → hitl.resolved → ledger.claimed → ledger.completed → tool.called → hitl.requested → hitl.resolved`, повторный `resolve` → `409`; reject Approval через CLI → MCP/Ledger не вызваны, модель получила «Отклонено человеком…», Run `completed` с отчётом об отказе, audit только `hitl.resolved` (`rejected`); TTL Approval → `expired`/Run `failed`/`hitl_expired`/аудит `hitl.expired`/поздний `resolve` → `409`; рестарт в ожидании verification сохраняет pending-заявку и не повторяет запись (`attempt=1`); kill во время resume после confirm восстанавливается без второй записи; валидация `POST /hitl/{id}/resolve` (`404`/`422`).
+
+S4b Input-required и Post-action verification (`tests/e2e/test_s4_input_verification.py`, тот же профиль `s4`): `S4_ASK:<token>` → HITL `input` → `docker kill`/`up` → `runtime answer` → `completed` с ответом в output (плюс TTL input → `hitl_expired`); `S4_WRITE:<token>` → approve → receipt verification → `runtime confirm` → `completed`; `runtime confirm --reject` → Run `failed`/`verification_rejected` с причиной; TTL verification → `expired`/`hitl_expired`/поздний `confirm` → `409`.
 
 ## 10. Остановка и сброс
 
@@ -885,4 +933,5 @@ docker compose --profile s2.5 down -v
 - Coordinator Agent (`delegate_to_agent`) и HITL-делегирование (S2.5b-7/8): [ADR 0010](docs/adr/0010-coordinator-a2a-delegation.md), [ADR 0011](docs/adr/0011-hitl-delegation-parent-pause.md). S2.5 (a+b) принят; переносимость на Temporal сохраняется за счёт портов `application` и контракта A2A Task ↔ Run.
 - Ledger write-вызовов: [ADR 0012](docs/adr/0012-ledger-idempotent-write-path.md) (GUIDE.md, раздел 7.1).
 - Durable Approval (approve/reject, TTL, resume после рестарта через Ledger): [ADR 0013](docs/adr/0013-durable-approval-resume.md) (GUIDE.md, разделы 4.2 и 8).
-- Дальше: S4b durable HITL (input-required/`ask_human`, подтверждение `verification`/Post-action verification, resume родителя при HITL-делегировании), S5 бюджеты/отмена/Langfuse и мини-eval.
+- Input-required (`ask_human`) и Post-action verification (receipt, confirm/reject, TTL, рестарт без дублей): [ADR 0014](docs/adr/0014-input-required-and-post-action-verification.md) (GUIDE.md, разделы 4.2, 4.5 и 8).
+- Дальше: resume родителя при HITL-делегировании, S5 бюджеты/отмена/Langfuse и мини-eval.
