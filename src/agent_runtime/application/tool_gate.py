@@ -10,13 +10,20 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     ConfirmedToolFailure,
     LedgerLeaseConflictError,
+    LedgerUncertainError,
     PolicyViolationError,
 )
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import LedgerClaimKind, LedgerService
+from agent_runtime.application.ports import WriteVerifier
 from agent_runtime.domain.hitl import HitlRequest
 from agent_runtime.domain.json import JsonValue, to_json_value
-from agent_runtime.domain.ledger import LeaseOwnerId, LedgerKey
+from agent_runtime.domain.ledger import (
+    LeaseOwnerId,
+    LedgerKey,
+    VerificationOutcome,
+    VerificationResult,
+)
 from agent_runtime.domain.runs import RunId
 from agent_runtime.domain.tools import (
     WRITE_RISK_TIERS,
@@ -31,12 +38,59 @@ from agent_runtime.domain.tools import (
 logger = logging.getLogger(__name__)
 
 
+UNCERTAIN_HITL_MARKER_KEY = "ledger_uncertain"
+
+_UNCERTAIN_REASONS: dict[str, str] = {
+    "verification_unknown": (
+        "Read-after-crash verification could not determine whether the write was applied."
+    ),
+    "tool_outcome_uncertain": ("Write Tool invocation ended ambiguously after the Ledger claim."),
+    "tool_result_not_serializable": ("Write Tool applied but its result could not be serialized."),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class ToolExecution:
     """Result of executing a write Tool through the Ledger plus whether MCP was invoked."""
 
     result: JsonValue
     invoked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UncertainHitlMarker:
+    """Minimal conversation marker persisted when a Run pauses on an uncertain write."""
+
+    tool_name: str
+    idempotency_key: str
+    error_code: str
+    hitl_request_id: str | None
+    message: str
+
+    @classmethod
+    def from_error(cls, error: LedgerUncertainError) -> "UncertainHitlMarker":
+        """Capture typed pause error fields for durable conversation storage."""
+        return cls(
+            tool_name=error.tool_name,
+            idempotency_key=str(error.idempotency_key),
+            error_code=error.error_code,
+            hitl_request_id=(
+                str(error.hitl_request_id) if error.hitl_request_id is not None else None
+            ),
+            message=error.message,
+        )
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Serialize under the stable ``ledger_uncertain`` conversation key."""
+        return {
+            UNCERTAIN_HITL_MARKER_KEY: {
+                "tool_name": self.tool_name,
+                "idempotency_key": self.idempotency_key,
+                "error_code": self.error_code,
+                "hitl_request_id": self.hitl_request_id,
+                "message": self.message,
+            }
+        }
 
 
 class ToolGate:
@@ -48,11 +102,13 @@ class ToolGate:
         audit: AuditService,
         hitl: HitlService,
         ledger: LedgerService | None = None,
+        verifier: WriteVerifier | None = None,
     ) -> None:
         self._policy = policy
         self._audit = audit
         self._hitl = hitl
         self._ledger = ledger
+        self._verifier = verifier
 
     def scoped(self, selection: ToolSelection) -> "ToolGate":
         """Return a ToolGate narrowed to one Agent Profile's Tool selection."""
@@ -61,6 +117,7 @@ class ToolGate:
             audit=self._audit,
             hitl=self._hitl,
             ledger=self._ledger,
+            verifier=self._verifier,
         )
 
     def uses_ledger(self, tool_name: str) -> bool:
@@ -85,14 +142,18 @@ class ToolGate:
         tool_name: str,
         args: Mapping[str, object],
         invoke: Callable[[], Awaitable[object]],
+        tool_call_id: str | None = None,
     ) -> ToolExecution:
         """Execute an authorized write Tool: claim -> invoke -> complete/fail, or replay.
 
         A completed key returns the stored result without calling invoke; an active Lease returns
         a structured refusal without calling invoke; failed/uncertain keys are never retried.
+        After taking over an expired claimed Lease, the configured WriteVerifier runs first:
+        applied completes with the read-back result without invoking MCP, not_applied retries
+        under the new attempt, and unknown escalates to a human verification HITL request.
         A periodic heartbeat renews the Lease during a slow invocation. Only a confirmed Tool
         failure marks the key ``failed``; ambiguous post-effect failures are recorded as
-        ``uncertain`` so they are never automatically retried or mislabeled as confirmed errors.
+        ``uncertain``, escalated to HITL, and never automatically retried.
         """
         ledger = self._ledger
         if ledger is None:
@@ -103,6 +164,29 @@ class ToolGate:
             if owner_id is None:
                 raise RuntimeError("Claimed Ledger row has no Lease owner")
             key = claim.entry.idempotency_key
+            if claim.recovering:
+                verification = await self._verify_recovery(tool_name=tool_name, args=args)
+                if verification.outcome is VerificationOutcome.APPLIED:
+                    await ledger.complete(
+                        idempotency_key=key,
+                        owner_id=owner_id,
+                        result=verification.result,
+                    )
+                    return ToolExecution(result=verification.result, invoked=False)
+                if verification.outcome is VerificationOutcome.UNKNOWN:
+                    error = await self._escalate_uncertain(
+                        ledger=ledger,
+                        key=key,
+                        owner_id=owner_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        tool_name=tool_name,
+                        args=args,
+                        error_code="verification_unknown",
+                        error_type=None,
+                        tool_call_id=tool_call_id,
+                    )
+                    raise error
             heartbeat_task = asyncio.create_task(
                 self._heartbeat_loop(ledger=ledger, key=key, owner_id=owner_id)
             )
@@ -124,28 +208,38 @@ class ToolGate:
                 raise
             except Exception as exc:
                 # A transport/timeout failure may happen after MCP applied the side effect.
-                await self._mark_uncertain(
+                error = await self._escalate_uncertain(
                     ledger=ledger,
                     key=key,
                     owner_id=owner_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    tool_name=tool_name,
+                    args=args,
                     error_code="tool_outcome_uncertain",
                     error_type=type(exc).__name__,
+                    tool_call_id=tool_call_id,
                 )
-                raise
+                raise error from exc
             finally:
                 await _stop_heartbeat(heartbeat_task)
             try:
                 result_value = to_json_value(raw_result)
             except Exception as exc:
                 # The side effect succeeded; only result serialization failed. Never mark failed.
-                await self._mark_uncertain(
+                error = await self._escalate_uncertain(
                     ledger=ledger,
                     key=key,
                     owner_id=owner_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    tool_name=tool_name,
+                    args=args,
                     error_code="tool_result_not_serializable",
                     error_type=type(exc).__name__,
+                    tool_call_id=tool_call_id,
                 )
-                raise
+                raise error from exc
             # Complete the Ledger before emitting tool.called: a lease conflict must not leave a
             # chain with tool.called but no Ledger outcome, and a later audit failure cannot cause
             # the completed side effect to be invoked again.
@@ -190,21 +284,97 @@ class ToolGate:
                     extra={"idempotency_key": key},
                 )
 
-    async def _mark_uncertain(
+    async def _verify_recovery(
+        self,
+        *,
+        tool_name: str,
+        args: Mapping[str, object],
+    ) -> VerificationResult:
+        if self._verifier is None:
+            return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
+        evaluation = self._policy.evaluate(tool_name)
+        spec = evaluation.spec
+        verifier_name = spec.verifier if spec is not None else None
+        if verifier_name is None:
+            return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
+        try:
+            return await self._verifier.verify(
+                tool_name=tool_name,
+                verifier=verifier_name,
+                args=args,
+            )
+        except Exception:
+            logger.exception(
+                "Ledger write verifier failed; treating read-after-crash outcome as unknown",
+                extra={"tool_name": tool_name},
+            )
+            return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
+
+    async def _escalate_uncertain(
         self,
         *,
         ledger: LedgerService,
         key: LedgerKey,
         owner_id: LeaseOwnerId,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args: Mapping[str, object],
         error_code: str,
-        error_type: str,
-    ) -> None:
+        error_type: str | None,
+        tool_call_id: str | None,
+    ) -> LedgerUncertainError:
+        error: dict[str, object] = {"code": error_code}
+        if error_type is not None:
+            error["error_type"] = error_type
         with contextlib.suppress(LedgerLeaseConflictError):
             await ledger.mark_uncertain(
                 idempotency_key=key,
                 owner_id=owner_id,
-                error={"code": error_code, "error_type": error_type},
+                error=error,
             )
+        request = await self.request_verification(
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            args=args,
+            reason=_uncertain_reason(error_code),
+            error_code=error_code,
+            idempotency_key=str(key),
+            tool_call_id=tool_call_id,
+        )
+        return LedgerUncertainError(
+            tool_name=tool_name,
+            idempotency_key=key,
+            error_code=error_code,
+            hitl_request_id=request.id,
+        )
+
+    async def request_verification(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args: Mapping[str, object],
+        reason: str,
+        error_code: str,
+        idempotency_key: str,
+        tool_call_id: str | None = None,
+    ) -> HitlRequest:
+        """Create an idempotent pending verification HITL request and audit when created."""
+        request, created = await self._hitl.request_verification(
+            run_id=run_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            args=args,
+            reason=reason,
+            error_code=error_code,
+            idempotency_key=idempotency_key,
+        )
+        if created:
+            await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
+        return request
 
     def evaluate(self, tool_name: str) -> PolicyEvaluation:
         """Evaluate the Policy for a Tool name."""
@@ -338,6 +508,10 @@ class ToolGate:
             )
             await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
         return request
+
+
+def _uncertain_reason(error_code: str) -> str:
+    return _UNCERTAIN_REASONS.get(error_code, "Write Tool outcome is uncertain.")
 
 
 async def _stop_heartbeat(task: asyncio.Task[None]) -> None:

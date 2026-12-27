@@ -37,6 +37,7 @@ from tests.support.llm_stub import (
     S3_NUL_ARGS,
     S3_ONCE_ARGS,
     S3_PARALLEL_ARGS,
+    S3_RECOVERY_ARGS,
     S3_REPEAT_ARGS,
     RunningStub,
     start_stub,
@@ -44,7 +45,7 @@ from tests.support.llm_stub import (
 from tests.support.mcp_stub import STUB_TOOL_NAME, RunningMcpStub, start_mcp_stub
 from tests.support.nacos_api import NacosConsoleApi
 
-from agent_runtime.domain.ledger import compute_idempotency_key
+from agent_runtime.domain.ledger import compute_args_hash, compute_idempotency_key
 
 pytestmark = pytest.mark.e2e
 
@@ -126,6 +127,31 @@ def _ledger_rows(task_id: str) -> list[dict[str, object]]:
         assert isinstance(parsed, dict), parsed
         rows.append(cast(dict[str, object], parsed))
     return rows
+
+
+def _seed_expired_ledger_row(*, key: str, args: dict[str, object]) -> str:
+    dummy_run_id = str(uuid4())
+    ledger_key = compute_idempotency_key(task_id=key, tool_name=STUB_TOOL_NAME, args=args)
+    args_hash = compute_args_hash(args)
+    run_insert = psql_as_app(
+        "INSERT INTO runs (id, agent_id, task_id, input, status, message_history, budget, "
+        "usage, created_at, updated_at) "
+        f"VALUES ('{dummy_run_id}', 'default', '{key}', 'crashed ledger seed', 'completed', "
+        "'[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now())",
+        profile="s3",
+    )
+    assert run_insert.returncode == 0, f"{run_insert.stdout}\n{run_insert.stderr}"
+    ledger_insert = psql_as_app(
+        "INSERT INTO tool_ledger (idempotency_key, run_id, task_id, tool_name, args_hash, "
+        "status, owner_id, attempt, lease_expires_at, result, error, claimed_at, "
+        "completed_at) "
+        f"VALUES ('{ledger_key}', '{dummy_run_id}', '{key}', '{STUB_TOOL_NAME}', "
+        f"'{args_hash}', 'claimed', '00000000-0000-4000-8000-000000000099', 1, "
+        "now() - interval '1 minute', NULL, NULL, now() - interval '2 minutes', NULL)",
+        profile="s3",
+    )
+    assert ledger_insert.returncode == 0, f"{ledger_insert.stdout}\n{ledger_insert.stderr}"
+    return ledger_key
 
 
 def _submit(
@@ -330,6 +356,96 @@ def test_write_args_with_nul_use_escaped_key_and_sanitized_jsonb_result(
     }
     assert "\\u0000" not in json.dumps(audit, ensure_ascii=False)
     assert "nulbyte" not in json.dumps(audit, ensure_ascii=False)
+
+
+def test_crash_after_effect_is_recovered_via_read_back_without_second_write(
+    ledger_profile: None,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile
+    key = f"e2e-s3-recovery-applied-{uuid4().hex}"
+    expected_key = _seed_expired_ledger_row(key=key, args=S3_RECOVERY_ARGS)
+    mcp_stub.state.record_side_effect(dict(S3_RECOVERY_ARGS))
+    task = "S3_WRITE_RECOVERY: recover an already applied write after an expired Lease."
+    with api_client() as client:
+        run_id, _ = _submit(client, task=task, key=key)
+        run = wait_terminal(client, run_id, timeout_s=60.0)
+        audit = run_audit(client, run_id)
+
+    assert run["status"] == "completed", run
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
+    assert mcp_stub.state.snapshot_calls() == []
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
+    assert mcp_stub.state.snapshot_side_effects() == [S3_RECOVERY_ARGS]
+
+    event_types = [str(event["event_type"]) for event in audit]
+    assert event_types == ["run.created", "ledger.claimed", "ledger.completed"]
+    ledger_events = [event for event in audit if str(event["event_type"]).startswith("ledger.")]
+    assert [event["payload"] for event in ledger_events] == [
+        {"idempotency_key": expected_key, "attempt": 2, "status": "claimed"},
+        {"idempotency_key": expected_key, "attempt": 2, "status": "completed"},
+    ]
+
+    rows = _ledger_rows(key)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "completed"
+    assert row["attempt"] == 2
+    assert row["run_id"] == run_id
+    assert row["result"] == {
+        "found": True,
+        "key": "recovery-entity",
+        "value": "S3_RECOVERY_SECRET_VALUE",
+        "effect_id": 1,
+    }
+    assert "S3_RECOVERY_SECRET_VALUE" not in json.dumps(audit, ensure_ascii=False)
+
+
+def test_crash_before_effect_retries_once_under_new_attempt(
+    ledger_profile: None,
+    stub: RunningStub,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile
+    key = f"e2e-s3-recovery-not-applied-{uuid4().hex}"
+    expected_key = _seed_expired_ledger_row(key=key, args=S3_RECOVERY_ARGS)
+    task = "S3_WRITE_RECOVERY: retry a write that did not apply before an expired Lease."
+    with api_client() as client:
+        run_id, _ = _submit(client, task=task, key=key)
+        run = wait_terminal(client, run_id, timeout_s=60.0)
+        audit = run_audit(client, run_id)
+
+    assert run["status"] == "completed", run
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
+    assert mcp_stub.state.snapshot_calls() == [S3_RECOVERY_ARGS]
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
+    assert mcp_stub.state.snapshot_side_effects() == [S3_RECOVERY_ARGS]
+
+    event_types = [str(event["event_type"]) for event in audit]
+    assert event_types == [
+        "run.created",
+        "ledger.claimed",
+        "ledger.completed",
+        "tool.called",
+    ]
+    ledger_events = [event for event in audit if str(event["event_type"]).startswith("ledger.")]
+    assert [event["payload"] for event in ledger_events] == [
+        {"idempotency_key": expected_key, "attempt": 2, "status": "claimed"},
+        {"idempotency_key": expected_key, "attempt": 2, "status": "completed"},
+    ]
+    rows = _ledger_rows(key)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "completed"
+    assert row["attempt"] == 2
+    assert row["run_id"] == run_id
+    assert row["result"] == {
+        "ok": True,
+        "key": "recovery-entity",
+        "value": "S3_RECOVERY_SECRET_VALUE",
+        "effect_id": 1,
+    }
+    assert len(stub.state.snapshot()) == 2
 
 
 def test_application_role_cannot_delete_tool_ledger_rows(

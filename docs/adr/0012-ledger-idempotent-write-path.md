@@ -104,24 +104,67 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   (`idempotent_write`, `runtime: true`) сохраняет собственную идемпотентность A2A
   (`messageId` из parent Run + target agent + ключ вызова) и HITL-делегирование, поэтому в
   `tool_ledger` не оборачивается.
+- **WriteVerifier и read-after-crash (тикет #6).** В `domain/ledger.py` добавлены
+  `VerificationOutcome` (`applied | not_applied | unknown`), `VerificationResult`
+  (`outcome`, опциональный JSON `result`/read-back) и чистый helper `classify_presence`
+  (все ожидаемые элементы → `applied`, ни одного → `not_applied`, частичное/пустое → `unknown`).
+  Application-порт `WriteVerifier` (`application/ports.py`) принимает `tool_name`, имя
+  верификатора из реестра (`verify`, вида `server.tool`) и аргументы записи. `LedgerService.claim`
+  при takeover просроченного `claimed` Lease возвращает `LedgerClaimKind.CLAIMED` с
+  `recovering=True` (новый `attempt`, `owner_id` и Lease, существующее поведение сохранено).
+  `ToolGate.execute_write` после такого takeover и **до** вызова MCP запускает верификатор:
+  `applied` → `complete` под новым владельцем с read-back результатом без повторного MCP
+  (`ToolExecution(invoked=False)`, audit `ledger.claimed` → `ledger.completed` с `attempt+1`);
+  `not_applied` → обычный вызов MCP под тем же ключом с новым `attempt`/Lease и `complete`;
+  `unknown` → `mark_uncertain` под новым владельцем, pending HITL-эскалация и пауза Run без
+  вызова MCP и без автоматического повтора. Tool без `verify` в реестре, без настроенной
+  реализации верификатора, с ошибкой верификатора/транспорта, невалидными аргументами или
+  неоднозначным read-back всегда трактуется как `unknown` (никогда не `not_applied`).
+  Конкретный `McpWriteVerifier` (`infrastructure/write_verifier.py`) через инжектируемый
+  `McpReadCaller` (production — `PydanticAIMcpReadCaller` поверх `MCPToolset.direct_call_tool`
+  и `MCP_SERVERS`) читает граф: для `add_observations`/`create_entities` вызывает
+  `open_nodes` с `{"names": [...]}` и сравнивает наблюдения/сущности (все присутствуют →
+  `applied` с read-back, ни одного → `not_applied`, частично/несовпадение → `unknown`);
+  для остальных Tool поддерживает общий контракт `{"found": bool}` и JSON-текст ответа.
+- **Эскалация `uncertain` в HITL.** `HitlService.request_verification` создаёт идемпотентный
+  pending HITL `kind=verification` (уникальность `(run_id, kind, tool_call_id)`;
+  детерминированный fallback `tool_call_id = ledger:<idempotency_key>`, если модель не дала
+  id), TTL 24 ч, payload `{tool, args, reason, error_code, idempotency_key}` после NUL-санитизации.
+  `ToolGateToolset.call_tool` передаёт `ctx.tool_call_id` в `execute_write`; `ToolGate`
+  пишет audit `hitl.requested` только при создании запроса. Неоднозначное исключение вызова
+  MCP (`tool_outcome_uncertain`) и несериализуемый успешный результат
+  (`tool_result_not_serializable`), как и `verification_unknown` при takeover, переводят ключ
+  в `uncertain`, создают verification HITL и поднимают `LedgerUncertainError`; `ToolGate` не
+  отдаёт сырое исключение наружу как `internal_error`. `PydanticAIAgentRunner` превращает эту
+  ошибку в `AgentPausedOutcome` с маркером `conversation.ledger_uncertain` (`tool_name`,
+  `idempotency_key`, `error_code`, `hitl_request_id`, `message`) и нулевым `usage`, а
+  `RunWorker` переводит Run в `waiting_hitl`. `failed` остаётся только подтверждённой ошибкой
+  и не смешивается с `uncertain`; повтор после `failed`/`uncertain` — структурированный отказ
+  `ledger_failed`/`ledger_uncertain` без вызова MCP и без автоматического повтора.
 - **E2E-инъекция.** Для проверки через HTTP API добавлены `config/tools.s3-test.yaml`
-  (копия production-реестра + `ledgerstub` с `stub_write: allow`) и управляемый
-  Streamable HTTP MCP stub `tests/support/mcp_stub.py`; `tests/e2e/test_s3_ledger.py`
-  поднимает LLM/MCP stub, временно публикует профиль `default` с `stub_write`, проверяет
-  повтор (replay без второго MCP-вызова), параллельный вызов (один side effect, отказ
-  `ledger_in_progress`), NUL-аргументы, строку `tool_ledger` и audit/CLI, запрет `DELETE`
-  для роли приложения, реальные SQL-инварианты репозитория и replay одного бизнес-ключа
-  в другом Run/агенте (второй контейнер `AGENT_ID=s3second`, один MCP side effect).
+  (копия production-реестра + `ledgerstub` с `stub_write: allow` и `verify: ledgerstub.read_back`)
+  и управляемый Streamable HTTP MCP stub `tests/support/mcp_stub.py` (`stub_write` + `read_back`);
+  `tests/e2e/test_s3_ledger.py` поднимает LLM/MCP stub, временно публикует профиль `default`
+  с `stub_write`, проверяет повтор (replay без второго MCP-вызова), параллельный вызов (один
+  side effect, отказ `ledger_in_progress`), NUL-аргументы, строку `tool_ledger` и audit/CLI,
+  запрет `DELETE` для роли приложения, реальные SQL-инварианты репозитория, replay одного
+  бизнес-ключа в другом Run/агенте (второй контейнер `AGENT_ID=s3second`, один MCP side effect)
+  и read-after-crash: crash-after-effect (`read_back` → `applied` без повторного `stub_write`) и
+  crash-before-effect (`read_back` → `not_applied` → один повтор с `attempt+1`).
 
 ## Последствия
 
-- Статус `uncertain` уже поддержан схемой/CHECK, доменом, маппингом, owner-only переходом,
-  audit `ledger.uncertain` и классификацией replay (повтор запрещён). Реализация
-  `WriteVerifier`/read-after-crash (`applied | not_applied | unknown`) и эскалация `uncertain`
-  в HITL — продолжение S3 (тикет #6): до него takeover проистёкшего Lease выдаёт новый Lease
-  и допускает повторный вызов MCP, что приемлемо для покрытых тестами сценариев, но не
-  закрывает crash-after-effect.
+- Read-after-crash закрывает crash-after-effect: после takeover просроченного Lease эффект
+  проверяется через read-инструмент до повтора записи. `applied` не вызывает MCP повторно,
+  `not_applied` повторяет вызов под тем же ключом с новым `attempt`/Lease, `unknown` оставляет
+  ключ `uncertain` и эскалирует человеку через HITL `verification`; автоматического повтора
+  `uncertain`/`failed` нет.
+- Переходы Ledger отражены в Audit events: takeover/первый claim → `ledger.claimed`,
+  recovery `applied` → `ledger.completed`, `not_applied` → `ledger.completed`/`ledger.failed`/
+  `ledger.uncertain`, `unknown`/неоднозначный invoke/несериализуемый результат →
+  `ledger.uncertain` + `hitl.requested`; payload Ledger-событий и audit не содержат сырых
+  аргументов, результата или секретов (аргументы есть только в payload HITL-запроса).
 - `failed` означает подтверждённую ошибку и не смешивается с `uncertain`; ошибка доставки
   результата после успешного побочного эффекта не помечает ключ `failed`.
 - E2E Ledger требует поднятого compose-профиля `s3` с тестовой политикой; unit-тесты Ledger
-  не требуют сети/Docker, а реальный Postgres/SQL и HTTP-путь проверяются e2e.
+  и верификатора не требуют сети/Docker, а реальный Postgres/SQL и HTTP-путь проверяются e2e.

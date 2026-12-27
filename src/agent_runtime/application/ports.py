@@ -15,6 +15,7 @@ from agent_runtime.domain.ledger import (
     LedgerDraft,
     LedgerEntry,
     LedgerKey,
+    VerificationResult,
 )
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -233,6 +234,20 @@ class A2ADelegationClient(Protocol):
         metadata: Mapping[str, str],
     ) -> A2ADelegationResult:
         """Send a blocking A2A message and return the resulting Task state/output."""
+        ...
+
+
+class WriteVerifier(Protocol):
+    """Read-back verifier used by ToolGate before retrying after an expired Lease."""
+
+    async def verify(
+        self,
+        *,
+        tool_name: str,
+        verifier: str | None,
+        args: Mapping[str, object],
+    ) -> VerificationResult:
+        """Classify whether a previously claimed write already applied (applied/not/unknown)."""
         ...
 
 

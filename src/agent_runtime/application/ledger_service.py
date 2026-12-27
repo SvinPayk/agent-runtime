@@ -49,6 +49,7 @@ class LedgerClaimResult:
     kind: LedgerClaimKind
     entry: LedgerEntry
     owner_id: LeaseOwnerId | None = None
+    recovering: bool = False
 
 
 class LedgerService:
@@ -153,7 +154,10 @@ class LedgerService:
                 entry=taken,
             )
             return LedgerClaimResult(
-                kind=LedgerClaimKind.CLAIMED, entry=taken, owner_id=takeover_owner
+                kind=LedgerClaimKind.CLAIMED,
+                entry=taken,
+                owner_id=takeover_owner,
+                recovering=True,
             )
 
         latest = await self._repository.get(key) or existing

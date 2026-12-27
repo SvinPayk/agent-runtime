@@ -80,6 +80,7 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
                 tool_name=name,
                 args=tool_args,
                 invoke=invoke,
+                tool_call_id=ctx.tool_call_id,
             )
             return execution.result
         result = await super().call_tool(name, tool_args, ctx, tool)

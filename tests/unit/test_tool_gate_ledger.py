@@ -16,12 +16,17 @@ from tests.support.fakes import (
 )
 
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import ConfirmedToolFailure, LedgerLeaseConflictError
+from agent_runtime.application.errors import (
+    ConfirmedToolFailure,
+    LedgerLeaseConflictError,
+    LedgerUncertainError,
+)
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import DEFAULT_LEASE_TTL, LedgerService
 from agent_runtime.application.ports import Clock
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.ledger import LeaseOwnerId, LedgerStatus
 from agent_runtime.domain.runs import RunId
@@ -302,6 +307,7 @@ async def test_confirmed_invocation_failure_marks_failed_and_repeat_returns_refu
     assert repeat_result["code"] == "ledger_failed"
     assert invocations == 1
     assert next(iter(h.ledger_repository.entries.values())).status is LedgerStatus.FAILED
+    assert h.hitl_repository.requests == {}
     assert await h.audit.list_for_run(RUN_B) == []
 
 
@@ -314,7 +320,7 @@ async def test_ambiguous_invocation_failure_marks_uncertain_not_failed() -> None
         invocations += 1
         raise TimeoutError("secret transport timeout text")
 
-    with pytest.raises(TimeoutError, match="secret transport timeout text"):
+    with pytest.raises(LedgerUncertainError) as exc_info:
         await h.gate.execute_write(
             run_id=RUN_A,
             task_id=TASK_ID,
@@ -323,14 +329,27 @@ async def test_ambiguous_invocation_failure_marks_uncertain_not_failed() -> None
             invoke=ambiguous_invoke,
         )
 
+    assert exc_info.value.error_code == "tool_outcome_uncertain"
     row = next(iter(h.ledger_repository.entries.values()))
     assert row.status is LedgerStatus.UNCERTAIN
     assert row.error == {"code": "tool_outcome_uncertain", "error_type": "TimeoutError"}
     assert row.result is None
+    pending = await h.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    request = pending[0]
+    assert request.kind is HitlKind.VERIFICATION
+    assert request.tool_call_id == f"ledger:{row.idempotency_key}"
+    assert request.payload["tool"] == "write_tool"
+    assert request.payload["args"] == ARGS
+    assert request.payload["error_code"] == "tool_outcome_uncertain"
+    assert request.payload["idempotency_key"] == row.idempotency_key
+    assert isinstance(request.payload["reason"], str)
+    assert request.payload["reason"]
     events = await h.audit.list_for_run(RUN_A)
     assert [event.event_type for event in events] == [
         AuditEventType.LEDGER_CLAIMED,
         AuditEventType.LEDGER_UNCERTAIN,
+        AuditEventType.HITL_REQUESTED,
     ]
     uncertain_event = events[1]
     assert uncertain_event.payload == {
@@ -341,6 +360,7 @@ async def test_ambiguous_invocation_failure_marks_uncertain_not_failed() -> None
     }
     audit_text = json.dumps([event.payload for event in events])
     assert "secret transport timeout text" not in audit_text
+    assert "hidden-note-content" not in audit_text
 
     repeat = await h.gate.execute_write(
         run_id=RUN_B,
@@ -354,6 +374,7 @@ async def test_ambiguous_invocation_failure_marks_uncertain_not_failed() -> None
     repeat_result = cast(dict[str, JsonValue], repeat.result)
     assert repeat_result["code"] == "ledger_uncertain"
     assert invocations == 1
+    assert len(h.hitl_repository.requests) == 1
     assert await h.audit.list_for_run(RUN_B) == []
 
 
@@ -366,7 +387,7 @@ async def test_result_serialization_failure_after_side_effect_marks_uncertain_no
         invocations += 1
         return object()
 
-    with pytest.raises(ValueError, match="not JSON-serializable"):
+    with pytest.raises(LedgerUncertainError) as exc_info:
         await h.gate.execute_write(
             run_id=RUN_A,
             task_id=TASK_ID,
@@ -375,6 +396,7 @@ async def test_result_serialization_failure_after_side_effect_marks_uncertain_no
             invoke=non_json_invoke,
         )
 
+    assert exc_info.value.error_code == "tool_result_not_serializable"
     row = next(iter(h.ledger_repository.entries.values()))
     assert invocations == 1
     assert row.status is LedgerStatus.UNCERTAIN
@@ -383,10 +405,15 @@ async def test_result_serialization_failure_after_side_effect_marks_uncertain_no
         "code": "tool_result_not_serializable",
         "error_type": "ValueError",
     }
+    pending = await h.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    assert pending[0].kind is HitlKind.VERIFICATION
+    assert pending[0].payload["error_code"] == "tool_result_not_serializable"
     events = await h.audit.list_for_run(RUN_A)
     assert [event.event_type for event in events] == [
         AuditEventType.LEDGER_CLAIMED,
         AuditEventType.LEDGER_UNCERTAIN,
+        AuditEventType.HITL_REQUESTED,
     ]
 
     repeat = await h.gate.execute_write(
