@@ -286,6 +286,8 @@ def scripted_completion(body: JsonObject) -> JsonObject:
     if coordination is not None:
         agent_id, child_task, twice = coordination
         delegate_args: JsonObject = {"agent_id": agent_id, "task": child_task}
+        if twice:
+            delegate_args["idempotency_key"] = "coordinate-twice"
         if turns == 0:
             return _completion_with_tool_calls(
                 [("call_delegate", "delegate_to_agent", delegate_args)], model

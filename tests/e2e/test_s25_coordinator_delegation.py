@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+import httpx
 import pytest
 from tests.support.e2e import (
     api_client,
@@ -306,7 +307,7 @@ def test_external_a2a_agent_registered_in_nacos_by_agent_card_url_works_like_loc
         assert tool_payload["child_run_id"] == f"external-task-{message_id}"
         assert external_stub.state.card_requests >= 1
     finally:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(AssertionError, httpx.HTTPError):
             nacos_api.delete_config(f"agent.profile.{external_agent_id}")
 
 
@@ -379,5 +380,5 @@ def test_unavailable_endpoint_and_unknown_agent_return_structured_tool_errors(
         assert unknown_payload["error_code"] == "agent_not_found"
         assert unknown_payload["target_agent_id"] == unknown_agent_id
     finally:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(AssertionError, httpx.HTTPError):
             nacos_api.delete_config(f"agent.profile.{unreachable_agent_id}")

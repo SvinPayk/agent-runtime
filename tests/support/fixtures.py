@@ -199,6 +199,7 @@ TEST_REGISTRY = ToolRegistry(
             risk_tier=RiskTier.IDEMPOTENT_WRITE,
             policy=PolicyDecision.ALLOW,
             verifier="delegate_to_agent",
+            runtime=True,
         ),
     ]
 )

@@ -1,9 +1,11 @@
 """Delegation target resolution, deterministic keys and Tool result shaping."""
 
-from collections.abc import Mapping
-
 import pytest
-from tests.support.fakes import FakeConfigSource
+from tests.support.fakes import (
+    FakeConfigSource,
+    RecordingA2AClient,
+    make_profile_document,
+)
 from tests.support.fixtures import MINIMAL_OUTPUT_SCHEMA, build_profile_yaml
 
 from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
@@ -14,7 +16,12 @@ from agent_runtime.application.errors import (
     ConfigurationUnavailableError,
 )
 from agent_runtime.application.ports import A2ADelegationResult
-from agent_runtime.domain.a2a import A2ATaskState, derive_delegation_key
+from agent_runtime.domain.a2a import (
+    MAX_DELEGATION_TASK_LENGTH,
+    A2ATaskState,
+    derive_delegation_key,
+    normalize_delegation_task,
+)
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.runs import RunId
 
@@ -34,84 +41,74 @@ def _source_with_profile(
     agent_id: str = "minimal", *, agent_card_url: str | None = None
 ) -> FakeConfigSource:
     source = FakeConfigSource()
-    from agent_runtime.application.ports import ConfigDocument
-
-    source.configs[f"agent.profile.{agent_id}"] = ConfigDocument(
-        data_id=f"agent.profile.{agent_id}",
-        group="DEFAULT_GROUP",
-        namespace="public",
-        content=_profile_config(agent_id, agent_card_url=agent_card_url),
-        config_type="yaml",
+    source.configs[f"agent.profile.{agent_id}"] = make_profile_document(
+        agent_id, _profile_config(agent_id, agent_card_url=agent_card_url)
     )
     return source
-
-
-class FakeA2AClient:
-    def __init__(
-        self,
-        *,
-        result: A2ADelegationResult | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        self.result = result
-        self.error = error
-        self.calls: list[dict[str, object]] = []
-
-    async def send_message(
-        self,
-        *,
-        agent_card_url: str,
-        message_id: str,
-        text: str,
-        metadata: Mapping[str, str],
-    ) -> A2ADelegationResult:
-        self.calls.append(
-            {
-                "agent_card_url": agent_card_url,
-                "message_id": message_id,
-                "text": text,
-                "metadata": dict(metadata),
-            }
-        )
-        if self.error is not None:
-            raise self.error
-        assert self.result is not None
-        return self.result
 
 
 def _service(
     *,
     source: FakeConfigSource | None = None,
-    client: FakeA2AClient,
+    client: RecordingA2AClient,
     a2a_port: int = 8123,
 ) -> DelegationService:
     resolver = DelegationTargetResolver(source or _source_with_profile(), a2a_port=a2a_port)
     return DelegationService(resolver=resolver, client=client)
 
 
-def test_derive_delegation_key_is_deterministic_after_task_normalization() -> None:
+def test_derive_delegation_key_is_scoped_by_parent_agent_and_caller_key() -> None:
     first = derive_delegation_key(
-        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), task="  Answer   this  "
+        parent_run_id=PARENT_RUN_ID,
+        agent_id=AgentId("minimal"),
+        idempotency_key="call-1",
     )
     same = derive_delegation_key(
-        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), task="Answer this"
+        parent_run_id=PARENT_RUN_ID,
+        agent_id=AgentId("minimal"),
+        idempotency_key="call-1",
     )
-    other_task = derive_delegation_key(
-        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), task="Answer that"
+    other_key = derive_delegation_key(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id=AgentId("minimal"),
+        idempotency_key="call-2",
     )
     other_agent = derive_delegation_key(
-        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("default"), task="Answer this"
+        parent_run_id=PARENT_RUN_ID,
+        agent_id=AgentId("default"),
+        idempotency_key="call-1",
     )
     other_parent = derive_delegation_key(
         parent_run_id=RunId("00000000-0000-4000-8000-0000000000bb"),
         agent_id=AgentId("minimal"),
-        task="Answer this",
+        idempotency_key="call-1",
     )
 
     assert first == same
     assert first.startswith("delegate-")
     assert len(first) <= 128
-    assert len({first, other_task, other_agent, other_parent}) == 4
+    assert len({first, other_key, other_agent, other_parent}) == 4
+
+
+def test_normalize_delegation_task_preserves_internal_whitespace_and_newlines() -> None:
+    raw = "  line one\n\n  indented\tline two  "
+
+    assert normalize_delegation_task(raw) == "line one\n\n  indented\tline two"
+
+
+@pytest.mark.parametrize(
+    ("raw", "fragment"),
+    [
+        ("   ", "blank"),
+        ("\n\t", "blank"),
+        ("x" * (MAX_DELEGATION_TASK_LENGTH + 1), "at most"),
+    ],
+)
+def test_normalize_delegation_task_rejects_blank_and_oversized_input(
+    raw: str, fragment: str
+) -> None:
+    with pytest.raises(ValueError, match=fragment):
+        normalize_delegation_task(raw)
 
 
 async def test_resolver_computes_local_internal_card_url_from_agent_id_and_port() -> None:
@@ -121,6 +118,26 @@ async def test_resolver_computes_local_internal_card_url_from_agent_id_and_port(
 
     assert target.agent_id == AgentId("minimal")
     assert target.card_url == "http://agent-minimal:9001/.well-known/agent-card.json"
+
+
+async def test_resolver_formats_configured_local_card_url_template() -> None:
+    resolver = DelegationTargetResolver(
+        _source_with_profile("minimal"),
+        a2a_port=9002,
+        card_url_template="http://{agent_id}.internal:{a2a_port}/.well-known/card.json",
+    )
+
+    target = await resolver.resolve(AgentId("minimal"))
+
+    assert target.card_url == "http://minimal.internal:9002/.well-known/card.json"
+
+
+def test_resolver_rejects_card_url_template_without_agent_id_placeholder() -> None:
+    with pytest.raises(ValueError, match="agent_id"):
+        DelegationTargetResolver(
+            _source_with_profile("minimal"),
+            card_url_template="http://fixed-agent:8001/.well-known/agent-card.json",
+        )
 
 
 async def test_resolver_allows_an_injectable_local_card_url_builder() -> None:
@@ -197,8 +214,8 @@ async def test_resolver_reports_unavailable_nacos() -> None:
         await resolver.resolve(AgentId("minimal"))
 
 
-async def test_delegate_calls_target_over_a2a_with_deterministic_idempotency_and_parent() -> None:
-    client = FakeA2AClient(
+async def test_delegate_calls_target_over_a2a_with_explicit_idempotency_key_and_parent() -> None:
+    client = RecordingA2AClient(
         result=A2ADelegationResult(
             task_id="00000000-0000-4000-8000-0000000000cc",
             state=A2ATaskState.COMPLETED,
@@ -208,14 +225,20 @@ async def test_delegate_calls_target_over_a2a_with_deterministic_idempotency_and
     service = _service(client=client)
 
     result = await service.delegate(
-        parent_run_id=PARENT_RUN_ID, agent_id="minimal", task="  Answer   this  "
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="  Answer   this  ",
+        idempotency_key="call-1",
     )
     repeated = await service.delegate(
-        parent_run_id=PARENT_RUN_ID, agent_id="minimal", task="Answer this"
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Answer   this",
+        idempotency_key="call-1",
     )
 
     key = derive_delegation_key(
-        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), task="Answer this"
+        parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call-1"
     )
     assert result == {
         "ok": True,
@@ -231,18 +254,83 @@ async def test_delegate_calls_target_over_a2a_with_deterministic_idempotency_and
     call = client.calls[0]
     assert call["agent_card_url"] == "http://agent-minimal:8123/.well-known/agent-card.json"
     assert call["message_id"] == key
-    assert call["text"] == "Answer this"
+    assert call["text"] == "Answer   this"
     assert call["metadata"] == {
         "idempotency_key": key,
         "parent_run_id": str(PARENT_RUN_ID),
     }
 
 
-async def test_delegate_returns_structured_error_for_unknown_agent_without_a2a_call() -> None:
-    client = FakeA2AClient()
+async def test_delegate_different_keys_for_same_task_produce_distinct_a2a_messages() -> None:
+    client = RecordingA2AClient(
+        result=A2ADelegationResult(
+            task_id="child-task-1",
+            state=A2ATaskState.COMPLETED,
+            output={"answer": "done"},
+        )
+    )
     service = _service(client=client)
 
-    result = await service.delegate(parent_run_id=PARENT_RUN_ID, agent_id="ghost", task="Do work")
+    await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Same task",
+        idempotency_key="call-1",
+    )
+    await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Same task",
+        idempotency_key="call-2",
+    )
+    await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Same task",
+        idempotency_key="call-1",
+    )
+
+    assert len(client.calls) == 3
+    assert client.calls[0]["text"] == client.calls[1]["text"] == "Same task"
+    assert client.calls[0]["message_id"] != client.calls[1]["message_id"]
+    assert client.calls[2]["message_id"] == client.calls[0]["message_id"]
+
+
+@pytest.mark.parametrize(
+    "idempotency_key",
+    [None, "", "   ", "bad/key", "x" * 129],
+)
+async def test_delegate_requires_a_valid_explicit_idempotency_key(
+    idempotency_key: str | None,
+) -> None:
+    client = RecordingA2AClient()
+    service = _service(client=client)
+
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Do work",
+        idempotency_key=idempotency_key,
+    )
+
+    assert result["ok"] is False
+    assert result["agent_id"] == "minimal"
+    error = result["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "invalid_idempotency_key"
+    assert client.calls == []
+
+
+async def test_delegate_returns_structured_error_for_unknown_agent_without_a2a_call() -> None:
+    client = RecordingA2AClient()
+    service = _service(client=client)
+
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="ghost",
+        task="Do work",
+        idempotency_key="call-1",
+    )
 
     assert result["ok"] is False
     error = result["error"]
@@ -263,10 +351,15 @@ async def test_delegate_returns_structured_error_for_unknown_agent_without_a2a_c
 async def test_delegate_rejects_invalid_arguments_as_structured_tool_errors(
     agent_id: str, task: str, expected_code: str
 ) -> None:
-    client = FakeA2AClient()
+    client = RecordingA2AClient()
     service = _service(client=client)
 
-    result = await service.delegate(parent_run_id=PARENT_RUN_ID, agent_id=agent_id, task=task)
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id=agent_id,
+        task=task,
+        idempotency_key="call-1",
+    )
 
     assert result["ok"] is False
     error = result["error"]
@@ -285,9 +378,14 @@ async def test_delegate_rejects_invalid_arguments_as_structured_tool_errors(
 async def test_delegate_maps_a2a_client_failures_to_structured_tool_errors(
     client_error: Exception, expected_code: str
 ) -> None:
-    service = _service(client=FakeA2AClient(error=client_error))
+    service = _service(client=RecordingA2AClient(error=client_error))
 
-    result = await service.delegate(parent_run_id=PARENT_RUN_ID, agent_id="minimal", task="Work")
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Work",
+        idempotency_key="call-1",
+    )
 
     assert result["ok"] is False
     assert result["agent_id"] == "minimal"
@@ -327,7 +425,7 @@ async def test_delegate_returns_structured_errors_for_non_completed_child_states
     expected_status: str,
     extra_error: str | None,
 ) -> None:
-    client = FakeA2AClient(
+    client = RecordingA2AClient(
         result=A2ADelegationResult(
             task_id="child-task-1",
             state=state,
@@ -338,7 +436,12 @@ async def test_delegate_returns_structured_errors_for_non_completed_child_states
     )
     service = _service(client=client)
 
-    result = await service.delegate(parent_run_id=PARENT_RUN_ID, agent_id="minimal", task="Work")
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Work",
+        idempotency_key="call-1",
+    )
 
     assert result["ok"] is False
     assert result["agent_id"] == "minimal"
@@ -354,14 +457,19 @@ async def test_delegate_returns_structured_errors_for_non_completed_child_states
 
 async def test_delegate_rejects_completed_child_without_output() -> None:
     service = _service(
-        client=FakeA2AClient(
+        client=RecordingA2AClient(
             result=A2ADelegationResult(
                 task_id="child-task-1", state=A2ATaskState.COMPLETED, output=None
             )
         )
     )
 
-    result = await service.delegate(parent_run_id=PARENT_RUN_ID, agent_id="minimal", task="Work")
+    result = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Work",
+        idempotency_key="call-1",
+    )
 
     assert result["ok"] is False
     error = result["error"]

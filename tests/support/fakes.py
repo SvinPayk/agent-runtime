@@ -6,7 +6,12 @@ from datetime import UTC, datetime, timedelta
 
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
-from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
+from agent_runtime.application.ports import (
+    A2ADelegationResult,
+    ConfigDocument,
+    PromptDocument,
+    SkillDocument,
+)
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import (
@@ -261,6 +266,54 @@ class InMemoryHitlRepository:
         )
 
 
+class RecordingA2AClient:
+    """Fake A2ADelegationClient that records every outbound SendMessage call."""
+
+    def __init__(
+        self,
+        *,
+        result: A2ADelegationResult | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[dict[str, object]] = []
+
+    async def send_message(
+        self,
+        *,
+        agent_card_url: str,
+        message_id: str,
+        text: str,
+        metadata: Mapping[str, str],
+    ) -> A2ADelegationResult:
+        self.calls.append(
+            {
+                "agent_card_url": agent_card_url,
+                "message_id": message_id,
+                "text": text,
+                "metadata": dict(metadata),
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
+
+def make_profile_document(agent_id: str, content: str, *, md5: str | None = None) -> ConfigDocument:
+    """Build a Nacos Agent Profile ConfigDocument fixture."""
+    data_id = f"agent.profile.{agent_id}"
+    return ConfigDocument(
+        data_id=data_id,
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=content,
+        md5=md5,
+        config_type="yaml",
+    )
+
+
 class FakeConfigSource:
     """In-memory ConfigurationSource fake with a controllable availability flag."""
 
@@ -437,8 +490,10 @@ __all__ = [
     "InMemoryAuditRepository",
     "InMemoryHitlRepository",
     "InMemoryRunRepository",
+    "RecordingA2AClient",
     "SequentialIdGenerator",
     "make_keyed_draft",
+    "make_profile_document",
     "make_test_config_source",
     "make_test_resolver",
 ]

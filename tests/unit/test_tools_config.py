@@ -5,7 +5,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from agent_runtime.domain.tools import PolicyDecision, PolicyEngine, RiskTier
+from agent_runtime.domain.tools import (
+    PolicyDecision,
+    PolicyEngine,
+    RiskTier,
+    ToolRegistry,
+    ToolSelection,
+    ToolSpec,
+    required_server_ids,
+)
 from agent_runtime.infrastructure.tools_config import ToolsConfig, load_tools_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +42,7 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     delegate = registry.get("delegate_to_agent")
     assert delegate is not None
     assert delegate.server_id == "runtime"
+    assert delegate.runtime is True
     assert delegate.risk_tier is RiskTier.IDEMPOTENT_WRITE
     assert delegate.policy is PolicyDecision.ALLOW
     assert delegate.verifier == "delegate_to_agent"
@@ -50,6 +59,34 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
         assert spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
         assert spec.policy is PolicyDecision.REQUIRE_APPROVAL
         assert spec.verifier is not None
+
+
+def test_runtime_server_ids_follow_explicit_runtime_flag_only() -> None:
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                name="fake_runtime_tool",
+                server_id="runtime",
+                risk_tier=RiskTier.READ_ONLY,
+                policy=PolicyDecision.ALLOW,
+            ),
+            ToolSpec(
+                name="real_runtime_tool",
+                server_id="in-process",
+                risk_tier=RiskTier.READ_ONLY,
+                policy=PolicyDecision.ALLOW,
+                runtime=True,
+            ),
+        ]
+    )
+
+    assert registry.runtime_server_ids == frozenset({"in-process"})
+    assert required_server_ids(registry, ToolSelection(tools=frozenset({"fake_runtime_tool"}))) == (
+        "runtime",
+    )
+    assert (
+        required_server_ids(registry, ToolSelection(tools=frozenset({"real_runtime_tool"}))) == ()
+    )
 
 
 def test_repository_registry_hides_unregistered_filesystem_and_memory_tools() -> None:

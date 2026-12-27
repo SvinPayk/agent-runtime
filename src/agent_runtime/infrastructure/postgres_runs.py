@@ -163,7 +163,7 @@ def _optional_run_id(value: object, field: str) -> RunId | None:
 def _row_to_run(values: RowMapping) -> Run:
     output = _parse_output(values["output"])
     conversation_raw = values["conversation"]
-    raw_parent = values.get("parent_run_id") if "parent_run_id" in values else None
+    raw_parent = values.get("parent_run_id")
     return Run(
         id=_require_run_id(values["id"]),
         agent_id=AgentId(_require_str(values["agent_id"], "agent_id")),
