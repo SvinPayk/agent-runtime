@@ -12,15 +12,21 @@ from typing import cast
 
 import httpx
 
+from agent_runtime.domain.agent_config import PromptVariable
 from tests.support.fixtures import (
-    DEMO_AGENT_ID,
-    DEMO_PROFILE_YAML,
+    DEMO_PROFILE_YAMLS,
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_TEMPLATE,
     DEMO_PROMPT_VARIABLES,
     DEMO_PROMPT_VERSION,
     DEMO_SKILL_VERSION,
     DEMO_SKILLS,
+    MINIMAL_PROMPT_KEY,
+    MINIMAL_PROMPT_TEMPLATE,
+    MINIMAL_PROMPT_VARIABLES,
+    MINIMAL_PROMPT_VERSION,
+    MINIMAL_SKILL_BODY,
+    MINIMAL_SKILL_NAME,
     demo_skill_markdown,
 )
 
@@ -546,40 +552,87 @@ class NacosConsoleApi:
 
     # --- Demo notes fixtures (seed the same content documented in GUIDE.md) ---
 
-    def ensure_demo_agent(self) -> None:
-        """Ensure the demo notes Prompt, Skills and default Agent Profile with schema are online."""
-        self._ensure_demo_prompt()
+    def ensure_demo_agents(self) -> None:
+        """Ensure demo Prompts, Skills and fixed compose Agent Profiles are online."""
+        self._ensure_prompt(
+            DEMO_PROMPT_KEY,
+            DEMO_PROMPT_TEMPLATE,
+            DEMO_PROMPT_VARIABLES,
+            version=DEMO_PROMPT_VERSION,
+            description="Demo notes base prompt",
+        )
+        self._ensure_prompt(
+            MINIMAL_PROMPT_KEY,
+            MINIMAL_PROMPT_TEMPLATE,
+            MINIMAL_PROMPT_VARIABLES,
+            version=MINIMAL_PROMPT_VERSION,
+            description="Minimal schema agent prompt",
+        )
         for name, description, body in DEMO_SKILLS:
-            skill_md = demo_skill_markdown(name, description, body)
-            self._ensure_demo_skill(name, skill_md)
-        self.publish_agent_profile(DEMO_AGENT_ID, DEMO_PROFILE_YAML)
+            self._ensure_skill(
+                name,
+                demo_skill_markdown(name, description, body),
+                version=DEMO_SKILL_VERSION,
+            )
+        self._ensure_skill(
+            MINIMAL_SKILL_NAME,
+            demo_skill_markdown(
+                MINIMAL_SKILL_NAME,
+                "Minimal schema agent skill",
+                MINIMAL_SKILL_BODY,
+                version="1.0.0",
+            ),
+            version="1.0.0",
+        )
+        for agent_id, profile_yaml in DEMO_PROFILE_YAMLS.items():
+            self.publish_agent_profile(agent_id, profile_yaml)
 
-    def _ensure_demo_prompt(self) -> None:
-        variables: list[dict[str, object]] = [
-            {
-                "name": variable.name,
-                "defaultValue": variable.default_value,
-                "description": variable.description,
-            }
-            for variable in DEMO_PROMPT_VARIABLES
-        ]
-        governance = self.get_prompt_governance(DEMO_PROMPT_KEY)
+    def restore_demo_profile(self, agent_id: str) -> None:
+        """Restore a fixed compose agent profile after a test temporarily replaced it."""
+        self.publish_agent_profile(agent_id, DEMO_PROFILE_YAMLS[agent_id])
+
+    def ensure_demo_agent(self) -> None:
+        """Backward-compatible alias for ensure_demo_agents."""
+        self.ensure_demo_agents()
+
+    def _ensure_prompt(
+        self,
+        prompt_key: str,
+        template: str,
+        prompt_variables: Sequence[PromptVariable],
+        *,
+        version: str,
+        description: str,
+    ) -> None:
+        variables: list[dict[str, object]] = []
+        for variable in prompt_variables:
+            variables.append(
+                {
+                    "name": variable.name,
+                    "defaultValue": variable.default_value,
+                    "description": variable.description,
+                }
+            )
+        governance = self.get_prompt_governance(prompt_key)
         if governance is not None:
             latest = governance.get("latestVersion")
             if isinstance(latest, str) and latest:
-                detail = self.get_prompt_version(DEMO_PROMPT_KEY, latest)
-                if detail.get("template") == DEMO_PROMPT_TEMPLATE:
+                try:
+                    detail = self.get_prompt_version(prompt_key, latest)
+                except AssertionError:
+                    detail = {}
+                if detail.get("template") == template:
                     return
         self.create_and_publish_prompt(
-            DEMO_PROMPT_KEY,
-            version=DEMO_PROMPT_VERSION,
-            template=DEMO_PROMPT_TEMPLATE,
+            prompt_key,
+            version=version,
+            template=template,
             variables=variables,
-            description="Demo notes base prompt",
-            commit_msg="demo notes base prompt",
+            description=description,
+            commit_msg=description,
         )
 
-    def _ensure_demo_skill(self, skill_name: str, skill_md: str) -> None:
+    def _ensure_skill(self, skill_name: str, skill_md: str, *, version: str) -> None:
         detail = self.get_skill_detail(skill_name)
         if detail is not None:
             labels = detail.get("labels")
@@ -589,13 +642,13 @@ class NacosConsoleApi:
                 else None
             )
             if isinstance(latest, str) and latest:
-                version = self.get_skill_version(skill_name, latest)
-                if version.get("skillMd") == skill_md:
+                skill_version = self.get_skill_version(skill_name, latest)
+                if skill_version.get("skillMd") == skill_md:
                     return
         self.create_and_publish_skill(
             skill_name,
             skill_md,
-            version=DEMO_SKILL_VERSION,
+            version=version,
         )
 
 

@@ -325,6 +325,51 @@ DEMO_PROFILE_YAML = build_profile_yaml(
     mcp_servers=["filesystem", "memory"],
 )
 
+# Second agent served by its own compose container (AGENT_ID=minimal).
+MINIMAL_AGENT_ID = "minimal"
+MINIMAL_PROMPT_KEY = "minimal-base"
+MINIMAL_PROMPT_VERSION = "1.0.0"
+MINIMAL_PROMPT_MARKER = "MINIMAL_PROMPT_MARKER"
+MINIMAL_PROMPT_TEMPLATE = (
+    f"{MINIMAL_PROMPT_MARKER}: answer {{{{question}}}} through the final_result tool."
+)
+MINIMAL_PROMPT_VARIABLES = (
+    PromptVariable(name="question", default_value="task", description="question to answer"),
+)
+MINIMAL_OUTPUT_SCHEMA_MARKER = "MINIMAL_OUTPUT_SCHEMA_MARKER_V1"
+MINIMAL_SKILL_NAME = "minimal-skill"
+MINIMAL_SKILL_MARKER = "MINIMAL_SKILL_MARKER"
+MINIMAL_SKILL_BODY = f"{MINIMAL_SKILL_MARKER}: return the minimal answer schema."
+MINIMAL_PROFILE_YAML = build_profile_yaml(
+    agent_id=MINIMAL_AGENT_ID,
+    name="Minimal schema agent",
+    prompt={"key": MINIMAL_PROMPT_KEY, "label": "latest"},
+    skills=[{"name": MINIMAL_SKILL_NAME, "label": "latest"}],
+    output_schema=MINIMAL_OUTPUT_SCHEMA,
+    tools=["search_nodes"],
+)
+
+# Operator/coordinator container profile: serves the public loopback API, needs filesystem.
+OPERATOR_AGENT_ID = "operator"
+OPERATOR_PROFILE_YAML = build_profile_yaml(
+    agent_id=OPERATOR_AGENT_ID,
+    name="Operator agent",
+    prompt={
+        "key": DEMO_PROMPT_KEY,
+        "label": "latest",
+        "variables": {"notes_dir": "/data"},
+    },
+    skills=[],
+    output_schema=NOTES_OUTPUT_SCHEMA,
+    tools=["read_text_file"],
+)
+
+DEMO_PROFILE_YAMLS: dict[str, str] = {
+    DEMO_AGENT_ID: DEMO_PROFILE_YAML,
+    MINIMAL_AGENT_ID: MINIMAL_PROFILE_YAML,
+    OPERATOR_AGENT_ID: OPERATOR_PROFILE_YAML,
+}
+
 
 def demo_skill_markdown(
     name: str, description: str, body: str, version: str = DEMO_SKILL_VERSION

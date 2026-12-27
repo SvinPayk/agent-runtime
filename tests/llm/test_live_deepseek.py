@@ -70,7 +70,9 @@ def test_live_deepseek_produces_valid_notes_report_from_filesystem_notes() -> No
         "про книги, путешествия и рецепты. Верни NotesReport с цитатами из файлов."
     )
     with httpx.Client(base_url=BASE_URL, timeout=30.0) as client:
-        response = client.post("/runs", json={"task": task, "idempotency_key": key})
+        response = client.post(
+            "/runs", json={"task": task, "idempotency_key": key, "agent_id": "default"}
+        )
         assert response.status_code == 202, response.text
         run_id = str(cast(dict[str, object], response.json())["run_id"])
 

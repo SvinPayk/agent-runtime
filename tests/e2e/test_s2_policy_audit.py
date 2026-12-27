@@ -99,7 +99,14 @@ def _wait_for_status(
 
 
 def _submit(client: httpx.Client, task: str) -> str:
-    response = client.post("/runs", json={"task": task, "idempotency_key": f"e2e-s2-{uuid4().hex}"})
+    response = client.post(
+        "/runs",
+        json={
+            "task": task,
+            "idempotency_key": f"e2e-s2-{uuid4().hex}",
+            "agent_id": "default",
+        },
+    )
     assert response.status_code == 202, response.text
     return str(cast(dict[str, object], response.json())["run_id"])
 
@@ -195,19 +202,21 @@ def _assert_valid_notes_output(run: dict[str, object]) -> dict[str, object]:
     return output
 
 
-def test_ready_checks_database_both_mcp_servers_and_nacos() -> None:
+def test_ready_checks_database_mcp_servers_and_nacos() -> None:
     with _client() as client:
         response = client.get("/ready")
 
     assert response.status_code == 200, response.text
     body = cast(dict[str, object], response.json())
     assert body["status"] == "ready"
-    assert body["checks"] == {
-        "database": "ok",
-        "mcp_filesystem": "ok",
-        "mcp_memory": "ok",
-        "nacos": "ok",
-    }
+    checks = cast(dict[str, object], body["checks"])
+    # On s2.5 the public API belongs to agent-operator (profile selects filesystem only);
+    # agent-default's both-MCP readiness is covered by test_s25_multi_agent_containers.py.
+    assert {"database", "mcp_filesystem", "nacos"} <= set(checks)
+    for name in ("database", "mcp_filesystem", "mcp_memory", "nacos"):
+        if name in checks:
+            assert checks[name] == "ok", (name, checks)
+    assert all(value == "ok" for value in checks.values())
 
 
 def test_write_attempt_pauses_for_approval_and_does_not_touch_memory(stub: RunningStub) -> None:
