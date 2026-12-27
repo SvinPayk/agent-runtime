@@ -51,6 +51,7 @@ def _run_row(profile_snapshot: object) -> dict[str, object]:
         "finished_at": None,
         "profile_snapshot": profile_snapshot,
         "conversation": None,
+        "parent_run_id": None,
     }
 
 
@@ -118,3 +119,17 @@ async def test_get_treats_legacy_or_unparseable_snapshot_as_absent(
     assert run.status is RunStatus.QUEUED
     assert run.input == "Legacy task"
     assert run.profile_snapshot is None
+    assert run.parent_run_id is None
+
+
+async def test_get_maps_parent_run_id_uuid_to_run_id() -> None:
+    row = _run_row(LEGACY_SNAPSHOT)
+    parent_id = UUID("00000000-0000-4000-8000-0000000000aa")
+    row["parent_run_id"] = parent_id
+    engine = cast(AsyncEngine, cast(object, _FakeEngine(row)))
+    repository = PostgresRunRepository(engine)
+
+    run = await repository.get(RUN_ID)
+
+    assert run is not None
+    assert run.parent_run_id == RunId(str(parent_id))

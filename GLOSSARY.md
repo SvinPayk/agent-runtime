@@ -29,7 +29,7 @@ _Avoid_: шаг, модуль, фаза
 ### Конфигурация агента
 
 **Agent Profile**:
-Декларативное описание исполнения агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели; поля `name`/`description` могут присутствовать для читаемости, но на Agent Card больше не влияют. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией; A2A-полей (Agent Card, A2A AgentSkill, URL/version/capabilities) в профиле нет.
+Декларативное описание исполнения агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели; поля `name`/`description` могут присутствовать для читаемости, но на Agent Card больше не влияют. Опциональный `agent_card_url` (абсолютный http(s)-URL) — единственное A2A-поле профиля: он задаёт адрес Agent Card внешнего A2A-агента для делегирования; для локальных агентов URL вычисляется из `agent_id` и `A2A_PORT`, а содержимое их Agent Card по-прежнему берётся из Agent Registry (ADR 0009/0010). Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией; других A2A-полей (A2A AgentSkill, version/capabilities, содержимое карточки) в профиле нет.
 _Avoid_: конфиг агента в коде, манифест агента, источник Agent Card
 
 **Agent Registry**:
@@ -45,8 +45,12 @@ _Avoid_: манифест в git, карточка на публичном по�
 _Avoid_: Skill из Nacos как A2A AgentSkill, синтез A2A AgentSkill из Agent Profile, смешение терминов
 
 **Coordinator Agent**:
-Agent Profile/контейнер, которому рантайм даёт служебный Tool `delegate_to_agent(agent_id, task)` для вызова других агентов по A2A-клиенту; прямой доступ к чужим MCP-инструментам у него отсутствует, а Policy/Audit/HITL дочернего агента применяются как для обычного Run (реализация делегирования — S2.5b-7).
-_Avoid_: in-process вызов агента, обход A2A
+Agent Profile/контейнер (`AGENT_ID=coordinator`), которому рантайм даёт служебный runtime-Tool `delegate_to_agent(agent_id, task)`, включаемый только явным выбором в профиле (`tools: [delegate_to_agent]`); прямой доступ к чужим MCP-инструментам у него отсутствует. Целевой агент и его Agent Card URL определяются из Agent Profiles в Nacos (`agent_card_url` для внешнего или вычисляемый внутренний `http://agent-<agent_id>:${A2A_PORT}/.well-known/agent-card.json`), вызов всегда идёт по A2A (`SendMessage`) с детерминированным `messageId`/idempotency key из parent Run, `agent_id` и нормализованной задачи и с metadata `parent_run_id`. Результат/структурированная ошибка возвращается модели Tool-result'ом; Policy/Audit/HITL дочернего агента применяются как для обычного Run, а цепочка parent → child видна в `GET /runs/{id}` (`parent_run_id`) и аудите. Неизвестный агент/недоступный A2A-эндпоинт не роняют родительский Run (S2.5b-7, ADR 0010).
+_Avoid_: in-process вызов агента, обход A2A, захардкоженные адреса агентов
+
+**Parent/child Run (`parent_run_id`)**:
+Связь делегированного Run с родительским: дочерний Run создаётся целевым агентом через A2A `SendMessage` с metadata `parent_run_id` и хранит `runs.parent_run_id` (nullable FK на `runs.id`). Видна в `GET /runs/{id}` (`parent_run_id`, `agent_id`), в `run.created` дочернего Run и в `tool.called` родителя (`target_agent_id`, `child_run_id`/`task_id`); повторный идентичный вызов делегирования переиспользует того же ребёнка (тот же `taskId`/`run_id`), а не создаёт дубль.
+_Avoid_: копирование Run, отдельный от родителя жизненный цикл, дубль при повторе
 
 **Tool selection**:
 Выбор Agent Profile в виде списка MCP-серверов и/или отдельных Tool. Эффективные Tool агента — пересечение Tool selection с git Policy из `config/tools.yaml`: профиль не ослабляет `deny`/`human_only`/`require_approval`, неизвестный или невыбранный Tool не показывается модели и не исполняется, а попытка вызова получает структурированный отказ и `policy.denied` в аудите.
@@ -79,8 +83,8 @@ _Avoid_: кэш конфигурации
 _Avoid_: плагин, адаптер, тул
 
 **Tool**:
-Именованная операция, которую MCP Server предоставляет агенту.
-_Avoid_: функция, действие, команда
+Именованная операция, которую агенту предоставляет MCP Server или сам рантайм (runtime-owned Tool, например `delegate_to_agent` в сервере `runtime` из `config/tools.yaml`); для обоих действуют Risk tier, Policy и ToolGate, но runtime-owned Tool не требует MCP-эндпоинта и readiness-проверки.
+_Avoid_: функция, действие, команда, только MCP-инструмент
 
 **Risk tier**:
 Класс риска инструмента, определяющий политику рантайма: `READ_ONLY`, `IDEMPOTENT_WRITE`, `NON_IDEMPOTENT_WRITE`, `HUMAN_ONLY`.

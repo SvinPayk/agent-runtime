@@ -43,11 +43,12 @@ class ToolPolicyConfig(BaseModel):
 
 
 class McpServerConfig(BaseModel):
-    """Registry entries grouped by MCP Server id."""
+    """Registry entries grouped by Server id (MCP or runtime-owned)."""
 
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    runtime: bool = False
     tools: list[ToolPolicyConfig]
 
     @model_validator(mode="after")
@@ -84,6 +85,7 @@ class ToolsConfig(BaseModel):
                 risk_tier=tool.risk_tier,
                 policy=tool.policy,
                 verifier=tool.verify,
+                runtime=server.runtime,
             )
             for server in self.servers
             for tool in server.tools

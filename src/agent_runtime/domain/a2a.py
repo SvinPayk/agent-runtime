@@ -1,10 +1,13 @@
 """Domain vocabulary mapping A2A tasks onto Runs without importing the A2A SDK."""
 
+import json
 import re
 from enum import StrEnum
 
-from agent_runtime.domain.agent_config import sha256_text
-from agent_runtime.domain.runs import IdempotencyKey, RunStatus
+from agent_runtime.domain.agent_config import AgentId, sha256_text
+from agent_runtime.domain.runs import IdempotencyKey, RunId, RunStatus
+
+MAX_DELEGATION_TASK_LENGTH = 10_000
 
 _A2A_IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -97,3 +100,24 @@ def derive_a2a_idempotency_key(
     if _A2A_IDEMPOTENCY_KEY_PATTERN.fullmatch(raw):
         return IdempotencyKey(raw)
     return IdempotencyKey(f"a2a-{sha256_text(raw)}")
+
+
+def normalize_delegation_task(task: str) -> str:
+    """Collapse whitespace in a delegated task and reject blank or oversized input."""
+    normalized = " ".join(task.split())
+    if not normalized:
+        raise ValueError("delegation task must not be blank")
+    if len(normalized) > MAX_DELEGATION_TASK_LENGTH:
+        raise ValueError(f"delegation task must be at most {MAX_DELEGATION_TASK_LENGTH} characters")
+    return normalized
+
+
+def derive_delegation_key(*, parent_run_id: RunId, agent_id: AgentId, task: str) -> IdempotencyKey:
+    """Derive a deterministic idempotency key for one parent->agent delegation call."""
+    normalized = normalize_delegation_task(task)
+    canonical = json.dumps(
+        [str(parent_run_id), str(agent_id), normalized],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return IdempotencyKey(f"delegate-{sha256_text(canonical)}")

@@ -25,11 +25,18 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     config = load_tools_config(REPO_ROOT / "config" / "tools.yaml")
     engine = PolicyEngine(config.to_registry())
 
-    assert [server.id for server in config.servers] == ["filesystem", "memory"]
+    assert [server.id for server in config.servers] == ["filesystem", "memory", "runtime"]
     assert engine.exposed_tool_names("filesystem") == EXPECTED_FILESYSTEM_TOOLS
     assert engine.exposed_tool_names("memory") == EXPECTED_MEMORY_READS | EXPECTED_MEMORY_WRITES
+    assert engine.exposed_tool_names("runtime") == frozenset({"delegate_to_agent"})
 
     registry = config.to_registry()
+    delegate = registry.get("delegate_to_agent")
+    assert delegate is not None
+    assert delegate.server_id == "runtime"
+    assert delegate.risk_tier is RiskTier.IDEMPOTENT_WRITE
+    assert delegate.policy is PolicyDecision.ALLOW
+    assert delegate.verifier == "delegate_to_agent"
     for name in EXPECTED_FILESYSTEM_TOOLS | EXPECTED_MEMORY_READS:
         spec = registry.get(name)
         assert spec is not None

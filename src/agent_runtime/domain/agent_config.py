@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import NewType, cast
+from urllib.parse import urlparse
 
 from agent_runtime.domain.json import JsonValue, to_json_object
 from agent_runtime.domain.tools import (
@@ -44,6 +45,18 @@ def profile_data_id(agent_id: AgentId) -> str:
 def sha256_text(value: str) -> str:
     """Return the lowercase hex SHA-256 digest of UTF-8 text."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def validate_agent_card_url(value: str) -> str:
+    """Validate an external Agent Card URL as an absolute http(s) URL without whitespace."""
+    if not value.strip():
+        raise ValueError("agent_card_url must not be blank")
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise ValueError("agent_card_url must not contain whitespace")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("agent_card_url must be an absolute http(s) URL")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +109,7 @@ class AgentProfile:
     mcp_servers: tuple[str, ...] = ()
     tools: tuple[str, ...] = ()
     description: str = ""
+    agent_card_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

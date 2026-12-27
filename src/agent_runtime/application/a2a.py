@@ -46,6 +46,7 @@ class A2AService:
         message_id: str,
         text: str,
         metadata_key: str | None = None,
+        parent_run_id: str | None = None,
     ) -> SubmitResult:
         """Create or replay the queued Run for an inbound A2A message."""
         key = derive_a2a_idempotency_key(message_id=message_id, metadata_key=metadata_key)
@@ -53,6 +54,7 @@ class A2AService:
             task=text,
             idempotency_key=str(key),
             agent_id=str(agent_id),
+            parent_run_id=parent_run_id,
         )
 
     async def get_task_run(self, agent_id: AgentId, task_id: str) -> Run | None:

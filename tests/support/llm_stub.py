@@ -11,6 +11,7 @@ Run standalone for manual checks:
 
 import argparse
 import json
+import re
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -108,6 +109,121 @@ def _conversation_contains(body: JsonObject, marker: str) -> bool:
     return False
 
 
+_COORDINATE_PATTERN = re.compile(
+    r"COORDINATE_DELEGATE(?P<twice>_TWICE)?\s+agent=(?P<agent>[a-z0-9][a-z0-9_-]{0,63})"
+    r"\s+task=(?P<task>.+)",
+    re.DOTALL,
+)
+
+
+def _message_text(message: JsonObject) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in cast(list[object], content):
+            if isinstance(block, dict):
+                text = cast(JsonObject, block).get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return ""
+
+
+def _coordination_request(body: JsonObject) -> tuple[str, str, bool] | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for item in cast(list[object], messages):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "user":
+            continue
+        match = _COORDINATE_PATTERN.search(_message_text(message))
+        if match is not None:
+            return (
+                match.group("agent"),
+                match.group("task").strip(),
+                match.group("twice") is not None,
+            )
+    return None
+
+
+def _last_tool_result(body: JsonObject) -> JsonObject | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for item in reversed(cast(list[object], messages)):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, dict):
+            return cast(JsonObject, content)
+        text = _message_text(message)
+        if not text:
+            continue
+        try:
+            parsed: object = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return cast(JsonObject, parsed)
+    return None
+
+
+def _coordinator_final_args(agent_id: str, result: JsonObject | None) -> JsonObject:
+    if result is None:
+        return {
+            "delegated_agent_id": agent_id,
+            "ok": False,
+            "child_status": "error",
+            "error_code": "delegate_result_missing",
+            "summary": f"Delegation to {agent_id} returned no tool result.",
+        }
+    status = result.get("status")
+    child_status = status if isinstance(status, str) and status.strip() else "error"
+    if result.get("ok") is True:
+        args: JsonObject = {
+            "delegated_agent_id": agent_id,
+            "ok": True,
+            "child_status": child_status,
+            "summary": f"Delegation to {agent_id} completed.",
+        }
+        raw_output = result.get("output")
+        if isinstance(raw_output, dict):
+            output = cast(JsonObject, raw_output)
+            child_output: JsonObject = {}
+            answer = output.get("answer")
+            if isinstance(answer, str) and answer.strip():
+                child_output["answer"] = answer
+            confidence = output.get("confidence")
+            if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+                child_output["confidence"] = float(confidence)
+            if child_output:
+                args["child_output"] = child_output
+                if isinstance(answer, str):
+                    args["summary"] = f"Delegated to {agent_id}: {answer}"
+        return args
+    error = result.get("error")
+    error_code = "delegation_error"
+    if isinstance(error, dict):
+        raw_code = cast(JsonObject, error).get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            error_code = raw_code
+    return {
+        "delegated_agent_id": agent_id,
+        "ok": False,
+        "child_status": child_status,
+        "error_code": error_code,
+        "summary": f"Delegation to {agent_id} failed with {error_code}.",
+    }
+
+
 def _completion_with_tool_calls(calls: list[tuple[str, str, JsonObject]], model: str) -> JsonObject:
     tool_calls: list[JsonObject] = [
         {
@@ -166,6 +282,28 @@ def scripted_completion(body: JsonObject) -> JsonObject:
         return _completion_text("Here is a free-form answer instead of a result.", model)
 
     turns = _assistant_turns(body)
+    coordination = _coordination_request(body)
+    if coordination is not None:
+        agent_id, child_task, twice = coordination
+        delegate_args: JsonObject = {"agent_id": agent_id, "task": child_task}
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [("call_delegate", "delegate_to_agent", delegate_args)], model
+            )
+        if twice and turns == 1:
+            return _completion_with_tool_calls(
+                [("call_delegate_2", "delegate_to_agent", delegate_args)], model
+            )
+        return _completion_with_tool_calls(
+            [
+                (
+                    "call_final",
+                    "final_result",
+                    _coordinator_final_args(agent_id, _last_tool_result(body)),
+                )
+            ],
+            model,
+        )
     if _conversation_contains(body, "MINIMAL_OUTPUT"):
         return _completion_with_tool_calls([("call_final", "final_result", MINIMAL_ARGS)], model)
     if _conversation_contains(body, "INVALID_OUTPUT"):

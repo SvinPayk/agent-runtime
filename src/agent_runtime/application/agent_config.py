@@ -25,6 +25,7 @@ from agent_runtime.domain.agent_config import (
     SkillSnapshot,
     profile_data_id,
     sha256_text,
+    validate_agent_card_url,
 )
 from agent_runtime.domain.instructions import (
     PromptVariableError,
@@ -161,6 +162,7 @@ class _AgentProfileModel(BaseModel):
     mcp_servers: list[str] = Field(default_factory=list[str])
     tools: list[str] = Field(default_factory=list[str])
     model: _ModelModel | None = None
+    agent_card_url: str | None = Field(default=None, min_length=1, max_length=2048)
 
     @field_validator("id", "name", "description")
     @classmethod
@@ -168,6 +170,13 @@ class _AgentProfileModel(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("agent_card_url")
+    @classmethod
+    def _valid_agent_card_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_agent_card_url(value)
 
     @field_validator("mcp_servers")
     @classmethod
@@ -308,7 +317,43 @@ def parse_agent_profile(
         skills=skills,
         mcp_servers=tuple(model.mcp_servers),
         tools=tuple(model.tools),
+        agent_card_url=model.agent_card_url,
     )
+
+
+def parse_agent_card_url(content: str, *, data_id: str) -> str | None:
+    """Read the optional external Agent Card URL from an Agent Profile config.
+
+    This is the lightweight Agent Profile registry check used by delegation: it only needs
+    the profile to exist and its optional ``agent_card_url`` to be a valid http(s) URL.
+    """
+    try:
+        raw: object = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        raise AgentConfigurationError(
+            "agent_config_invalid", f"Agent Profile '{data_id}' is not valid YAML: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise AgentConfigurationError(
+            "agent_config_invalid",
+            f"Agent Profile '{data_id}' must be a YAML mapping",
+        )
+    raw_mapping = cast(dict[object, object], raw)
+    if "agent_card_url" not in raw_mapping or raw_mapping["agent_card_url"] is None:
+        return None
+    value = raw_mapping["agent_card_url"]
+    if not isinstance(value, str):
+        raise AgentConfigurationError(
+            "agent_config_invalid",
+            f"Agent Profile '{data_id}' agent_card_url must be a string",
+        )
+    try:
+        return validate_agent_card_url(value)
+    except ValueError as exc:
+        raise AgentConfigurationError(
+            "agent_config_invalid",
+            f"Agent Profile '{data_id}' agent_card_url is invalid: {exc}",
+        ) from exc
 
 
 def _prompt_reference_text(ref: PromptReference) -> str:

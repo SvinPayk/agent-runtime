@@ -57,6 +57,8 @@ class AuditService:
             "status": run.status.value,
             "agent_id": str(run.agent_id),
         }
+        if run.parent_run_id is not None:
+            payload["parent_run_id"] = str(run.parent_run_id)
         if run.profile_snapshot is not None:
             payload["model"] = model_config_to_json(run.profile_snapshot.model)
             payload["profile_snapshot"] = profile_snapshot_audit_summary(run.profile_snapshot)
@@ -151,18 +153,22 @@ class AuditService:
         task_id: str,
         tool_name: str,
         risk_tier: RiskTier | None,
+        details: Mapping[str, object] | None = None,
     ) -> AuditEvent:
         """Record that an allowed Tool was actually invoked through ToolGate."""
+        payload: dict[str, JsonValue] = {
+            "decision": PolicyDecision.ALLOW.value,
+            "risk_tier": _risk_tier_value(risk_tier),
+        }
+        if details is not None:
+            payload.update(sanitize_json_object(details))
         return await self.record_event(
             event_type=AuditEventType.TOOL_CALLED,
             actor=tool_name,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload={
-                "decision": PolicyDecision.ALLOW.value,
-                "risk_tier": _risk_tier_value(risk_tier),
-            },
+            payload=payload,
         )
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:

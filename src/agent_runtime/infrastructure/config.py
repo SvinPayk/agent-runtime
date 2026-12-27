@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     a2a_port: int = Field(default=8001, ge=1, le=65535)
     # Base URL (scheme://host[:port]) advertised in the Agent Card; computed from AGENT_ID if unset.
     a2a_public_url: str = ""
+    # Timeout for outbound coordinator delegation A2A calls (Agent Card fetch + SendMessage).
+    a2a_client_timeout_s: float = Field(default=60.0, gt=0.0, le=600.0)
 
     nacos_url: str = "http://nacos:8848"
     nacos_namespace: str = "public"

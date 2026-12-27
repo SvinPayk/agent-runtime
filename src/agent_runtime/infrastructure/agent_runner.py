@@ -27,6 +27,7 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.toolsets import AbstractToolset
 
+from agent_runtime.application.delegation import DelegationService
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.ports import (
     AgentOutcome,
@@ -41,6 +42,7 @@ from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
+from agent_runtime.infrastructure.runtime_tools import DELEGATE_TOOL_NAME, build_runtime_toolset
 from agent_runtime.infrastructure.tool_gate_toolset import (
     AgentRunDeps,
     build_gated_toolset,
@@ -145,11 +147,13 @@ class PydanticAIAgentRunner:
         model_factory: ModelFactory,
         mcp_servers: Mapping[str, str] | None = None,
         toolset_factory: ToolsetFactory | None = None,
+        delegation: DelegationService | None = None,
     ) -> None:
         self._gate = gate
         self._model_factory = model_factory
         self._mcp_servers = dict(mcp_servers or {})
         self._toolset_factory: ToolsetFactory = toolset_factory or _default_toolset_factory
+        self._delegation = delegation
 
     def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
         toolsets: list[AbstractToolset[AgentRunDeps]] = []
@@ -168,6 +172,8 @@ class PydanticAIAgentRunner:
                     "endpoint; expected an http(s) URL",
                 )
             toolsets.append(self._toolset_factory(server_id, url, gate))
+        if gate.is_exposed(DELEGATE_TOOL_NAME):
+            toolsets.append(build_runtime_toolset(gate=gate, delegation=self._delegation))
         return toolsets
 
     async def run(self, task: AgentTask) -> AgentResult:

@@ -8,10 +8,12 @@ from agent_runtime.application.errors import ConfigurationUnavailableError, RunN
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
 from agent_runtime.domain.agent_config import AgentId, parse_agent_id
 from agent_runtime.domain.runs import (
+    InvalidParentRunError,
     Run,
     RunBudget,
     RunDraft,
     RunId,
+    parse_parent_run_id,
     parse_task,
 )
 
@@ -46,13 +48,23 @@ class RunService:
         self._default_agent_id = default_agent_id
 
     async def submit(
-        self, *, task: str, idempotency_key: str, agent_id: str | None = None
+        self,
+        *,
+        task: str,
+        idempotency_key: str,
+        agent_id: str | None = None,
+        parent_run_id: str | None = None,
     ) -> SubmitResult:
         """Validate a Task, snapshot the agent config and create a queued Run if absent."""
         spec = parse_task(task=task, idempotency_key=idempotency_key)
         resolved_agent = (
             parse_agent_id(agent_id) if agent_id is not None else self._default_agent_id
         )
+        resolved_parent: RunId | None = None
+        if parent_run_id is not None:
+            resolved_parent = parse_parent_run_id(parent_run_id)
+            if await self._repository.get(resolved_parent) is None:
+                raise InvalidParentRunError(f"parent Run {resolved_parent} was not found")
         if not await self._config_source.check_available():
             raise ConfigurationUnavailableError()
         snapshot = await self._agent_config.resolve(resolved_agent)
@@ -64,6 +76,7 @@ class RunService:
             profile_snapshot=snapshot,
             budget=RunBudget(),
             created_at=self._clock.now(),
+            parent_run_id=resolved_parent,
         )
         run, created = await self._repository.create_if_absent(draft)
         if created:

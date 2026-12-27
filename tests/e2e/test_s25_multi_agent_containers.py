@@ -18,6 +18,7 @@ from tests.support.e2e import run_audit as _audit
 from tests.support.e2e import snapshot_from_db as _snapshot_from_db
 from tests.support.e2e import submit_run, wait_terminal
 from tests.support.fixtures import (
+    COORDINATOR_AGENT_ID,
     DEMO_AGENT_CARDS,
     DEMO_PROMPT_MARKER,
     MINIMAL_AGENT_ID,
@@ -42,6 +43,7 @@ AGENT_SERVICES = {
     "agent-operator": OPERATOR_AGENT_ID,
     "agent-default": "default",
     "agent-minimal": MINIMAL_AGENT_ID,
+    "agent-coordinator": COORDINATOR_AGENT_ID,
 }
 
 
@@ -142,6 +144,7 @@ def test_each_container_readiness_checks_its_own_profile_mcp_servers() -> None:
         "agent-operator": {"database", "mcp_filesystem", "mcp_memory", "nacos"},
         "agent-default": {"database", "mcp_filesystem", "mcp_memory", "nacos"},
         "agent-minimal": {"database", "mcp_memory", "nacos"},
+        "agent-coordinator": {"database", "nacos"},
     }
     for service, expected in expected_checks.items():
         body = _wait_container_ready(service)

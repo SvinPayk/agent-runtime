@@ -152,9 +152,18 @@ def _parse_snapshot(value: object) -> ProfileSnapshot | None:
         return None
 
 
+def _optional_run_id(value: object, field: str) -> RunId | None:
+    if value is None:
+        return None
+    if isinstance(value, UUID):
+        return RunId(str(value))
+    return RunId(_require_str(value, field))
+
+
 def _row_to_run(values: RowMapping) -> Run:
     output = _parse_output(values["output"])
     conversation_raw = values["conversation"]
+    raw_parent = values.get("parent_run_id") if "parent_run_id" in values else None
     return Run(
         id=_require_run_id(values["id"]),
         agent_id=AgentId(_require_str(values["agent_id"], "agent_id")),
@@ -171,6 +180,7 @@ def _row_to_run(values: RowMapping) -> Run:
         finished_at=_optional_datetime(values["finished_at"], "finished_at"),
         profile_snapshot=_parse_snapshot(values["profile_snapshot"]),
         conversation=as_json_value(conversation_raw) if conversation_raw is not None else None,
+        parent_run_id=_optional_run_id(raw_parent, "parent_run_id"),
     )
 
 
@@ -191,6 +201,9 @@ class PostgresRunRepository:
             .values(
                 id=_uuid(draft.id),
                 agent_id=str(draft.agent_id),
+                parent_run_id=(
+                    _uuid(draft.parent_run_id) if draft.parent_run_id is not None else None
+                ),
                 task_id=str(draft.idempotency_key),
                 input=draft.input,
                 status=RunStatus.QUEUED.value,

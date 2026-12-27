@@ -13,6 +13,7 @@ from agent_runtime.api.app import Lifespan, build_app
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import AgentRunner, Clock, IdGenerator
 from agent_runtime.application.run_service import RunService
@@ -21,6 +22,7 @@ from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, parse_agent_id
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.a2a.app import create_a2a_app
+from agent_runtime.infrastructure.a2a.client import SdkA2AClient
 from agent_runtime.infrastructure.a2a.task_store import PostgresA2ATaskStore
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
@@ -169,6 +171,10 @@ def build_runtime(resolved: Settings) -> Runtime:
         mcp_servers=mcp_server_urls,
     )
     default_agent_id = parse_agent_id(resolved.agent_id)
+    delegation = DelegationService(
+        resolver=DelegationTargetResolver(nacos_source, a2a_port=resolved.a2a_port),
+        client=SdkA2AClient(timeout_s=resolved.a2a_client_timeout_s),
+    )
     runner: AgentRunner = PydanticAIAgentRunner(
         gate=tool_gate,
         model_factory=build_deepseek_model_factory(resolved),
@@ -176,6 +182,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         toolset_factory=lambda server_id, url, gate: build_gated_toolset(
             server_id=server_id, url=url, gate=gate
         ),
+        delegation=delegation,
     )
 
     run_service = RunService(
