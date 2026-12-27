@@ -19,6 +19,17 @@ class HitlStateConflictError(RuntimeError):
     """Raised when a HITL repository update does not match the expected request state."""
 
 
+class ConfigurationUnavailableError(RuntimeError):
+    """Raised when new Runs cannot start because the configuration source is unavailable."""
+
+    code = "nacos_unavailable"
+    default_message = "Nacos configuration source is unavailable"
+
+    def __init__(self, message: str | None = None) -> None:
+        self.message = message or self.default_message
+        super().__init__(self.message)
+
+
 class AgentExecutionError(RuntimeError):
     """Confirmed failure of the agent run, safe to expose through the API."""
 

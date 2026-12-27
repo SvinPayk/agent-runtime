@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from agent_runtime import __version__
 from agent_runtime.api.schemas import (
+    ApiErrorDetail,
+    ApiErrorResponse,
     AuditEventResponse,
     HealthResponse,
     HitlRequestResponse,
@@ -19,7 +21,7 @@ from agent_runtime.api.schemas import (
     SubmitRunResponse,
 )
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import RunNotFoundError
+from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ReadinessProbe
 from agent_runtime.application.run_service import RunService
@@ -76,10 +78,18 @@ def build_app(
         "/runs",
         status_code=202,
         response_model=SubmitRunResponse,
-        responses={200: {"model": SubmitRunResponse}},
+        responses={
+            200: {"model": SubmitRunResponse},
+            503: {
+                "model": ApiErrorResponse,
+                "description": "Nacos configuration source unavailable",
+            },
+        },
         tags=["runs"],
     )
-    async def submit_run(payload: SubmitRunRequest, response: Response) -> SubmitRunResponse:
+    async def submit_run(
+        payload: SubmitRunRequest, response: Response
+    ) -> SubmitRunResponse | JSONResponse:
         """Submit a Task; 202 creates a queued Run, 200 replays the existing Run."""
         try:
             result = await run_service.submit(
@@ -87,6 +97,9 @@ def build_app(
             )
         except InvalidTaskError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ConfigurationUnavailableError as exc:
+            body = ApiErrorResponse(error=ApiErrorDetail(code=exc.code, message=exc.message))
+            return JSONResponse(status_code=503, content=body.model_dump())
         if not result.created:
             response.status_code = 200
         return SubmitRunResponse(run_id=str(result.run.id), status=result.run.status)

@@ -35,6 +35,61 @@ class ReadinessProbe(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigDocument:
+    """Configuration entry read from the external configuration source."""
+
+    data_id: str
+    group: str
+    namespace: str
+    content: str
+    md5: str | None = None
+    config_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PromptDocument:
+    """Versioned Prompt template read from the AI Prompt registry."""
+
+    key: str
+    version: str
+    template: str
+    md5: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillDocument:
+    """Skill instructions read from the AI Skill registry."""
+
+    name: str
+    content: str
+    version: str | None = None
+
+
+class ConfigurationSource(Protocol):
+    """Reads configuration, Prompts and Skills from the external configuration source."""
+
+    async def check_available(self) -> bool:
+        """Return True when the configuration source is reachable and usable."""
+        ...
+
+    async def get_config(self, data_id: str) -> ConfigDocument | None:
+        """Return a configuration entry, or None when it does not exist."""
+        ...
+
+    async def get_prompt(
+        self, prompt_key: str, *, version: str | None = None, label: str | None = None
+    ) -> PromptDocument | None:
+        """Return a Prompt version, or None when it does not exist."""
+        ...
+
+    async def get_skill(
+        self, skill_name: str, *, version: str | None = None
+    ) -> SkillDocument | None:
+        """Return a Skill, or None when it does not exist."""
+        ...
+
+
 class Clock(Protocol):
     """Source of the current time."""
 

@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
+from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import (
     HitlDraft,
@@ -244,6 +245,48 @@ class InMemoryHitlRepository:
         )
 
 
+class FakeConfigSource:
+    """In-memory ConfigurationSource fake with a controllable availability flag."""
+
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        configs: dict[str, ConfigDocument] | None = None,
+        prompts: dict[tuple[str, str | None], PromptDocument] | None = None,
+        skills: dict[tuple[str, str | None], SkillDocument] | None = None,
+    ) -> None:
+        self.available = available
+        self.configs = configs or {}
+        self.prompts = prompts or {}
+        self.skills = skills or {}
+        self.availability_checks = 0
+
+    async def check_available(self) -> bool:
+        self.availability_checks += 1
+        return self.available
+
+    async def get_config(self, data_id: str) -> ConfigDocument | None:
+        if not self.available:
+            return None
+        return self.configs.get(data_id)
+
+    async def get_prompt(
+        self, prompt_key: str, *, version: str | None = None, label: str | None = None
+    ) -> PromptDocument | None:
+        del label
+        if not self.available:
+            return None
+        return self.prompts.get((prompt_key, version))
+
+    async def get_skill(
+        self, skill_name: str, *, version: str | None = None
+    ) -> SkillDocument | None:
+        if not self.available:
+            return None
+        return self.skills.get((skill_name, version))
+
+
 def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunDraft:
     """Build a RunDraft for repository fakes in worker tests."""
     spec = parse_task(task=task, idempotency_key=key)
@@ -258,6 +301,7 @@ def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunD
 
 __all__ = [
     "FakeClock",
+    "FakeConfigSource",
     "HitlRequestId",
     "InMemoryAuditRepository",
     "InMemoryHitlRepository",

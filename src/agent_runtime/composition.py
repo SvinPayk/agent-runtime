@@ -23,6 +23,7 @@ from agent_runtime.infrastructure.agent_runner import (
 from agent_runtime.infrastructure.config import Settings, load_settings
 from agent_runtime.infrastructure.database import PostgresReadinessProbe, create_database_engine
 from agent_runtime.infrastructure.mcp_readiness import McpReadinessProbe
+from agent_runtime.infrastructure.nacos import NacosConfigClient, NacosReadinessProbe
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
@@ -45,6 +46,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
     hitl_service = HitlService(hitl_repository, clock, ids)
+    nacos_source = NacosConfigClient(
+        url=resolved.nacos_url,
+        namespace=resolved.nacos_namespace,
+        group=resolved.nacos_group,
+        username=resolved.nacos_username,
+        password=resolved.nacos_password.get_secret_value(),
+        timeout_s=resolved.readiness_timeout_s,
+    )
 
     tools_config = load_tools_config(resolved.tools_config_path)
     policy_engine = PolicyEngine(tools_config.to_registry())
@@ -62,11 +71,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gate=tool_gate,
     )
 
-    run_service = RunService(repository=repository, clock=clock, ids=ids, audit=audit_service)
+    run_service = RunService(
+        repository=repository,
+        clock=clock,
+        ids=ids,
+        audit=audit_service,
+        config_source=nacos_source,
+    )
     worker = RunWorker(
         repository=repository,
         runner=runner,
         clock=clock,
+        config_source=nacos_source,
         poll_interval_s=resolved.worker_poll_interval_s,
     )
     probes: dict[str, DependencyProbe] = {
@@ -79,6 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         probes["mcp_memory"] = McpReadinessProbe(
             url=resolved.mcp_memory_url, timeout_s=resolved.readiness_timeout_s
         )
+    probes["nacos"] = NacosReadinessProbe(nacos_source)
     probe = CompositeReadinessProbe(probes)
 
     @asynccontextmanager
@@ -98,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 with suppress(asyncio.CancelledError):
                     await worker_task
             await engine.dispose()
+            await nacos_source.aclose()
 
     lifespan_factory: Lifespan = lifespan
     return build_app(
