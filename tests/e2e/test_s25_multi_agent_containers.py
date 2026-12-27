@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -17,6 +18,7 @@ from tests.support.e2e import run_audit as _audit
 from tests.support.e2e import snapshot_from_db as _snapshot_from_db
 from tests.support.e2e import submit_run, wait_terminal
 from tests.support.fixtures import (
+    DEMO_AGENT_CARDS,
     DEMO_PROMPT_MARKER,
     MINIMAL_AGENT_ID,
     MINIMAL_OUTPUT_SCHEMA,
@@ -340,9 +342,34 @@ def test_new_agent_is_added_by_profile_and_same_image_container_without_code_cha
         output_schema=MINIMAL_OUTPUT_SCHEMA,
         tools=["search_nodes"],
     )
+    card = replace(
+        DEMO_AGENT_CARDS[MINIMAL_AGENT_ID],
+        display_name="Dynamic new agent",
+        description="Dynamic new agent card published in the Nacos Agent Registry.",
+        skills=(
+            {
+                "id": f"skill-{suffix}",
+                "name": "Dynamic skill",
+                "description": "Skill discovered from the Agent Registry card.",
+                "tags": ["dynamic"],
+                "examples": ["MINIMAL_OUTPUT: answer from a dynamically added agent."],
+            },
+        ),
+    )
     container_started = False
     try:
         nacos_api.publish_config(f"agent.profile.{agent_id}", profile)
+        nacos_api.create_and_publish_agent_card(
+            agent_id,
+            version=card.version,
+            native_descriptor=card.native_descriptor(agent_id, version=card.version),
+            display_name=card.display_name,
+            description=card.description,
+            icon_url=card.icon_url,
+            provider=card.provider(),
+            tags=card.tags,
+            endpoint_url=f"http://agent-{agent_id}:8001/a2a",
+        )
         started = _compose(
             "run",
             "--rm",
@@ -395,6 +422,27 @@ def test_new_agent_is_added_by_profile_and_same_image_container_without_code_cha
         assert ready_body["status"] == "ready", ready_body
         assert ready_body["checks"] == {"database": "ok", "mcp_memory": "ok", "nacos": "ok"}
 
+        card_script = (
+            "import json, urllib.request; "
+            "print(urllib.request.urlopen("
+            "'http://127.0.0.1:8001/.well-known/agent-card.json', timeout=10"
+            ").read().decode())"
+        )
+        card_exec = subprocess.run(
+            ["docker", "exec", container_name, "python", "-c", card_script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert card_exec.returncode == 0, card_exec.stderr
+        card_body = cast(dict[str, object], json.loads(card_exec.stdout.strip()))
+        assert card_body["name"] == card.display_name
+        assert card_body["description"] == card.description
+        card_skills = cast(list[object], card_body["skills"])
+        assert cast(dict[str, object], card_skills[0])["id"] == f"skill-{suffix}"
+
         with _client() as client:
             submitted = submit_run(
                 client,
@@ -428,6 +476,8 @@ def test_new_agent_is_added_by_profile_and_same_image_container_without_code_cha
             )
         with contextlib.suppress(Exception):
             nacos_api.delete_config(f"agent.profile.{agent_id}")
+        with contextlib.suppress(Exception):
+            nacos_api.delete_agent(agent_id)
 
 
 def test_operator_api_rejects_unknown_agent_profile_without_creating_run() -> None:

@@ -3,13 +3,16 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from a2a.helpers.proto_helpers import new_text_part
 from a2a.types.a2a_pb2 import Message, Role, Task, TaskState
 from google.protobuf.json_format import MessageToDict
 from tests.support.fixtures import make_test_snapshot
 
-from agent_runtime.application.ports import AgentCardProfile
+from agent_runtime.application.errors import AgentConfigurationError
+from agent_runtime.application.ports import AgentCardRecord, AgentRegistryMetadata
 from agent_runtime.domain.agent_config import AgentId
+from agent_runtime.domain.json import to_json_value
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -52,22 +55,76 @@ def _run(
     )
 
 
-def test_agent_card_exposes_profile_identity_and_a2a_1_0_jsonrpc_interface() -> None:
-    profile = AgentCardProfile(
-        agent_id=AgentId("minimal"),
-        name="Minimal schema agent",
-        description="MINIMAL_AGENT_CARD_DESCRIPTION",
+def _registry_record(
+    *,
+    display_name: str | None = "Registry display name",
+    description: str | None = "Registry description",
+    icon_url: str | None = "https://registry.example/icon.png",
+    provider_name: str | None = "Registry provider",
+    provider_url: str | None = "https://registry.example",
+    descriptor: object | None = None,
+) -> AgentCardRecord:
+    if descriptor is None:
+        descriptor = {
+            "name": "Descriptor name",
+            "description": "Descriptor description",
+            "provider": {"organization": "Descriptor provider", "url": "https://desc.example"},
+            "iconUrl": "https://descriptor.example/icon.png",
+            "documentationUrl": "https://docs.example/agent",
+            "skills": [
+                {
+                    "id": "minimal",
+                    "name": "Minimal answers",
+                    "description": "Answer with the minimal schema.",
+                    "tags": ["minimal", "schema"],
+                    "examples": ["MINIMAL_OUTPUT: answer."],
+                    "inputModes": ["image/png"],
+                    "outputModes": ["text/html"],
+                }
+            ],
+            "supportedInterfaces": [
+                {
+                    "url": "http://evil.example/a2a",
+                    "protocolBinding": "GRPC",
+                    "protocolVersion": "0.3",
+                }
+            ],
+            "capabilities": {"streaming": True, "pushNotifications": True},
+            "version": "9.9.9",
+            "defaultInputModes": ["application/json"],
+            "defaultOutputModes": ["text/plain"],
+            "extraField": "ignored",
+        }
+    return AgentCardRecord(
+        agent_name="minimal",
+        version="1.0.0",
+        metadata=AgentRegistryMetadata(
+            display_name=display_name,
+            description=description,
+            icon_url=icon_url,
+            provider_name=provider_name,
+            provider_url=provider_url,
+        ),
+        native_descriptor=to_json_value(descriptor),
     )
 
+
+def test_agent_card_uses_registry_metadata_and_runtime_structural_fields() -> None:
     card = build_agent_card(
-        profile,
+        _registry_record(),
         rpc_url="http://agent-minimal:8001/a2a",
         version="0.1.0",
     )
 
-    assert card.name == "Minimal schema agent"
-    assert card.description == "MINIMAL_AGENT_CARD_DESCRIPTION"
+    assert card.name == "Registry display name"
+    assert card.description == "Registry description"
+    assert card.icon_url == "https://registry.example/icon.png"
+    assert card.documentation_url == "https://docs.example/agent"
+    assert card.provider.organization == "Registry provider"
+    assert card.provider.url == "https://registry.example"
+    assert card.version == "0.1.0"
     interface = card.supported_interfaces[0]
+    assert len(card.supported_interfaces) == 1
     assert interface.url == "http://agent-minimal:8001/a2a"
     assert interface.protocol_binding == "JSONRPC"
     assert interface.protocol_version == "1.0"
@@ -76,18 +133,137 @@ def test_agent_card_exposes_profile_identity_and_a2a_1_0_jsonrpc_interface() -> 
     assert list(card.default_input_modes) == ["text/plain"]
     assert list(card.default_output_modes) == ["application/json"]
     assert len(card.skills) == 1
-    assert card.skills[0].id == "minimal"
-    assert card.skills[0].name == "Minimal schema agent"
+    skill = card.skills[0]
+    assert skill.id == "minimal"
+    assert skill.name == "Minimal answers"
+    assert skill.description == "Answer with the minimal schema."
+    assert list(skill.tags) == ["minimal", "schema"]
+    assert list(skill.examples) == ["MINIMAL_OUTPUT: answer."]
+    assert list(skill.input_modes) == ["text/plain"]
+    assert list(skill.output_modes) == ["application/json"]
 
 
-def test_agent_card_description_falls_back_to_name() -> None:
+def test_agent_card_falls_back_to_descriptor_descriptive_fields() -> None:
     card = build_agent_card(
-        AgentCardProfile(agent_id=AgentId("default"), name="Default agent", description=""),
-        rpc_url="http://agent-default:8001/a2a",
+        _registry_record(
+            display_name="  ",
+            description="",
+            icon_url=None,
+            provider_name=None,
+            provider_url=None,
+        ),
+        rpc_url="http://agent-minimal:8001/a2a",
         version="0.1.0",
     )
 
-    assert card.description == "Default agent"
+    assert card.name == "Descriptor name"
+    assert card.description == "Descriptor description"
+    assert card.icon_url == "https://descriptor.example/icon.png"
+    assert card.provider.organization == "Descriptor provider"
+    assert card.provider.url == "https://desc.example"
+
+
+def test_agent_card_accepts_metadata_name_and_description_without_descriptor_copies() -> None:
+    card = build_agent_card(
+        _registry_record(
+            descriptor={
+                "skills": [
+                    {
+                        "id": "skill-1",
+                        "name": "Skill one",
+                        "description": "Does one thing.",
+                    }
+                ]
+            }
+        ),
+        rpc_url="http://agent-minimal:8001/a2a",
+        version="0.1.0",
+    )
+
+    assert card.name == "Registry display name"
+    assert card.description == "Registry description"
+    assert card.skills[0].id == "skill-1"
+    assert list(card.skills[0].tags) == []
+    assert list(card.skills[0].examples) == []
+    assert card.documentation_url == ""
+
+
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        "not-an-object",
+        ["not", "an", "object"],
+        {},
+        {"name": "Only name"},
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [],
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [{"id": "", "name": "Skill", "description": "Does."}],
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [{"id": "s", "name": "Skill"}],
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": "not-a-list",
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [{"id": "s", "name": "Skill", "description": "Does.", "tags": "x"}],
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [{"id": "s", "name": "Skill", "description": "Does."}],
+            "iconUrl": 123,
+        },
+        {
+            "name": "Agent",
+            "description": "Description",
+            "skills": [{"id": "s", "name": "Skill", "description": "Does."}],
+            "provider": "Acme",
+        },
+    ],
+)
+def test_agent_card_rejects_invalid_or_incomplete_native_descriptor(descriptor: object) -> None:
+    record = _registry_record(
+        display_name="",
+        description="",
+        icon_url=None,
+        provider_name=None,
+        provider_url=None,
+        descriptor=descriptor,
+    )
+
+    with pytest.raises(AgentConfigurationError) as exc_info:
+        build_agent_card(record, rpc_url="http://agent-minimal:8001/a2a", version="0.1.0")
+
+    assert exc_info.value.code == "agent_card_invalid"
+
+
+def test_agent_card_rejects_missing_description_even_when_name_is_present() -> None:
+    record = _registry_record(
+        description="",
+        descriptor={
+            "name": "Agent",
+            "description": " ",
+            "skills": [{"id": "s", "name": "Skill", "description": "Does."}],
+        },
+    )
+
+    with pytest.raises(AgentConfigurationError) as exc_info:
+        build_agent_card(record, rpc_url="http://agent-minimal:8001/a2a", version="0.1.0")
+
+    assert exc_info.value.code == "agent_card_invalid"
 
 
 def test_completed_run_projects_validated_output_as_artifact_and_preserves_history() -> None:

@@ -6,6 +6,7 @@ operator enters the same content in Nacos. Unit tests use scenario-neutral marke
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 import yaml
@@ -385,6 +386,124 @@ DEMO_PROFILE_YAMLS: dict[str, str] = {
     DEMO_AGENT_ID: DEMO_PROFILE_YAML,
     MINIMAL_AGENT_ID: MINIMAL_PROFILE_YAML,
     OPERATOR_AGENT_ID: OPERATOR_PROFILE_YAML,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DemoAgentCard:
+    """Demo A2A Agent Card published in the Nacos Agent Registry (not Agent Profile)."""
+
+    version: str
+    display_name: str
+    description: str
+    icon_url: str
+    provider_name: str
+    provider_url: str
+    tags: tuple[str, ...]
+    documentation_url: str
+    skills: tuple[dict[str, object], ...]
+
+    def provider(self) -> dict[str, str]:
+        return {"name": self.provider_name, "url": self.provider_url}
+
+    def native_descriptor(
+        self,
+        agent_name: str,
+        *,
+        version: str | None = None,
+        description: str | None = None,
+        skills: Sequence[Mapping[str, object]] | None = None,
+        overrides: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        descriptor: dict[str, object] = {
+            "name": agent_name,
+            "description": self.description if description is None else description,
+            "version": version or self.version,
+            "iconUrl": self.icon_url,
+            "provider": {"organization": self.provider_name, "url": self.provider_url},
+            "documentationUrl": self.documentation_url,
+            "supportedInterfaces": [
+                {
+                    "url": f"http://agent-{agent_name}:8001/a2a",
+                    "protocolBinding": "JSONRPC",
+                    "protocolVersion": "1.0",
+                }
+            ],
+            "capabilities": {"streaming": False, "pushNotifications": False},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["application/json"],
+            "skills": [dict(skill) for skill in (self.skills if skills is None else tuple(skills))],
+        }
+        if overrides:
+            descriptor.update(dict(overrides))
+        return descriptor
+
+
+DEMO_AGENT_CARDS: dict[str, DemoAgentCard] = {
+    OPERATOR_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Operator agent",
+        description="Operator agent that publishes the loopback HTTP API and A2A server.",
+        icon_url="https://agent-runtime.example/icons/operator.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("operator", "api"),
+        documentation_url="https://agent-runtime.example/docs/operator",
+        skills=(
+            {
+                "id": "operator",
+                "name": "Operator coordination",
+                "description": "Accept public API tasks and coordinate agent runs.",
+                "tags": ["operator", "coordination"],
+                "examples": ["Submit a notes report task through the operator API."],
+            },
+        ),
+    ),
+    DEMO_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Notes assistant",
+        description="Notes assistant that reads personal notes and produces typed reports.",
+        icon_url="https://agent-runtime.example/icons/default.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("notes", "assistant"),
+        documentation_url="https://agent-runtime.example/docs/default",
+        skills=(
+            {
+                "id": "notes-report",
+                "name": "Notes report",
+                "description": "Produce a typed NotesReport from personal notes.",
+                "tags": ["notes", "report"],
+                "examples": ["Read the notes in /data and build the notes report."],
+            },
+            {
+                "id": "knowledge-graph",
+                "name": "Knowledge graph lookup",
+                "description": "Look up entities in the memory knowledge graph.",
+                "tags": ["memory", "knowledge-graph"],
+                "examples": ["Search the memory graph for books mentioned in notes."],
+            },
+        ),
+    ),
+    MINIMAL_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Minimal schema agent",
+        description="MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
+        icon_url="https://agent-runtime.example/icons/minimal.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("minimal", "schema"),
+        documentation_url="https://agent-runtime.example/docs/minimal",
+        skills=(
+            {
+                "id": "minimal",
+                "name": "Minimal answers",
+                "description": "Answer questions using the minimal output schema.",
+                "tags": ["minimal", "schema"],
+                "examples": ["MINIMAL_OUTPUT: answer through the A2A server."],
+            },
+        ),
+    ),
 }
 
 
