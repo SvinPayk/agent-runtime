@@ -10,7 +10,11 @@ from google.protobuf.json_format import MessageToDict
 from tests.support.fixtures import make_test_snapshot
 
 from agent_runtime.application.errors import AgentConfigurationError
-from agent_runtime.application.ports import AgentCardRecord, AgentRegistryMetadata
+from agent_runtime.application.ports import (
+    AgentCardRecord,
+    AgentProviderInfo,
+    AgentRegistryMetadata,
+)
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.json import to_json_value
 from agent_runtime.domain.runs import (
@@ -55,13 +59,17 @@ def _run(
     )
 
 
+_DEFAULT_REGISTRY_PROVIDER = AgentProviderInfo(
+    name="Registry provider", url="https://registry.example"
+)
+
+
 def _registry_record(
     *,
     display_name: str | None = "Registry display name",
     description: str | None = "Registry description",
     icon_url: str | None = "https://registry.example/icon.png",
-    provider_name: str | None = "Registry provider",
-    provider_url: str | None = "https://registry.example",
+    provider: AgentProviderInfo | None = _DEFAULT_REGISTRY_PROVIDER,
     descriptor: object | None = None,
 ) -> AgentCardRecord:
     if descriptor is None:
@@ -96,14 +104,11 @@ def _registry_record(
             "extraField": "ignored",
         }
     return AgentCardRecord(
-        agent_name="minimal",
-        version="1.0.0",
         metadata=AgentRegistryMetadata(
             display_name=display_name,
             description=description,
             icon_url=icon_url,
-            provider_name=provider_name,
-            provider_url=provider_url,
+            provider=provider,
         ),
         native_descriptor=to_json_value(descriptor),
     )
@@ -149,8 +154,7 @@ def test_agent_card_falls_back_to_descriptor_descriptive_fields() -> None:
             display_name="  ",
             description="",
             icon_url=None,
-            provider_name=None,
-            provider_url=None,
+            provider=None,
         ),
         rpc_url="http://agent-minimal:8001/a2a",
         version="0.1.0",
@@ -159,6 +163,35 @@ def test_agent_card_falls_back_to_descriptor_descriptive_fields() -> None:
     assert card.name == "Descriptor name"
     assert card.description == "Descriptor description"
     assert card.icon_url == "https://descriptor.example/icon.png"
+    assert card.provider.organization == "Descriptor provider"
+    assert card.provider.url == "https://desc.example"
+
+
+def test_agent_card_uses_metadata_provider_atomically_without_mixing_descriptor_fields() -> None:
+    name_only = build_agent_card(
+        _registry_record(provider=AgentProviderInfo(name="Registry provider", url=None)),
+        rpc_url="http://agent-minimal:8001/a2a",
+        version="0.1.0",
+    )
+    assert name_only.provider.organization == "Registry provider"
+    assert name_only.provider.url == ""
+
+    url_only = build_agent_card(
+        _registry_record(provider=AgentProviderInfo(name=None, url="https://registry.example")),
+        rpc_url="http://agent-minimal:8001/a2a",
+        version="0.1.0",
+    )
+    assert url_only.provider.organization == ""
+    assert url_only.provider.url == "https://registry.example"
+
+
+def test_agent_card_falls_back_to_descriptor_provider_when_metadata_provider_is_blank() -> None:
+    card = build_agent_card(
+        _registry_record(provider=AgentProviderInfo(name="  ", url="")),
+        rpc_url="http://agent-minimal:8001/a2a",
+        version="0.1.0",
+    )
+
     assert card.provider.organization == "Descriptor provider"
     assert card.provider.url == "https://desc.example"
 
@@ -239,8 +272,7 @@ def test_agent_card_rejects_invalid_or_incomplete_native_descriptor(descriptor: 
         display_name="",
         description="",
         icon_url=None,
-        provider_name=None,
-        provider_url=None,
+        provider=None,
         descriptor=descriptor,
     )
 

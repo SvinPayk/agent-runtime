@@ -32,7 +32,11 @@ from agent_runtime.infrastructure.mcp_readiness import (
     ProfileMcpReadinessProbe,
     RuntimeReadinessProbe,
 )
-from agent_runtime.infrastructure.nacos import NacosConfigClient, NacosReadinessProbe
+from agent_runtime.infrastructure.nacos import (
+    NacosAgentRegistryClient,
+    NacosConfigClient,
+    NacosReadinessProbe,
+)
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
@@ -58,6 +62,7 @@ class Runtime:
     settings: Settings
     engine: AsyncEngine
     nacos_source: NacosConfigClient
+    agent_registry: NacosAgentRegistryClient
     clock: Clock
     ids: IdGenerator
     audit_service: AuditService
@@ -87,7 +92,7 @@ class Runtime:
         return create_a2a_app(
             service=self.a2a_service,
             task_store=self.task_store,
-            card_source=self.nacos_source,
+            card_source=self.agent_registry,
             agent_id=self.agent_id,
             rpc_url=rpc_url,
             rpc_path=A2A_RPC_PATH,
@@ -115,6 +120,7 @@ class Runtime:
                         await worker_task
                 await self.engine.dispose()
                 await self.nacos_source.aclose()
+                await self.agent_registry.aclose()
 
         return lifespan
 
@@ -129,12 +135,20 @@ def build_runtime(resolved: Settings) -> Runtime:
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
     hitl_service = HitlService(hitl_repository, clock, ids)
+    nacos_password = resolved.nacos_password.get_secret_value()
     nacos_source = NacosConfigClient(
         url=resolved.nacos_url,
         namespace=resolved.nacos_namespace,
         group=resolved.nacos_group,
         username=resolved.nacos_username,
-        password=resolved.nacos_password.get_secret_value(),
+        password=nacos_password,
+        timeout_s=resolved.readiness_timeout_s,
+    )
+    agent_registry = NacosAgentRegistryClient(
+        url=resolved.nacos_url,
+        namespace=resolved.nacos_namespace,
+        username=resolved.nacos_username,
+        password=nacos_password,
         timeout_s=resolved.readiness_timeout_s,
     )
 
@@ -209,6 +223,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         settings=resolved,
         engine=engine,
         nacos_source=nacos_source,
+        agent_registry=agent_registry,
         clock=clock,
         ids=ids,
         audit_service=audit_service,
