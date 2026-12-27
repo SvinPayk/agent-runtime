@@ -14,7 +14,7 @@ from agent_runtime.domain.audit import (
     AuditEventDraft,
     AuditEventType,
 )
-from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
+from agent_runtime.domain.hitl import HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
 from agent_runtime.domain.runs import Run, RunId
@@ -139,6 +139,59 @@ class AuditService:
             payload={
                 "kind": request.kind.value,
                 "status": request.status.value,
+                "tool_name": request.tool_name,
+                "tool_call_id": request.tool_call_id,
+                "expires_at": (
+                    request.expires_at.isoformat() if request.expires_at is not None else None
+                ),
+            },
+        )
+
+    async def record_hitl_resolved(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str | None,
+        request: HitlRequest,
+        approved: bool,
+        decided_by: str | None,
+    ) -> AuditEvent:
+        """Record that a human approved or rejected a pending HITL request."""
+        return await self.record_event(
+            event_type=AuditEventType.HITL_RESOLVED,
+            actor=ACTOR_USER,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=request.tool_name,
+            hitl_request_id=request.id,
+            payload={
+                "kind": request.kind.value,
+                "status": HitlStatus.RESOLVED.value,
+                "decision": "approved" if approved else "rejected",
+                "tool_name": request.tool_name,
+                "tool_call_id": request.tool_call_id,
+                "decided_by": decided_by,
+            },
+        )
+
+    async def record_hitl_expired(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str | None,
+        request: HitlRequest,
+    ) -> AuditEvent:
+        """Record that a pending HITL request exceeded its TTL and was expired."""
+        return await self.record_event(
+            event_type=AuditEventType.HITL_EXPIRED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=request.tool_name,
+            hitl_request_id=request.id,
+            payload={
+                "kind": request.kind.value,
+                "status": HitlStatus.EXPIRED.value,
                 "tool_name": request.tool_name,
                 "tool_call_id": request.tool_call_id,
                 "expires_at": (

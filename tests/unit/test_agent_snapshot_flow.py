@@ -27,6 +27,7 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.ports import (
     AgentOutcome,
     AgentResult,
+    AgentResume,
     AgentTask,
     ConfigDocument,
     PromptDocument,
@@ -56,6 +57,10 @@ class RecordingRunner:
             message_history=[],
             usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
         )
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        del task, resume
+        raise AssertionError("resume is not used in snapshot flow tests")
 
 
 async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use_new_config() -> (

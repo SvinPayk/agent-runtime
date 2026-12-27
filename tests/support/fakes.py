@@ -16,9 +16,11 @@ from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import (
     HitlDraft,
+    HitlKind,
     HitlRequest,
     HitlRequestId,
     HitlStatus,
+    require_hitl_transition,
 )
 from agent_runtime.domain.ledger import (
     ArgsHash,
@@ -74,9 +76,15 @@ class SequentialIdGenerator:
 class InMemoryRunRepository:
     """In-memory RunRepository fake preserving idempotency and status invariants."""
 
-    def __init__(self, clock: FakeClock | None = None) -> None:
+    def __init__(
+        self,
+        clock: FakeClock | None = None,
+        *,
+        hitl_repository: "InMemoryHitlRepository | None" = None,
+    ) -> None:
         self.runs_by_id: dict[str, Run] = {}
         self.runs_by_key: dict[tuple[str, str], str] = {}
+        self.hitl_repository = hitl_repository
         self._clock = clock or FakeClock()
 
     async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
@@ -131,6 +139,35 @@ class InMemoryRunRepository:
         self.runs_by_id[claimed.id] = claimed
         return claimed
 
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        hitl = self.hitl_repository
+        if hitl is None:
+            return None
+        candidates = sorted(
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.WAITING_HITL and run.agent_id == agent_id
+            ),
+            key=lambda run: (run.updated_at, run.id),
+        )
+        for current in candidates:
+            requests = [
+                request for request in hitl.requests.values() if request.run_id == current.id
+            ]
+            if any(request.status is HitlStatus.PENDING for request in requests):
+                continue
+            if not any(
+                request.kind is HitlKind.APPROVAL and request.status is HitlStatus.RESOLVED
+                for request in requests
+            ):
+                continue
+            require_transition(current.status, RunStatus.RUNNING)
+            claimed = replace(current, status=RunStatus.RUNNING, updated_at=now)
+            self.runs_by_id[claimed.id] = claimed
+            return claimed
+        return None
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -152,6 +189,35 @@ class InMemoryRunRepository:
             usage=usage,
             updated_at=updated_at,
             finished_at=None,
+        )
+
+    async def fail_waiting_hitl(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        finished_at: datetime,
+    ) -> Run | None:
+        current = self.runs_by_id.get(run_id)
+        if current is None or current.status is not RunStatus.WAITING_HITL:
+            return None
+        require_transition(current.status, RunStatus.FAILED)
+        failed = replace(
+            current,
+            status=RunStatus.FAILED,
+            output=None,
+            error=error,
+            updated_at=finished_at,
+            finished_at=finished_at,
+        )
+        self.runs_by_id[run_id] = failed
+        return failed
+
+    async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
+        current = self._require_running(run_id)
+        require_transition(current.status, RunStatus.WAITING_HITL)
+        self.runs_by_id[run_id] = replace(
+            current, status=RunStatus.WAITING_HITL, updated_at=updated_at
         )
 
     async def complete(
@@ -271,11 +337,89 @@ class InMemoryHitlRepository:
         self.requests[draft.id] = request
         return request, True
 
+    async def get(self, hitl_id: HitlRequestId) -> HitlRequest | None:
+        return self.requests.get(hitl_id)
+
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         return sorted(
             (request for request in self.requests.values() if request.status is status),
             key=lambda request: (request.created_at, request.id),
         )
+
+    async def list_by_run(self, run_id: RunId) -> list[HitlRequest]:
+        return sorted(
+            (request for request in self.requests.values() if request.run_id == run_id),
+            key=lambda request: (request.created_at, request.id),
+        )
+
+    async def resolve_if_pending(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+    ) -> HitlRequest | None:
+        current = self.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is not None and current.expires_at <= now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.RESOLVED)
+        resolved = replace(
+            current,
+            status=HitlStatus.RESOLVED,
+            response=response,
+            decided_by=decided_by,
+            resolved_at=resolved_at,
+        )
+        self.requests[hitl_id] = resolved
+        return resolved
+
+    async def expire_if_pending(
+        self, hitl_id: HitlRequestId, *, now: datetime
+    ) -> HitlRequest | None:
+        current = self.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is None or current.expires_at > now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.EXPIRED)
+        expired = replace(
+            current,
+            status=HitlStatus.EXPIRED,
+            response=None,
+            decided_by=None,
+            resolved_at=now,
+        )
+        self.requests[hitl_id] = expired
+        return expired
+
+    async def expire_due(self, *, now: datetime) -> list[HitlRequest]:
+        due = sorted(
+            (
+                request
+                for request in self.requests.values()
+                if request.status is HitlStatus.PENDING
+                and request.expires_at is not None
+                and request.expires_at <= now
+            ),
+            key=lambda request: (request.created_at, request.id),
+        )
+        expired: list[HitlRequest] = []
+        for current in due:
+            require_hitl_transition(current.status, HitlStatus.EXPIRED)
+            updated = replace(
+                current,
+                status=HitlStatus.EXPIRED,
+                response=None,
+                decided_by=None,
+                resolved_at=now,
+            )
+            self.requests[current.id] = updated
+            expired.append(updated)
+        return expired
 
 
 class InMemoryLedgerRepository:

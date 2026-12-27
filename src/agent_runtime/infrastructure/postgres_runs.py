@@ -17,6 +17,7 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_from_json,
     profile_snapshot_to_json,
 )
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import sanitize_json_value, to_json_object
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -30,7 +31,7 @@ from agent_runtime.domain.runs import (
     RunUsage,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
-from agent_runtime.infrastructure.postgres_tables import runs_table
+from agent_runtime.infrastructure.postgres_tables import hitl_requests_table, runs_table
 
 _DEFAULT_MAX_STEPS = RunBudget().max_steps
 
@@ -278,6 +279,50 @@ class PostgresRunRepository:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
 
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        """Atomically claim the oldest Run whose pending approvals are all decided."""
+        has_resolved_approval = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.kind == HitlKind.APPROVAL.value,
+                hitl_requests_table.c.status == HitlStatus.RESOLVED.value,
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        has_pending_hitl = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        next_resumable = (
+            select(runs_table.c.id)
+            .where(
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+                runs_table.c.agent_id == str(agent_id),
+                has_resolved_approval,
+                ~has_pending_hitl,
+            )
+            .order_by(runs_table.c.updated_at, runs_table.c.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        stmt = (
+            update(runs_table)
+            .where(runs_table.c.id == next_resumable)
+            .values(status=RunStatus.RUNNING.value, updated_at=now)
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -301,6 +346,49 @@ class PostgresRunRepository:
                 usage=_serialize_usage(usage),
                 updated_at=updated_at,
             )
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")
+
+    async def fail_waiting_hitl(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        finished_at: datetime,
+    ) -> Run | None:
+        """Mark a waiting_hitl Run failed (for example on HITL TTL expiry)."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+            )
+            .values(
+                status=RunStatus.FAILED.value,
+                output=None,
+                error=_serialize_error(error),
+                updated_at=finished_at,
+                finished_at=finished_at,
+            )
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
+    async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
+        """Return a resumed running Run to waiting_hitl (graceful worker shutdown)."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(status=RunStatus.WAITING_HITL.value, updated_at=updated_at)
             .returning(runs_table.c.id)
         )
         async with self._engine.begin() as connection:

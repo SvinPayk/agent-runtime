@@ -145,6 +145,55 @@ def inbox(base_url: UrlOption = DEFAULT_BASE_URL) -> None:
     typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
 
 
+def _resolve_hitl(
+    hitl_id: str,
+    *,
+    approved: bool,
+    comment: str | None,
+    base_url: str,
+) -> None:
+    base = base_url.rstrip("/")
+    payload: dict[str, object] = {"approved": approved}
+    if comment is not None:
+        payload["comment"] = comment
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.post(f"/hitl/{hitl_id}/resolve", json=payload)
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("resolve HITL request", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
+@app.command()
+def approve(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Optional comment shown to the model.")
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Approve a pending HITL approval request via POST /hitl/{id}/resolve."""
+    _resolve_hitl(hitl_id, approved=True, comment=comment, base_url=base_url)
+
+
+@app.command()
+def reject(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Optional rejection comment.")
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Reject a pending HITL approval request via POST /hitl/{id}/resolve."""
+    _resolve_hitl(hitl_id, approved=False, comment=comment, base_url=base_url)
+
+
 def main() -> None:
     """Console script entry point."""
     app()

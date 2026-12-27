@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agent_runtime.domain.audit import AuditEvent
 from agent_runtime.domain.hitl import HitlKind, HitlRequest, HitlStatus
@@ -143,6 +143,15 @@ class AuditEventResponse(BaseModel):
             ),
             payload=event.payload,
         )
+
+
+class ResolveHitlRequest(BaseModel):
+    """Request body for POST /hitl/{id}/resolve with an approval decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approved: StrictBool
+    comment: str | None = Field(default=None, max_length=2000)
 
 
 class HitlRequestResponse(BaseModel):

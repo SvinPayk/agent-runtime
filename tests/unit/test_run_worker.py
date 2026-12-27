@@ -3,11 +3,15 @@
 import asyncio
 import contextlib
 from dataclasses import replace
+from datetime import timedelta
 
 from tests.support.fakes import (
     FakeClock,
     FakeConfigSource,
+    InMemoryAuditRepository,
+    InMemoryHitlRepository,
     InMemoryRunRepository,
+    SequentialIdGenerator,
     make_keyed_draft,
 )
 from tests.support.fixtures import (
@@ -16,17 +20,24 @@ from tests.support.fixtures import (
     TEST_OUTPUT_SCHEMA,
 )
 
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import AgentExecutionError
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     AgentOutcome,
     AgentPausedOutcome,
     AgentResult,
+    AgentResume,
     AgentTask,
     DeferredApproval,
+    DeferredDecision,
 )
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.domain.agent_config import AgentId
-from agent_runtime.domain.runs import JsonValue, RunStatus, RunUsage
+from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.hitl import HitlStatus
+from agent_runtime.domain.ledger import LedgerKey
+from agent_runtime.domain.runs import JsonValue, RunId, RunStatus, RunUsage
 
 VALID_REPORT: dict[str, JsonValue] = {
     "summary": "Notes cover books.",
@@ -43,13 +54,18 @@ class ScriptedRunner:
         self,
         *,
         outcome: AgentResult | None = None,
+        resume_outcome: AgentResult | None = None,
         error: Exception | None = None,
+        resume_error: Exception | None = None,
         block: asyncio.Event | None = None,
     ) -> None:
         self.outcome = outcome
+        self.resume_outcome = resume_outcome
         self.error = error
+        self.resume_error = resume_error
         self.block = block
         self.tasks: list[AgentTask] = []
+        self.resumes: list[tuple[AgentTask, AgentResume]] = []
         self.started = asyncio.Event()
 
     async def run(self, task: AgentTask) -> AgentResult:
@@ -62,6 +78,16 @@ class ScriptedRunner:
         assert self.outcome is not None
         return self.outcome
 
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        self.resumes.append((task, resume))
+        self.started.set()
+        if self.block is not None:
+            await self.block.wait()
+        if self.resume_error is not None:
+            raise self.resume_error
+        assert self.resume_outcome is not None
+        return self.resume_outcome
+
 
 async def _enqueue(
     repository: InMemoryRunRepository,
@@ -69,7 +95,7 @@ async def _enqueue(
     key: str,
     task: str = "Read notes",
     agent_id: AgentId = TEST_AGENT_ID,
-) -> str:
+) -> RunId:
     draft = make_keyed_draft(
         f"00000000-0000-4000-8000-{len(repository.runs_by_id) + 1:012d}", key, task, clock
     )
@@ -226,6 +252,347 @@ async def test_paused_outcome_moves_run_to_waiting_hitl_and_persists_conversatio
     assert waiting.usage.output_tokens == 20
     assert waiting.usage.started_at is not None
     assert waiting.finished_at is None
+
+
+PAUSED_CONVERSATION: JsonValue = {
+    "messages": [{"kind": "request", "parts": []}],
+    "deferred_tool_requests": {
+        "approvals": [
+            {
+                "part_kind": "tool-call",
+                "tool_name": "write_tool",
+                "args": {"name": "Dune"},
+                "tool_call_id": "call_write_1",
+            }
+        ]
+    },
+}
+PAUSED_HISTORY: JsonValue = [{"kind": "request", "parts": [{"part_kind": "user-prompt"}]}]
+
+
+class _HitlHarness:
+    def __init__(self, clock: FakeClock) -> None:
+        self.hitl_repository = InMemoryHitlRepository()
+        self.audit_repository = InMemoryAuditRepository()
+        self.audit = AuditService(self.audit_repository, clock)
+        self.runs = InMemoryRunRepository(clock, hitl_repository=self.hitl_repository)
+        self.hitl = HitlService(
+            self.hitl_repository,
+            clock,
+            SequentialIdGenerator(),
+            audit=self.audit,
+            runs=self.runs,
+        )
+
+
+async def _waiting_run_with_approval(
+    harness: _HitlHarness,
+    clock: FakeClock,
+    *,
+    key: str = "waiting-key",
+    resolve: bool | None = None,
+    comment: str | None = None,
+) -> tuple[RunId, str]:
+    run_id = await _enqueue(harness.runs, clock, key, task="Save Dune")
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=PAUSED_CONVERSATION,
+        message_history=PAUSED_HISTORY,
+        usage=RunUsage(
+            steps=1,
+            input_tokens=100,
+            output_tokens=20,
+            started_at=clock.now(),
+        ),
+        updated_at=clock.now(),
+    )
+    request, _created = await harness.hitl.request_approval(
+        run_id=run_id,
+        tool_call_id="call_write_1",
+        tool_name="write_tool",
+        args={"name": "Dune"},
+    )
+    if resolve is not None:
+        await harness.hitl.resolve_approval(
+            request.id,
+            approved=resolve,
+            comment=comment,
+            decided_by="user",
+        )
+    return run_id, request.id
+
+
+async def test_worker_resumes_waiting_run_with_resolved_approval_and_completes() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, _hitl_id = await _waiting_run_with_approval(
+        harness, clock, key="resume-key", resolve=True, comment="ok"
+    )
+    stored_before = harness.runs.runs_by_id[run_id]
+    assert stored_before.usage.started_at is not None
+    runner = ScriptedRunner(
+        resume_outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"kind": "response"}],
+            usage=RunUsage(steps=2, input_tokens=250, output_tokens=70),
+        )
+    )
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    assert runner.tasks == []
+    assert len(runner.resumes) == 1
+    task, resume = runner.resumes[0]
+    assert task.run_id == run_id
+    assert task.idempotency_key == "resume-key"
+    assert resume.conversation == PAUSED_CONVERSATION
+    assert resume.message_history == PAUSED_HISTORY
+    assert resume.decisions == (
+        DeferredDecision(
+            tool_call_id="call_write_1", approved=True, comment="ok", decided_by="user"
+        ),
+    )
+    completed = harness.runs.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.output == VALID_REPORT
+    assert completed.error is None
+    assert completed.usage.steps == 2
+    assert completed.usage.input_tokens == 250
+    assert completed.usage.output_tokens == 70
+    assert completed.usage.started_at == stored_before.usage.started_at
+    assert completed.finished_at is not None
+
+
+async def test_worker_does_not_claim_waiting_run_with_pending_approval() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, hitl_id = await _waiting_run_with_approval(harness, clock, key="pending-key")
+    runner = ScriptedRunner(error=AssertionError("must not run"))
+
+    first_worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+    assert await first_worker.process_next() is False
+
+    # A restarted worker over the same durable state must not duplicate the HITL request.
+    restarted_worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+    assert await restarted_worker.process_next() is False
+
+    assert runner.tasks == []
+    assert runner.resumes == []
+    assert harness.runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+    requests = [
+        request for request in harness.hitl_repository.requests.values() if request.run_id == run_id
+    ]
+    assert [request.id for request in requests] == [hitl_id]
+    assert requests[0].status is HitlStatus.PENDING
+
+
+async def test_worker_expires_overdue_hitl_fails_waiting_run_and_audits() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, hitl_id = await _waiting_run_with_approval(harness, clock, key="ttl-key")
+    runner = ScriptedRunner(error=AssertionError("must not run"))
+    clock.advance(timedelta(hours=25))
+
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+    assert await worker.process_next() is False
+
+    assert runner.tasks == []
+    assert runner.resumes == []
+    assert harness.hitl_repository.requests[hitl_id].status is HitlStatus.EXPIRED
+    failed = harness.runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "hitl_expired"
+    assert failed.finished_at is not None
+    assert failed.message_history == PAUSED_HISTORY
+    event_types = [event.event_type for event in harness.audit_repository.events]
+    assert AuditEventType.HITL_EXPIRED in event_types
+
+
+async def test_worker_resume_pauses_again_when_model_requests_second_approval() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, _hitl_id = await _waiting_run_with_approval(
+        harness, clock, key="second-pause-key", resolve=True
+    )
+    second_conversation: JsonValue = {
+        "deferred_tool_requests": {
+            "approvals": [{"tool_call_id": "call_write_2", "tool_name": "write_tool"}]
+        }
+    }
+    second_history: JsonValue = [{"kind": "response", "parts": []}]
+    runner = ScriptedRunner(
+        resume_outcome=AgentPausedOutcome(
+            approvals=(
+                DeferredApproval(
+                    tool_call_id="call_write_2",
+                    tool_name="write_tool",
+                    args={"name": "Lisbon"},
+                ),
+            ),
+            message_history=second_history,
+            conversation=second_conversation,
+            usage=RunUsage(steps=2, input_tokens=180, output_tokens=40),
+        )
+    )
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    assert await worker.process_next() is True
+    waiting = harness.runs.runs_by_id[run_id]
+    assert waiting.status is RunStatus.WAITING_HITL
+    assert waiting.conversation == second_conversation
+    assert waiting.message_history == second_history
+    assert waiting.usage.steps == 2
+    assert len(runner.resumes) == 1
+    second_request, _created = await harness.hitl.request_approval(
+        run_id=run_id,
+        tool_call_id="call_write_2",
+        tool_name="write_tool",
+        args={"name": "Lisbon"},
+    )
+
+    assert await worker.process_next() is False
+    assert len(runner.resumes) == 1
+    assert harness.hitl_repository.requests[second_request.id].status is HitlStatus.PENDING
+
+
+async def test_worker_keeps_uncertain_verification_pause_waiting_without_resuming() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id = await _enqueue(harness.runs, clock, "uncertain-key", task="uncertain write")
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    marker: JsonValue = {
+        "ledger_uncertain": {
+            "tool_name": "write_tool",
+            "idempotency_key": "a" * 64,
+            "error_code": "verification_unknown",
+            "hitl_request_id": None,
+            "message": "uncertain",
+        }
+    }
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=marker,
+        message_history=[],
+        usage=RunUsage(started_at=clock.now()),
+        updated_at=clock.now(),
+    )
+    await harness.hitl.request_verification(
+        run_id=run_id,
+        tool_name="write_tool",
+        args={"name": "Dune"},
+        reason="uncertain",
+        error_code="verification_unknown",
+        idempotency_key=LedgerKey("a" * 64),
+    )
+    runner = ScriptedRunner(error=AssertionError("must not run"))
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    assert await worker.process_next() is False
+    assert runner.tasks == []
+    assert runner.resumes == []
+    assert harness.runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+
+
+async def test_cancelled_resume_returns_run_to_waiting_hitl() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, _hitl_id = await _waiting_run_with_approval(
+        harness, clock, key="cancel-resume-key", resolve=True
+    )
+    block = asyncio.Event()
+    runner = ScriptedRunner(resume_outcome=None, block=block)
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    processing = asyncio.create_task(worker.process_next())
+    await runner.started.wait()
+    processing.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await processing
+
+    released = harness.runs.runs_by_id[run_id]
+    assert released.status is RunStatus.WAITING_HITL
+    assert released.conversation == PAUSED_CONVERSATION
+    assert released.error is None
+
+
+async def test_worker_fails_resumed_run_when_resume_state_is_invalid() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id, _hitl_id = await _waiting_run_with_approval(
+        harness, clock, key="invalid-resume-key", resolve=True
+    )
+    runner = ScriptedRunner(
+        resume_error=AgentExecutionError(
+            "resume_state_invalid", "Stored conversation cannot be resumed"
+        )
+    )
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    assert await worker.process_next() is True
+    failed = harness.runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "resume_state_invalid"
 
 
 async def test_process_next_fails_queued_run_when_nacos_is_unavailable_without_running_agent() -> (

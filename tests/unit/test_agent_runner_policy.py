@@ -27,7 +27,13 @@ from tests.support.llm_stub import MINIMAL_ARGS, REPORT_ARGS
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.hitl_service import HitlService
-from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
+from agent_runtime.application.ports import (
+    AgentOutcome,
+    AgentPausedOutcome,
+    AgentResume,
+    AgentTask,
+    DeferredDecision,
+)
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
@@ -192,6 +198,31 @@ class RunnerHarness:
             toolset_factory=toolset_factory,
         )
 
+    def task_for(
+        self,
+        instructions: str = TEST_INSTRUCTIONS,
+        output_schema: dict[str, JsonValue] | None = None,
+        model: ModelConfig | None = None,
+        mcp_servers: tuple[str, ...] = ("filesystem",),
+        tools: tuple[str, ...] = (),
+    ) -> AgentTask:
+        required_servers = ("filesystem",) if mcp_servers or tools else ()
+        return AgentTask(
+            run_id=RUN_ID,
+            idempotency_key=TASK_ID,
+            input="test task",
+            budget=RunBudget(),
+            agent_id=AgentId("default"),
+            instructions=instructions,
+            output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
+            model=model if model is not None else ModelConfig(name="deepseek-flash"),
+            tool_selection=ToolSelection(
+                servers=frozenset(mcp_servers),
+                tools=frozenset(tools),
+            ),
+            required_servers=required_servers,
+        )
+
     async def run(
         self,
         instructions: str = TEST_INSTRUCTIONS,
@@ -200,23 +231,20 @@ class RunnerHarness:
         mcp_servers: tuple[str, ...] = ("filesystem",),
         tools: tuple[str, ...] = (),
     ) -> object:
-        required_servers = ("filesystem",) if mcp_servers or tools else ()
         return await self.runner.run(
-            AgentTask(
-                run_id=RUN_ID,
-                idempotency_key=TASK_ID,
-                input="test task",
-                budget=RunBudget(),
-                agent_id=AgentId("default"),
-                instructions=instructions,
-                output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
-                model=model if model is not None else ModelConfig(name="deepseek-flash"),
-                tool_selection=ToolSelection(
-                    servers=frozenset(mcp_servers),
-                    tools=frozenset(tools),
-                ),
-                required_servers=required_servers,
-            )
+            self.task_for(instructions, output_schema, model, mcp_servers, tools)
+        )
+
+    async def resume(
+        self,
+        conversation: JsonValue,
+        decisions: tuple[DeferredDecision, ...],
+        *,
+        mcp_servers: tuple[str, ...] = ("filesystem",),
+    ) -> object:
+        return await self.runner.resume(
+            self.task_for(mcp_servers=mcp_servers),
+            AgentResume(conversation=conversation, message_history=[], decisions=decisions),
         )
 
 
@@ -332,6 +360,121 @@ async def test_write_attempt_pauses_with_pending_hitl_and_never_executes_tool() 
         AuditEventType.HITL_REQUESTED,
     ]
     assert "Dune" not in json.dumps(harness.audit_repository.events[1].payload, ensure_ascii=False)
+
+
+async def test_resume_approved_write_executes_once_and_returns_final_output() -> None:
+    script = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness = RunnerHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+    assert harness.calls == []
+
+    result = await harness.resume(
+        paused.conversation,
+        (DeferredDecision(tool_call_id="call_write", approved=True, decided_by="user"),),
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert harness.calls == [("write_tool", {"name": "Dune"})]
+    assert len(await harness.hitl.list_by_status(HitlStatus.PENDING)) == 1
+    last_returns = script.tool_returns[-1]
+    assert [part.tool_name for part in last_returns] == ["write_tool"]
+    assert last_returns[0].content == "wrote Dune"
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.TOOL_CALLED,
+    ]
+
+
+async def test_resume_rejected_write_is_denied_to_model_and_never_executes_tool() -> None:
+    script = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness = RunnerHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+
+    result = await harness.resume(
+        paused.conversation,
+        (
+            DeferredDecision(
+                tool_call_id="call_write",
+                approved=False,
+                comment="не сохранять",
+                decided_by="user",
+            ),
+        ),
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert harness.calls == []
+    last_returns = script.tool_returns[-1]
+    assert [part.tool_name for part in last_returns] == ["write_tool"]
+    denied_content = last_returns[0].content
+    assert isinstance(denied_content, str)
+    assert "Отклонено человеком" in denied_content
+    assert "не сохранять" in denied_content
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+    ]
+
+
+async def test_resume_requesting_second_approval_pauses_again_with_new_conversation() -> None:
+    script = ScriptedModel(
+        [
+            [("call_write_1", "write_tool", {"name": "Dune"})],
+            [("call_write_2", "write_tool", {"name": "Lisbon"})],
+        ]
+    )
+    harness = RunnerHarness(script)
+    first = await harness.run()
+    assert isinstance(first, AgentPausedOutcome)
+
+    second = await harness.resume(
+        first.conversation,
+        (DeferredDecision(tool_call_id="call_write_1", approved=True),),
+    )
+
+    assert isinstance(second, AgentPausedOutcome)
+    assert harness.calls == [("write_tool", {"name": "Dune"})]
+    assert len(second.approvals) == 1
+    assert second.approvals[0].tool_call_id == "call_write_2"
+    assert second.approvals[0].tool_name == "write_tool"
+    assert isinstance(second.conversation, dict)
+    deferred = cast(dict[str, object], second.conversation["deferred_tool_requests"])
+    approvals = cast(list[object], deferred["approvals"])
+    assert len(approvals) == 1
+    assert cast(dict[str, object], approvals[0])["tool_call_id"] == "call_write_2"
+
+
+async def test_resume_with_missing_or_invalid_conversation_raises_structured_errors() -> None:
+    script = ScriptedModel([])
+    harness = RunnerHarness(script)
+
+    with pytest.raises(AgentExecutionError) as missing_exc:
+        await harness.runner.resume(
+            harness.task_for(),
+            AgentResume(conversation=None, message_history=[], decisions=()),
+        )
+    assert missing_exc.value.code == "resume_state_missing"
+
+    with pytest.raises(AgentExecutionError) as marker_exc:
+        await harness.resume(
+            {"delegation_hitl": {"agent_id": "default"}},
+            (DeferredDecision(tool_call_id="call_1", approved=True),),
+        )
+    assert marker_exc.value.code == "resume_state_invalid"
+
+    script2 = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness2 = RunnerHarness(script2)
+    paused = await harness2.run()
+    assert isinstance(paused, AgentPausedOutcome)
+    with pytest.raises(AgentExecutionError) as missing_decision_exc:
+        await harness2.resume(paused.conversation, ())
+    assert missing_decision_exc.value.code == "resume_state_invalid"
 
 
 async def test_first_model_request_hides_denied_human_only_and_refusal_tools() -> None:
