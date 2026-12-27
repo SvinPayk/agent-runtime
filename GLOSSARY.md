@@ -29,16 +29,20 @@ _Avoid_: шаг, модуль, фаза
 ### Конфигурация агента
 
 **Agent Profile**:
-Декларативное описание агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: имя и описание (`name`, опционально `description`), ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией.
-_Avoid_: конфиг агента в коде, манифест агента
+Декларативное описание исполнения агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели; поля `name`/`description` могут присутствовать для читаемости, но на Agent Card больше не влияют. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией; A2A-полей (Agent Card, A2A AgentSkill, URL/version/capabilities) в профиле нет.
+_Avoid_: конфиг агента в коде, манифест агента, источник Agent Card
+
+**Agent Registry**:
+Реестр записей агентов в Nacos 3.3.1 (Console/Admin/Client API `/v3/.../ai/agents`), где для каждого `AGENT_ID` публикуется версионируемая запись с метаданными (`displayName`, `description`, `iconUrl`, `provider`, `tags`) и call interface `a2a` с `nativeDescriptor`. Единственный источник описательных полей и **A2A AgentSkill** для Agent Card; AgentSpecs Registry в MVP не используется, Agent Profile в Config Center остаётся источником Prompt/Skills/`output_schema`/Tool/модели.
+_Avoid_: AgentSpecs, хранение карточки в Agent Profile
 
 **Agent Card**:
-JSON-дескриптор A2A 1.0 по well-known пути `/.well-known/agent-card.json`, который каждый контейнер агента отдаёт только во внутренней Docker-сети: `name`/`description` из Agent Profile, `supportedInterfaces` с JSON-RPC и `protocolVersion` 1.0, capability-флаги (`streaming=false`, `push_notifications=false`), режимы ввода/вывода и список `A2A AgentSkill`. Содержит внутренний URL JSON-RPC endpoint (порт `A2A_PORT`, не публикуется на хост).
-_Avoid_: манифест в git, карточка на публичном порту
+JSON-дескриптор A2A 1.0 по well-known пути `/.well-known/agent-card.json`, который каждый контейнер агента отдаёт только во внутренней Docker-сети и читает заново из Nacos Agent Registry на каждый запрос (без кеша и без снимка в Run): `name`/`description`/`iconUrl`/`provider` и `documentationUrl` согласуются из метаданных записи и `nativeDescriptor`, `A2A AgentSkill` берутся из `nativeDescriptor.skills`. Транспортно-протокольные поля всегда задаёт рантайм: `supportedInterfaces` с JSON-RPC и `protocolVersion` 1.0 (внутренний URL из `A2A_PUBLIC_URL`/`A2A_PORT`), `capabilities` (`streaming=false`, `push_notifications=false`), `version` рантайма, `defaultInputModes=["text/plain"]`, `defaultOutputModes=["application/json"]` и режимы ввода/вывода каждого A2A AgentSkill; значения этих полей в Nacos перезаписываются. Ошибки: `503`/`agent_card_not_found` (нет записи/отключена/offline/нет a2a-интерфейса), `503`/`agent_card_invalid` (невалидный или неполный `nativeDescriptor`, включая пустые `skills`), `503`/`nacos_unavailable` (Nacos недоступен); ошибки карточки не влияют на Runs и `/ready`. Порт `A2A_PORT` не публикуется на хост.
+_Avoid_: манифест в git, карточка на публичном порту, fallback на Agent Profile, кеш или снимок карточки в Run
 
 **A2A AgentSkill**:
-Возможность агента, объявленная в Agent Card (поля `id`, `name`, `description`, `tags` и т.п.). Это не наш **Skill** из Nacos Skill Registry: Skill — переиспользуемый пакет инструкций, а A2A AgentSkill — протокольный дескриптор возможности для обнаружения другими A2A-клиентами. В MVP карточка синтезирует A2A AgentSkill из идентичности/описания Agent Profile и не смешивает её с инструкционными Skills.
-_Avoid_: Skill из Nacos как A2A AgentSkill, смешение терминов
+Возможность агента, объявленная в Agent Card (поля `id`, `name`, `description`, `tags`, `examples`; режимы ввода/вывода всегда выставляет рантайм). Источник — список `skills` в `nativeDescriptor` опубликованной записи Nacos Agent Registry. Это не наш **Skill** из Nacos Skill Registry и не синтезированная из Agent Profile возможность: Skill — переиспользуемый пакет инструкций для Prompt Run, а A2A AgentSkill — протокольный дескриптор возможности для обнаружения другими A2A-клиентами.
+_Avoid_: Skill из Nacos как A2A AgentSkill, синтез A2A AgentSkill из Agent Profile, смешение терминов
 
 **Coordinator Agent**:
 Agent Profile/контейнер, которому рантайм даёт служебный Tool `delegate_to_agent(agent_id, task)` для вызова других агентов по A2A-клиенту; прямой доступ к чужим MCP-инструментам у него отсутствует, а Policy/Audit/HITL дочернего агента применяются как для обычного Run (реализация делегирования — S2.5b-7).
