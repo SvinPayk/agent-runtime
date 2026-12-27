@@ -157,6 +157,47 @@ def _coordination_request(body: JsonObject) -> tuple[str, str, bool] | None:
     return None
 
 
+def _tool_messages_text(body: JsonObject) -> list[str]:
+    """Return the textual content of every tool-result message in the conversation."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    texts: list[str] = []
+    for item in cast(list[object], messages):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, dict):
+            texts.append(json.dumps(content, ensure_ascii=False))
+        else:
+            texts.append(_message_text(message))
+    return texts
+
+
+_S4_WRITE_PATTERN = re.compile(r"S4_WRITE(?::(?P<token>[A-Za-z0-9_-]+))?")
+
+
+def _s4_write_request(body: JsonObject) -> str | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for item in cast(list[object], messages):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "user":
+            continue
+        match = _S4_WRITE_PATTERN.search(_message_text(message))
+        if match is not None:
+            return match.group("token") or "default"
+    return None
+
+
 def _last_tool_result(body: JsonObject) -> JsonObject | None:
     messages = body.get("messages")
     if not isinstance(messages, list):
@@ -324,6 +365,52 @@ def scripted_completion(body: JsonObject) -> JsonObject:
                 [("call_final", "final_result", INVALID_FINAL_ARGS)], model
             )
         return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    s4_token = _s4_write_request(body)
+    if s4_token is not None:
+        entity_name = f"S4Entity-{s4_token}"
+        create_args: JsonObject = {
+            "entities": [
+                {
+                    "name": entity_name,
+                    "entityType": "note",
+                    "observations": [f"S4 observation {s4_token}"],
+                }
+            ]
+        }
+        denied = any("Отклонено человеком" in text for text in _tool_messages_text(body))
+        if denied:
+            refusal: JsonObject = {
+                "summary": f"Запись отклонена человеком; сущность {entity_name} не сохранена.",
+                "entities": [entity_name],
+                "observations": [f"Запись {entity_name} отклонена человеком и не сохранена."],
+                "sources": [
+                    {
+                        "file": "/data/books.md",
+                        "quote": "Dune by Frank Herbert is a landmark of science fiction.",
+                    }
+                ],
+            }
+            return _completion_with_tool_calls(
+                [("call_s4_final_refused", "final_result", refusal)], model
+            )
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [("call_s4_create", "create_entities", create_args)], model
+            )
+        approved_report: JsonObject = {
+            "summary": f"Сущность {entity_name} одобрена и сохранена в графе знаний.",
+            "entities": [entity_name],
+            "observations": [f"S4 observation {s4_token}"],
+            "sources": [
+                {
+                    "file": "/data/books.md",
+                    "quote": "Dune by Frank Herbert is a landmark of science fiction.",
+                }
+            ],
+        }
+        return _completion_with_tool_calls(
+            [("call_s4_final", "final_result", approved_report)], model
+        )
     if _conversation_contains(body, "S2_WRITE_APPROVAL"):
         if turns == 0:
             return _completion_with_tool_calls(

@@ -143,7 +143,13 @@ def build_runtime(resolved: Settings) -> Runtime:
     clock = SystemClock()
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
-    hitl_service = HitlService(hitl_repository, clock, ids)
+    hitl_service = HitlService(
+        hitl_repository,
+        clock,
+        ids,
+        audit=audit_service,
+        runs=repository,
+    )
     ledger_service = LedgerService(
         repository=ledger_repository,
         audit=audit_service,
@@ -236,6 +242,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         config_source=nacos_source,
         agent_id=default_agent_id,
         poll_interval_s=resolved.worker_poll_interval_s,
+        hitl=hitl_service,
     )
     database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)
     nacos_probe = NacosReadinessProbe(nacos_source)

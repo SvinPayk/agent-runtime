@@ -15,6 +15,8 @@ class AuditEventType(StrEnum):
     POLICY_DENIED = "policy.denied"
     POLICY_APPROVAL_REQUIRED = "policy.approval_required"
     HITL_REQUESTED = "hitl.requested"
+    HITL_RESOLVED = "hitl.resolved"
+    HITL_EXPIRED = "hitl.expired"
     TOOL_CALLED = "tool.called"
     LEDGER_CLAIMED = "ledger.claimed"
     LEDGER_COMPLETED = "ledger.completed"

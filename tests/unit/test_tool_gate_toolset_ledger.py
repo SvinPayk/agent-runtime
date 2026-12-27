@@ -32,7 +32,13 @@ from tests.support.llm_stub import MINIMAL_ARGS
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import LedgerService
-from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
+from agent_runtime.application.ports import (
+    AgentOutcome,
+    AgentPausedOutcome,
+    AgentResume,
+    AgentTask,
+    DeferredDecision,
+)
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
@@ -43,7 +49,13 @@ from agent_runtime.domain.ledger import (
     VerificationOutcome,
     VerificationResult,
 )
-from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId, RunStatus
+from agent_runtime.domain.runs import (
+    IdempotencyKey,
+    JsonValue,
+    RunBudget,
+    RunId,
+    RunStatus,
+)
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
@@ -232,20 +244,31 @@ class AdapterHarness:
             toolset_factory=toolset_factory,
         )
 
+    def _task(self, *, mcp_servers: tuple[str, ...] = ("memory",)) -> AgentTask:
+        return AgentTask(
+            run_id=RUN_ID,
+            idempotency_key=IdempotencyKey(TASK_ID),
+            input="adapter task",
+            budget=RunBudget(),
+            agent_id=AgentId("default"),
+            instructions="ADAPTER_INSTRUCTIONS",
+            output_schema=MINIMAL_OUTPUT_SCHEMA,
+            model=ModelConfig(name="deepseek-flash"),
+            tool_selection=ToolSelection(servers=frozenset(mcp_servers)),
+            required_servers=mcp_servers,
+        )
+
     async def run(self, *, mcp_servers: tuple[str, ...] = ("memory",)) -> object:
-        return await self.runner.run(
-            AgentTask(
-                run_id=RUN_ID,
-                idempotency_key=IdempotencyKey(TASK_ID),
-                input="adapter task",
-                budget=RunBudget(),
-                agent_id=AgentId("default"),
-                instructions="ADAPTER_INSTRUCTIONS",
-                output_schema=MINIMAL_OUTPUT_SCHEMA,
-                model=ModelConfig(name="deepseek-flash"),
-                tool_selection=ToolSelection(servers=frozenset(mcp_servers)),
-                required_servers=mcp_servers,
-            )
+        return await self.runner.run(self._task(mcp_servers=mcp_servers))
+
+    async def resume(
+        self,
+        conversation: JsonValue,
+        decisions: tuple[DeferredDecision, ...],
+    ) -> object:
+        return await self.runner.resume(
+            self._task(),
+            AgentResume(conversation=conversation, message_history=[], decisions=decisions),
         )
 
 
@@ -334,6 +357,98 @@ async def test_unapproved_write_still_pauses_before_ledger_claim() -> None:
         AuditEventType.HITL_REQUESTED,
     ]
     assert cast(dict[str, object], result.approvals[0].args) == {"name": "Dune"}
+
+
+async def test_resume_approved_approval_tool_claims_ledger_completes_and_calls_once() -> None:
+    script = ScriptedModel([[("call_approval", "approval_tool", {"name": "Dune"})]])
+    harness = AdapterHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+    assert harness.calls == []
+    assert harness.ledger_repository.entries == {}
+
+    result = await harness.resume(
+        paused.conversation,
+        (DeferredDecision(tool_call_id="call_approval", approved=True),),
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert harness.calls == [("approval_tool", {"name": "Dune"})]
+    rows = list(harness.ledger_repository.entries.values())
+    assert len(rows) == 1
+    assert rows[0].status is LedgerStatus.COMPLETED
+    assert rows[0].attempt == 1
+    assert rows[0].result == "approved write Dune"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_COMPLETED,
+        AuditEventType.TOOL_CALLED,
+    ]
+    last_returns = script.tool_returns[-1]
+    assert [part.tool_name for part in last_returns] == ["approval_tool"]
+    assert last_returns[0].content == "approved write Dune"
+
+
+async def test_resume_rejected_approval_tool_never_calls_mcp_or_ledger() -> None:
+    script = ScriptedModel([[("call_approval", "approval_tool", {"name": "Dune"})]])
+    harness = AdapterHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+
+    result = await harness.resume(
+        paused.conversation,
+        (
+            DeferredDecision(
+                tool_call_id="call_approval",
+                approved=False,
+                comment="не сохранять",
+            ),
+        ),
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert harness.calls == []
+    assert harness.ledger_repository.entries == {}
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+    ]
+    denied_content = script.tool_returns[-1][0].content
+    assert isinstance(denied_content, str)
+    assert "Отклонено человеком" in denied_content
+    assert "не сохранять" in denied_content
+
+
+async def test_repeated_resume_replays_ledger_without_second_mcp_call() -> None:
+    script = ScriptedModel([[("call_approval", "approval_tool", {"name": "Dune"})]])
+    harness = AdapterHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+    decision = (DeferredDecision(tool_call_id="call_approval", approved=True),)
+
+    first = await harness.resume(paused.conversation, decision)
+    second = await harness.resume(paused.conversation, decision)
+
+    assert isinstance(first, AgentOutcome)
+    assert isinstance(second, AgentOutcome)
+    assert first.output == second.output
+    assert harness.calls == [("approval_tool", {"name": "Dune"})]
+    rows = list(harness.ledger_repository.entries.values())
+    assert len(rows) == 1
+    assert rows[0].status is LedgerStatus.COMPLETED
+    assert rows[0].attempt == 1
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.POLICY_APPROVAL_REQUIRED,
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_COMPLETED,
+        AuditEventType.TOOL_CALLED,
+        AuditEventType.LEDGER_REPLAYED,
+    ]
 
 
 async def test_ambiguous_invoke_exception_pauses_run_with_verification_hitl() -> None:

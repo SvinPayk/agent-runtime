@@ -4,12 +4,16 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import cast
 
+from pydantic import StrictBool
 from pydantic_ai import (
     Agent,
+    Conversation,
     ConversationTypeAdapter,
     DeferredToolRequests,
+    DeferredToolResults,
     ModelSettings,
     StructuredDict,
+    ToolDenied,
     UsageLimits,
 )
 from pydantic_ai.exceptions import (
@@ -21,10 +25,12 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
+    UserError,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.tools import DeferredToolApprovalResult
 from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.application.delegation import DelegationHitlMarker, DelegationService
@@ -37,6 +43,7 @@ from agent_runtime.application.ports import (
     AgentOutcome,
     AgentPausedOutcome,
     AgentResult,
+    AgentResume,
     AgentTask,
     DeferredApproval,
 )
@@ -180,8 +187,7 @@ class PydanticAIAgentRunner:
             toolsets.append(build_runtime_toolset(gate=gate, delegation=self._delegation))
         return toolsets
 
-    async def run(self, task: AgentTask) -> AgentResult:
-        """Execute one Run with its snapshotted instructions/schema/model/Tools."""
+    def _build_agent(self, task: AgentTask) -> tuple[Agent[AgentRunDeps, object], ToolGate]:
         model = self._model_factory(task.model)
         if model is None:
             raise AgentExecutionError(
@@ -208,15 +214,88 @@ class PydanticAIAgentRunner:
             deps_type=AgentRunDeps,
             model_settings=model_settings,
         )
+        return agent, gate
+
+    async def run(self, task: AgentTask) -> AgentResult:
+        """Execute one Run with its snapshotted instructions/schema/model/Tools."""
+        return await self._execute(
+            task, conversation=None, deferred_tool_results=None, resuming=False
+        )
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        """Resume a paused Run from its stored Conversation and human approval decisions."""
+        if resume.conversation is None:
+            raise AgentExecutionError(
+                "resume_state_missing", "Run has no stored conversation to resume"
+            )
+        try:
+            conversation = ConversationTypeAdapter.validate_python(resume.conversation)
+        except ValueError as exc:
+            raise AgentExecutionError(
+                "resume_state_invalid", "Stored conversation cannot be resumed"
+            ) from exc
+        deferred = conversation.deferred_tool_requests
+        if deferred is None or not deferred.approvals:
+            raise AgentExecutionError(
+                "resume_state_invalid",
+                "Stored conversation has no pending deferred approvals",
+            )
+        decisions_by_id = {decision.tool_call_id: decision for decision in resume.decisions}
+        approval_results: dict[str, DeferredToolApprovalResult | StrictBool] = {}
+        answered_by: dict[str, str] = {}
+        for call in deferred.approvals:
+            decision = decisions_by_id.get(call.tool_call_id)
+            if decision is None:
+                raise AgentExecutionError(
+                    "resume_state_invalid",
+                    "Missing human decision for a deferred approval",
+                )
+            if decision.approved:
+                approval_results[call.tool_call_id] = True
+            else:
+                approval_results[call.tool_call_id] = ToolDenied(
+                    message=_denial_message(decision.comment)
+                )
+            if decision.decided_by:
+                answered_by[call.tool_call_id] = decision.decided_by
+        results = DeferredToolResults(approvals=approval_results, answered_by=answered_by)
+        return await self._execute(
+            task,
+            conversation=conversation,
+            deferred_tool_results=results,
+            resuming=True,
+        )
+
+    async def _execute(
+        self,
+        task: AgentTask,
+        *,
+        conversation: Conversation | None,
+        deferred_tool_results: DeferredToolResults | None,
+        resuming: bool,
+    ) -> AgentResult:
+        agent, gate = self._build_agent(task)
         task_id = str(task.idempotency_key)
+        deps = AgentRunDeps(run_id=task.run_id, task_id=task_id)
+        usage_limits = UsageLimits(request_limit=task.budget.max_steps)
+        metadata = {"run_id": str(task.run_id), "task_id": task_id}
         try:
             async with agent:
-                result = await agent.run(
-                    task.input,
-                    deps=AgentRunDeps(run_id=task.run_id, task_id=task_id),
-                    usage_limits=UsageLimits(request_limit=task.budget.max_steps),
-                    metadata={"run_id": str(task.run_id), "task_id": task_id},
-                )
+                if conversation is not None:
+                    result = await agent.run(
+                        conversation=conversation,
+                        deferred_tool_results=deferred_tool_results,
+                        deps=deps,
+                        usage_limits=usage_limits,
+                        metadata=metadata,
+                    )
+                else:
+                    result = await agent.run(
+                        task.input,
+                        deps=deps,
+                        usage_limits=usage_limits,
+                        metadata=metadata,
+                    )
         except AgentExecutionError:
             raise
         except DelegationHitlPendingError as exc:
@@ -260,6 +339,15 @@ class PydanticAIAgentRunner:
         except AgentRunError as exc:
             raise _execution_error(
                 "agent_error", f"Agent run failed: {type(exc).__name__}", exc
+            ) from exc
+        except UserError as exc:
+            if resuming:
+                raise AgentExecutionError(
+                    "resume_state_invalid",
+                    "Stored conversation cannot be resumed with the provided decisions",
+                ) from exc
+            raise AgentExecutionError(
+                "agent_error", f"Agent run failed: {type(exc).__name__}"
             ) from exc
         except RuntimeError as exc:
             if _is_mcp_connection_failure(exc):
@@ -306,13 +394,13 @@ class PydanticAIAgentRunner:
                         args=to_json_value(args_dict),
                     )
                 )
-            conversation = json_value_from_bytes(
+            conversation_json = json_value_from_bytes(
                 ConversationTypeAdapter.dump_json(result.conversation)
             )
             return AgentPausedOutcome(
                 approvals=tuple(approvals),
                 message_history=message_history,
-                conversation=conversation,
+                conversation=conversation_json,
                 usage=usage,
             )
         output_json = to_json_value(output)
@@ -327,3 +415,13 @@ class PydanticAIAgentRunner:
             message_history=message_history,
             usage=usage,
         )
+
+
+def _denial_message(comment: str | None) -> str:
+    base = "Отклонено человеком"
+    if comment is None:
+        return base
+    cleaned = " ".join(comment.replace("\x00", "").split())
+    if not cleaned:
+        return base
+    return f"{base}: {cleaned[:1000]}"

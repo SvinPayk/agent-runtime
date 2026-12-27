@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -18,7 +18,7 @@ from agent_runtime.domain.hitl import (
     HitlRequestId,
     HitlStatus,
 )
-from agent_runtime.domain.json import sanitize_json_object
+from agent_runtime.domain.json import sanitize_json_object, sanitize_json_value
 from agent_runtime.domain.runs import JsonValue, RunId
 from agent_runtime.infrastructure.json_codec import as_json_value
 from agent_runtime.infrastructure.postgres_tables import hitl_requests_table
@@ -136,6 +136,13 @@ class PostgresHitlRepository:
                 )
             return _row_to_hitl(existing), False
 
+    async def get(self, hitl_id: HitlRequestId) -> HitlRequest | None:
+        """Fetch one HITL request by id, or None when absent."""
+        stmt = select(hitl_requests_table).where(hitl_requests_table.c.id == UUID(str(hitl_id)))
+        async with self._engine.connect() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_hitl(row)
+
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         """Return HITL requests with the given status, oldest first."""
         stmt = (
@@ -146,3 +153,82 @@ class PostgresHitlRepository:
         async with self._engine.connect() as connection:
             rows = (await connection.execute(stmt)).mappings().all()
         return [_row_to_hitl(row) for row in rows]
+
+    async def list_by_run(self, run_id: RunId) -> list[HitlRequest]:
+        """Return every HITL request of a Run, oldest first."""
+        stmt = (
+            select(hitl_requests_table)
+            .where(hitl_requests_table.c.run_id == UUID(str(run_id)))
+            .order_by(hitl_requests_table.c.created_at.asc(), hitl_requests_table.c.id.asc())
+        )
+        async with self._engine.connect() as connection:
+            rows = (await connection.execute(stmt)).mappings().all()
+        return [_row_to_hitl(row) for row in rows]
+
+    async def resolve_if_pending(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+    ) -> HitlRequest | None:
+        """Atomically resolve one pending, non-expired HITL request."""
+        stmt = (
+            update(hitl_requests_table)
+            .where(
+                hitl_requests_table.c.id == UUID(str(hitl_id)),
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+                or_(
+                    hitl_requests_table.c.expires_at.is_(None),
+                    hitl_requests_table.c.expires_at > now,
+                ),
+            )
+            .values(
+                status=HitlStatus.RESOLVED.value,
+                response=sanitize_json_value(response),
+                decided_by=decided_by,
+                resolved_at=resolved_at,
+            )
+            .returning(hitl_requests_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_hitl(row)
+
+    async def expire_if_pending(
+        self, hitl_id: HitlRequestId, *, now: datetime
+    ) -> HitlRequest | None:
+        """Atomically expire one pending HITL request whose TTL elapsed."""
+        stmt = (
+            update(hitl_requests_table)
+            .where(
+                hitl_requests_table.c.id == UUID(str(hitl_id)),
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+                hitl_requests_table.c.expires_at.is_not(None),
+                hitl_requests_table.c.expires_at <= now,
+            )
+            .values(status=HitlStatus.EXPIRED.value, resolved_at=now)
+            .returning(hitl_requests_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_hitl(row)
+
+    async def expire_due(self, *, now: datetime) -> list[HitlRequest]:
+        """Atomically expire every pending HITL request whose TTL elapsed."""
+        stmt = (
+            update(hitl_requests_table)
+            .where(
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+                hitl_requests_table.c.expires_at.is_not(None),
+                hitl_requests_table.c.expires_at <= now,
+            )
+            .values(status=HitlStatus.EXPIRED.value, resolved_at=now)
+            .returning(hitl_requests_table)
+        )
+        async with self._engine.begin() as connection:
+            rows = (await connection.execute(stmt)).mappings().all()
+        expired = [_row_to_hitl(row) for row in rows]
+        return sorted(expired, key=lambda request: (request.created_at, request.id))

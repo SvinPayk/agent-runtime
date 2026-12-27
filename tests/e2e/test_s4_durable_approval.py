@@ -1,0 +1,585 @@
+"""S4 Durable Approval e2e against the running s4 compose stack and a scripted LLM stub.
+
+Prerequisites (see README):
+  - the s4 compose stack is up with the production tool registry, real mcp-filesystem and
+    real mcp-memory, and a scripted LLM stub at LLM_BASE_URL (host.docker.internal:18089):
+      LLM_BASE_URL=http://host.docker.internal:18089
+      LLM_API_KEY=stub-key
+      MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp
+      TOOLS_CONFIG_PATH=config/tools.yaml
+    docker compose --profile s4 up -d --build --wait
+  - the test starts the scripted LLM stub in-process; the container reaches it through
+    host.docker.internal.
+The test talks to the public HTTP API/CLI, the stub and data-level checks (memory.jsonl in
+the named volume, psql as the restricted application role). The restart scenario really runs
+`docker kill` against the agent-runtime container followed by `docker compose up -d --wait`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+from uuid import uuid4
+
+import httpx
+import pytest
+from tests.support.e2e import BASE_URL, psql_as_app, submit_run
+from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, assert_valid_output
+from tests.support.llm_stub import RunningStub, start_stub
+
+pytestmark = pytest.mark.e2e
+
+STUB_PORT = int(os.environ.get("LLM_STUB_PORT", "18089"))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXPOSED_MEMORY_WRITE_TYPES = {"create_entities", "add_observations"}
+
+
+@pytest.fixture(scope="module")
+def stub() -> Iterator[RunningStub]:
+    running = start_stub(host="0.0.0.0", port=STUB_PORT)
+    try:
+        yield running
+    finally:
+        running.stop()
+
+
+@pytest.fixture(autouse=True)
+def _reset_stub(stub: RunningStub) -> None:
+    stub.state.reset()
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(base_url=BASE_URL, timeout=20.0)
+
+
+def _wait_for_status(
+    client: httpx.Client, run_id: str, expected: set[str], timeout_s: float = 60.0
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last: dict[str, object] = {}
+    while time.monotonic() < deadline:
+        response = client.get(f"/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        body = cast(dict[str, object], response.json())
+        last = body
+        if str(body["status"]) in expected:
+            return body
+        time.sleep(0.2)
+    raise AssertionError(f"Run {run_id} did not reach {expected} in {timeout_s}s; last: {last}")
+
+
+def _wait_for_ready(timeout_s: float = 90.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last: object = None
+    while time.monotonic() < deadline:
+        try:
+            with _client() as client:
+                response = client.get("/ready")
+            last = (response.status_code, response.text)
+            if response.status_code == 200:
+                return
+        except httpx.HTTPError as exc:
+            last = str(exc)
+        time.sleep(0.5)
+    raise AssertionError(f"Agent Runtime did not become ready in {timeout_s}s; last: {last}")
+
+
+def _submit(client: httpx.Client, task: str) -> tuple[str, str]:
+    key = f"e2e-s4-{uuid4().hex}"
+    response = submit_run(client, task=task, idempotency_key=key, agent_id="default")
+    assert response.status_code == 202, response.text
+    body = cast(dict[str, object], response.json())
+    return str(body["run_id"]), key
+
+
+def _hitl_queue(client: httpx.Client, status: str) -> list[dict[str, object]]:
+    response = client.get("/hitl", params={"status": status})
+    assert response.status_code == 200, response.text
+    return [cast(dict[str, object], item) for item in response.json()]
+
+
+def _hitl_for_run(
+    client: httpx.Client, run_id: str, status: str = "pending"
+) -> list[dict[str, object]]:
+    return [item for item in _hitl_queue(client, status) if item["run_id"] == run_id]
+
+
+def _audit(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
+    response = client.get(f"/runs/{run_id}/audit")
+    assert response.status_code == 200, response.text
+    return [cast(dict[str, object], item) for item in response.json()]
+
+
+def _compose(*args: str, timeout: int = 240) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", "compose", "--profile", "s4", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _compose_exec(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return _compose("exec", "-T", *args, timeout=timeout)
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "AGENT_RUNTIME_URL": BASE_URL, "PYDANTIC_AI_NO_BANNER": "1"}
+    return subprocess.run(
+        [sys.executable, "-m", "agent_runtime.cli", *args],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def _psql(sql: str) -> subprocess.CompletedProcess[str]:
+    return psql_as_app(sql, profile="s4")
+
+
+def _hitl_rows(run_id: str) -> list[dict[str, object]]:
+    result = _psql(
+        "SELECT row_to_json(t)::text FROM hitl_requests t "
+        f"WHERE run_id = '{run_id}' ORDER BY created_at"
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    rows: list[dict[str, object]] = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped:
+            parsed: object = json.loads(stripped)
+            assert isinstance(parsed, dict), parsed
+            rows.append(cast(dict[str, object], parsed))
+    return rows
+
+
+def _ledger_rows(task_id: str) -> list[dict[str, object]]:
+    result = _psql(
+        "SELECT row_to_json(t)::text FROM tool_ledger t "
+        f"WHERE task_id = '{task_id}' ORDER BY claimed_at"
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    rows: list[dict[str, object]] = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped:
+            parsed: object = json.loads(stripped)
+            assert isinstance(parsed, dict), parsed
+            rows.append(cast(dict[str, object], parsed))
+    return rows
+
+
+def _memory_lines() -> list[str]:
+    result = _compose_exec(
+        "mcp-memory",
+        "sh",
+        "-c",
+        "if [ -f /data/memory.jsonl ]; then cat /data/memory.jsonl; fi",
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _memory_records_for(entity_name: str) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for line in _memory_lines():
+        if entity_name not in line:
+            continue
+        parsed: object = json.loads(line)
+        assert isinstance(parsed, dict), parsed
+        records.append(cast(dict[str, object], parsed))
+    return records
+
+
+def _assert_valid_notes(run: dict[str, object]) -> dict[str, object]:
+    output = cast(dict[str, object], run["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
+    return output
+
+
+def _tool_texts(request_body: dict[str, object]) -> list[str]:
+    messages = request_body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    texts: list[str] = []
+    for item in cast(list[object], messages):
+        if not isinstance(item, dict):
+            continue
+        message = cast(dict[str, object], item)
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        texts.append(
+            content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        )
+    return texts
+
+
+def _event_types(events: list[dict[str, object]]) -> list[str]:
+    return [str(event["event_type"]) for event in events]
+
+
+def test_s4_stack_is_ready_with_both_mcp_servers() -> None:
+    with _client() as client:
+        response = client.get("/ready")
+    assert response.status_code == 200, response.text
+    body = cast(dict[str, object], response.json())
+    assert body["status"] == "ready"
+    checks = cast(dict[str, object], body["checks"])
+    assert checks["database"] == "ok"
+    assert checks["mcp_filesystem"] == "ok"
+    assert checks["mcp_memory"] == "ok"
+    assert checks["nacos"] == "ok"
+
+
+def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledger(
+    stub: RunningStub,
+) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        waiting = _wait_for_status(client, run_id, {"waiting_hitl"})
+        assert waiting["status"] == "waiting_hitl"
+        assert waiting["output"] is None
+        assert waiting["error"] is None
+        assert waiting["finished_at"] is None
+
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        item = pending[0]
+        hitl_id = str(item["id"])
+        assert item["kind"] == "approval"
+        assert item["status"] == "pending"
+        assert item["tool_name"] in EXPOSED_MEMORY_WRITE_TYPES
+        assert item["tool_call_id"] == "call_s4_create"
+        assert item["response"] is None
+        assert item["decided_by"] is None
+        payload = cast(dict[str, object], item["payload"])
+        assert payload == {
+            "args": {
+                "entities": [
+                    {
+                        "name": entity_name,
+                        "entityType": "note",
+                        "observations": [f"S4 observation {token}"],
+                    }
+                ]
+            }
+        }
+        created_at = datetime.fromisoformat(str(item["created_at"]))
+        expires_at = datetime.fromisoformat(str(item["expires_at"]))
+        assert expires_at - created_at == timedelta(hours=24)
+        events_before_restart = _audit(client, run_id)
+
+    assert _memory_records_for(entity_name) == []
+    assert _ledger_rows(key) == []
+    requests_before_restart = stub.state.snapshot()
+    assert len(requests_before_restart) == 1
+    assert _event_types(events_before_restart) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+    ]
+
+    listed = _compose("ps", "-q", "agent-runtime")
+    assert listed.returncode == 0, listed.stderr
+    container_id = listed.stdout.strip()
+    assert container_id, "agent-runtime container is not running"
+    started_before = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_id],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert started_before.returncode == 0, started_before.stderr
+    killed = subprocess.run(
+        ["docker", "kill", container_id],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert killed.returncode == 0, killed.stderr
+    up = _compose("up", "-d", "--wait", timeout=240)
+    assert up.returncode == 0, f"{up.stdout}\n{up.stderr}"
+    _wait_for_ready()
+    listed_after = _compose("ps", "-q", "agent-runtime")
+    assert listed_after.returncode == 0, listed_after.stderr
+    container_after = listed_after.stdout.strip()
+    started_after = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_after],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert started_after.returncode == 0, started_after.stderr
+    assert started_after.stdout.strip() != started_before.stdout.strip()
+
+    with _client() as client:
+        pending_after = _hitl_for_run(client, run_id)
+        assert [entry["id"] for entry in pending_after] == [hitl_id]
+        assert pending_after[0]["status"] == "pending"
+        assert _audit(client, run_id) == events_before_restart
+    assert len(_hitl_rows(run_id)) == 1
+    assert len(stub.state.snapshot()) == 1, "restart while waiting must not call the LLM"
+
+    approve_cli = _run_cli("approve", hitl_id)
+    assert approve_cli.returncode == 0, approve_cli.stderr
+    resolved_body = cast(dict[str, object], json.loads(approve_cli.stdout))
+    assert resolved_body["id"] == hitl_id
+    assert resolved_body["status"] == "resolved"
+    assert resolved_body["response"] == {"approved": True, "comment": None}
+    assert resolved_body["decided_by"] == "user"
+
+    with _client() as client:
+        completed = _wait_for_status(client, run_id, {"completed", "failed"})
+        events = _audit(client, run_id)
+        resolved_queue = _hitl_queue(client, "resolved")
+        pending_queue = _hitl_queue(client, "pending")
+        repeat = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+
+    assert completed["status"] == "completed", completed
+    assert completed["error"] is None
+    output = _assert_valid_notes(completed)
+    assert entity_name in cast(list[object], output["entities"])
+    memory_records = _memory_records_for(entity_name)
+    assert len(memory_records) == 1
+    assert memory_records[0]["type"] == "entity"
+    assert memory_records[0]["name"] == entity_name
+    assert memory_records[0]["entityType"] == "note"
+    assert memory_records[0]["observations"] == [f"S4 observation {token}"]
+    ledger_rows = _ledger_rows(key)
+    assert len(ledger_rows) == 1
+    ledger = ledger_rows[0]
+    assert ledger["status"] == "completed"
+    assert ledger["tool_name"] == "create_entities"
+    assert ledger["attempt"] == 1
+    assert ledger["result"] is not None
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.resolved",
+        "ledger.claimed",
+        "ledger.completed",
+        "tool.called",
+    ]
+    resolved_event = next(event for event in events if event["event_type"] == "hitl.resolved")
+    resolved_payload = cast(dict[str, object], resolved_event["payload"])
+    assert resolved_payload["decision"] == "approved"
+    assert resolved_payload["tool_name"] == "create_entities"
+    assert token not in json.dumps(resolved_payload, ensure_ascii=False)
+    assert any(entry["id"] == hitl_id for entry in resolved_queue)
+    assert all(entry["id"] != hitl_id for entry in pending_queue)
+    resolved_item = next(entry for entry in resolved_queue if entry["id"] == hitl_id)
+    assert resolved_item["response"] == {"approved": True, "comment": None}
+    assert resolved_item["decided_by"] == "user"
+    assert isinstance(resolved_item["resolved_at"], str)
+    assert repeat.status_code == 409
+    repeat_cli = _run_cli("approve", hitl_id)
+    assert repeat_cli.returncode == 1
+
+    requests = stub.state.snapshot()
+    assert len(requests) == 2
+    assert any("create_entities" in json.dumps(request) for request in requests[1:])
+    assert _tool_texts(requests[1]), "resumed model request must contain the tool result"
+    assert len(_hitl_rows(run_id)) == 1
+
+
+def test_rejected_approval_never_calls_mcp_and_completes_with_refusal_report(
+    stub: RunningStub,
+) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        _wait_for_status(client, run_id, {"waiting_hitl"})
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        hitl_id = str(pending[0]["id"])
+        assert _hitl_rows(run_id)[0]["status"] == "pending"
+
+    reject_cli = _run_cli("reject", hitl_id, "--comment", "не сохранять")
+    assert reject_cli.returncode == 0, reject_cli.stderr
+    rejected_body = cast(dict[str, object], json.loads(reject_cli.stdout))
+    assert rejected_body["status"] == "resolved"
+    assert rejected_body["response"] == {"approved": False, "comment": "не сохранять"}
+    assert rejected_body["decided_by"] == "user"
+
+    with _client() as client:
+        completed = _wait_for_status(client, run_id, {"completed", "failed"})
+        events = _audit(client, run_id)
+        repeat = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        repeat_again = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": False})
+
+    assert completed["status"] == "completed", completed
+    assert completed["error"] is None
+    output = _assert_valid_notes(completed)
+    assert "отклонена человеком" in str(output["summary"]).lower()
+    observations = cast(list[object], output["observations"])
+    assert any("отклонена человеком" in str(item).lower() for item in observations)
+    assert _memory_records_for(entity_name) == []
+    assert _ledger_rows(key) == []
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.resolved",
+    ]
+    resolved_event = next(event for event in events if event["event_type"] == "hitl.resolved")
+    assert cast(dict[str, object], resolved_event["payload"])["decision"] == "rejected"
+    assert repeat.status_code == 409
+    assert repeat_again.status_code == 409
+
+    requests = stub.state.snapshot()
+    assert len(requests) == 2
+    tool_texts = _tool_texts(requests[1])
+    assert tool_texts
+    assert any("Отклонено человеком" in text and "не сохранять" in text for text in tool_texts), (
+        tool_texts
+    )
+
+
+def test_approval_ttl_expiry_expires_hitl_fails_run_and_rejects_late_resolve(
+    stub: RunningStub,
+) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        _wait_for_status(client, run_id, {"waiting_hitl"})
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        hitl_id = str(pending[0]["id"])
+
+    expire = _psql(
+        f"UPDATE hitl_requests SET expires_at = now() - interval '1 minute' WHERE id = '{hitl_id}'"
+    )
+    assert expire.returncode == 0, f"{expire.stdout}\n{expire.stderr}"
+
+    with _client() as client:
+        failed = _wait_for_status(client, run_id, {"failed", "completed"}, timeout_s=30.0)
+        late_resolve = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        expired_queue = _hitl_queue(client, "expired")
+        pending_queue = _hitl_queue(client, "pending")
+        events = _audit(client, run_id)
+
+    assert failed["status"] == "failed", failed
+    failed_error = cast(dict[str, object], failed["error"])
+    assert failed_error["code"] == "hitl_expired"
+    assert failed["output"] is None
+    assert failed["finished_at"] is not None
+    assert late_resolve.status_code == 409
+    assert "expired" in str(late_resolve.json()["detail"])
+    assert any(entry["id"] == hitl_id for entry in expired_queue)
+    assert all(entry["id"] != hitl_id for entry in pending_queue)
+    stored = _hitl_rows(run_id)[0]
+    assert stored["status"] == "expired"
+    assert stored["response"] is None
+    assert _memory_records_for(entity_name) == []
+    assert _ledger_rows(key) == []
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.expired",
+    ]
+    expired_event = next(event for event in events if event["event_type"] == "hitl.expired")
+    assert expired_event["actor"] == "runtime"
+    assert len(stub.state.snapshot()) == 1
+
+
+def test_repeated_resume_replays_ledger_without_second_memory_record(
+    stub: RunningStub,
+) -> None:
+    token = uuid4().hex[:12]
+    entity_name = f"S4Entity-{token}"
+    task = f"S4_WRITE:{token}: save the entity to the knowledge graph"
+    with _client() as client:
+        run_id, key = _submit(client, task)
+        _wait_for_status(client, run_id, {"waiting_hitl"})
+        pending = _hitl_for_run(client, run_id)
+        assert len(pending) == 1
+        hitl_id = str(pending[0]["id"])
+        resolved = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True, "comment": "ok"})
+        assert resolved.status_code == 200, resolved.text
+        completed = _wait_for_status(client, run_id, {"completed", "failed"})
+        repeat = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+
+    assert completed["status"] == "completed", completed
+    assert completed["error"] is None
+    _assert_valid_notes(completed)
+    assert repeat.status_code == 409
+    assert len(_memory_records_for(entity_name)) == 1
+    ledger_rows = _ledger_rows(key)
+    assert len(ledger_rows) == 1
+    assert ledger_rows[0]["status"] == "completed"
+    assert ledger_rows[0]["attempt"] == 1
+    assert len(stub.state.snapshot()) == 2
+
+    # Simulate a redelivered Run returned to waiting_hitl after the write was already
+    # completed: the worker resumes the stored conversation again and Ledger replays.
+    reset = _psql(
+        f"UPDATE runs SET status = 'waiting_hitl', finished_at = NULL WHERE id = '{run_id}'"
+    )
+    assert reset.returncode == 0, f"{reset.stdout}\n{reset.stderr}"
+
+    with _client() as client:
+        completed_again = _wait_for_status(client, run_id, {"completed", "failed"})
+        events = _audit(client, run_id)
+
+    assert completed_again["status"] == "completed", completed_again
+    assert completed_again["error"] is None
+    _assert_valid_notes(completed_again)
+    assert len(_memory_records_for(entity_name)) == 1
+    ledger_rows_after = _ledger_rows(key)
+    assert len(ledger_rows_after) == 1
+    assert ledger_rows_after[0]["status"] == "completed"
+    assert ledger_rows_after[0]["attempt"] == 1
+    assert _event_types(events) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.resolved",
+        "ledger.claimed",
+        "ledger.completed",
+        "tool.called",
+        "ledger.replayed",
+    ]
+    replayed = next(event for event in events if event["event_type"] == "ledger.replayed")
+    assert replayed["tool_name"] == "create_entities"
+    assert len(stub.state.snapshot()) == 3
+
+
+def test_resolve_endpoint_validation_over_http() -> None:
+    with _client() as client:
+        unknown = client.post(
+            "/hitl/00000000-0000-4000-8000-999999999999/resolve",
+            json={"approved": True},
+        )
+        malformed = client.post("/hitl/not-a-uuid/resolve", json={"approved": True})
+        missing = client.post("/hitl/00000000-0000-4000-8000-999999999999/resolve", json={})
+        wrong_type = client.post(
+            "/hitl/00000000-0000-4000-8000-999999999999/resolve",
+            json={"approved": "yes"},
+        )
+    assert unknown.status_code == 404
+    assert malformed.status_code == 422
+    assert missing.status_code == 422
+    assert wrong_type.status_code == 422

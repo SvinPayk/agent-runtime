@@ -16,6 +16,7 @@ from agent_runtime.api.schemas import (
     HealthResponse,
     HitlRequestResponse,
     ReadinessResponse,
+    ResolveHitlRequest,
     RunResponse,
     SubmitRunRequest,
     SubmitRunResponse,
@@ -24,13 +25,17 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     AgentConfigurationError,
     ConfigurationUnavailableError,
+    HitlConflictError,
+    HitlExpiredError,
+    HitlNotFoundError,
+    HitlUnsupportedKindError,
     RunNotFoundError,
 )
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ReadinessProbe
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.agent_config import InvalidAgentIdError
-from agent_runtime.domain.hitl import HitlStatus
+from agent_runtime.domain.hitl import HitlRequestId, HitlStatus
 from agent_runtime.domain.runs import InvalidTaskError, RunId
 
 type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
@@ -149,5 +154,33 @@ def build_app(
         """Return the operator queue of HITL requests with the requested status."""
         requests = await hitl_service.list_by_status(status)
         return [HitlRequestResponse.from_request(request) for request in requests]
+
+    @app.post(
+        "/hitl/{hitl_id}/resolve",
+        response_model=HitlRequestResponse,
+        responses={
+            404: {"description": "HITL request not found"},
+            409: {"description": "HITL request already resolved or expired"},
+            422: {"description": "Invalid HITL resolution or unsupported request kind"},
+        },
+        tags=["hitl"],
+    )
+    async def resolve_hitl(hitl_id: UUID, payload: ResolveHitlRequest) -> HitlRequestResponse:
+        """Record a one-time approval or rejection for a pending HITL request."""
+        try:
+            request = await hitl_service.resolve_approval(
+                HitlRequestId(str(hitl_id)),
+                approved=payload.approved,
+                comment=payload.comment,
+            )
+        except HitlNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="HITL request not found") from exc
+        except HitlExpiredError as exc:
+            raise HTTPException(status_code=409, detail="HITL request has expired") from exc
+        except HitlConflictError as exc:
+            raise HTTPException(status_code=409, detail=exc.message) from exc
+        except HitlUnsupportedKindError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return HitlRequestResponse.from_request(request)
 
     return app

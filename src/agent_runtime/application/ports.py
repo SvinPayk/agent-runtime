@@ -8,7 +8,7 @@ from typing import Protocol
 from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
-from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
+from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.ledger import (
     ArgsHash,
     LeaseOwnerId,
@@ -191,6 +191,25 @@ class DeferredApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class DeferredDecision:
+    """One recorded human decision for a deferred approval Tool call."""
+
+    tool_call_id: str
+    approved: bool
+    comment: str | None = None
+    decided_by: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentResume:
+    """Persisted conversation state and approval decisions needed to resume a paused Run."""
+
+    conversation: JsonValue | None
+    message_history: JsonValue
+    decisions: tuple[DeferredDecision, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class AgentPausedOutcome:
     """Paused result of the agent run awaiting human Approval decisions."""
 
@@ -208,6 +227,10 @@ class AgentRunner(Protocol):
 
     async def run(self, task: AgentTask) -> AgentResult:
         """Run the agent; raise AgentExecutionError for confirmed failures."""
+        ...
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        """Resume a paused Run from its stored conversation and HITL decisions."""
         ...
 
 
@@ -273,6 +296,10 @@ class RunRepository(Protocol):
         """Atomically move the oldest queued Run of one agent to running and return it."""
         ...
 
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        """Atomically move the oldest waiting_hitl Run with decided approvals to running."""
+        ...
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -283,6 +310,20 @@ class RunRepository(Protocol):
         updated_at: datetime,
     ) -> None:
         """Move a running Run to waiting_hitl with its deferred conversation."""
+        ...
+
+    async def fail_waiting_hitl(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        finished_at: datetime,
+    ) -> Run | None:
+        """Mark a waiting_hitl Run failed (for example on HITL TTL expiry)."""
+        ...
+
+    async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
+        """Return a resumed running Run to waiting_hitl (graceful worker shutdown)."""
         ...
 
     async def complete(
@@ -333,8 +374,38 @@ class HitlRepository(Protocol):
         """Insert a pending HITL request unless (run, kind, tool_call_id) exists."""
         ...
 
+    async def get(self, hitl_id: HitlRequestId) -> HitlRequest | None:
+        """Fetch one HITL request by id, or None when absent."""
+        ...
+
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         """Return HITL requests with the given status, oldest first."""
+        ...
+
+    async def list_by_run(self, run_id: RunId) -> list[HitlRequest]:
+        """Return every HITL request of a Run, oldest first."""
+        ...
+
+    async def resolve_if_pending(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+    ) -> HitlRequest | None:
+        """Atomically resolve a pending, non-expired HITL request, or return None."""
+        ...
+
+    async def expire_if_pending(
+        self, hitl_id: HitlRequestId, *, now: datetime
+    ) -> HitlRequest | None:
+        """Atomically expire one pending HITL request whose TTL elapsed, or return None."""
+        ...
+
+    async def expire_due(self, *, now: datetime) -> list[HitlRequest]:
+        """Atomically expire every pending HITL request whose TTL elapsed, oldest first."""
         ...
 
 

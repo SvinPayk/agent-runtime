@@ -3,7 +3,7 @@
 from enum import StrEnum
 
 from agent_runtime.domain.agent_config import AgentId
-from agent_runtime.domain.hitl import HitlRequestId
+from agent_runtime.domain.hitl import HitlKind, HitlRequestId
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.ledger import LedgerKey
 from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
@@ -23,6 +23,41 @@ class RunStateConflictError(RuntimeError):
 
 class HitlStateConflictError(RuntimeError):
     """Raised when a HITL repository update does not match the expected request state."""
+
+
+class HitlNotFoundError(LookupError):
+    """Raised when a HITL request with the requested id does not exist."""
+
+    def __init__(self, hitl_id: HitlRequestId) -> None:
+        super().__init__(f"HITL request {hitl_id} was not found")
+        self.hitl_id = hitl_id
+
+
+class HitlConflictError(RuntimeError):
+    """Raised when a human decision conflicts with the current HITL request state."""
+
+    def __init__(self, message: str = "HITL request is already resolved") -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class HitlExpiredError(HitlConflictError):
+    """Raised when a decision targets a HITL request whose TTL has elapsed."""
+
+    def __init__(self, hitl_id: HitlRequestId) -> None:
+        super().__init__(f"HITL request {hitl_id} has expired")
+        self.hitl_id = hitl_id
+
+
+class HitlUnsupportedKindError(ValueError):
+    """Raised when a HITL request kind cannot be resolved through the approval contract."""
+
+    def __init__(self, hitl_id: HitlRequestId, kind: HitlKind) -> None:
+        super().__init__(
+            f"HITL request {hitl_id} of kind {kind.value!r} cannot be resolved as approval"
+        )
+        self.hitl_id = hitl_id
+        self.kind = kind
 
 
 class ConfirmedToolFailure(RuntimeError):
