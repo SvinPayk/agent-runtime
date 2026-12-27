@@ -3,7 +3,10 @@
 from collections.abc import Mapping
 
 from agent_runtime.application.ports import AuditRepository, Clock
-from agent_runtime.domain.agent_config import profile_snapshot_audit_summary
+from agent_runtime.domain.agent_config import (
+    model_config_to_json,
+    profile_snapshot_audit_summary,
+)
 from agent_runtime.domain.audit import (
     ACTOR_RUNTIME,
     ACTOR_USER,
@@ -55,6 +58,7 @@ class AuditService:
             "agent_id": str(run.agent_id),
         }
         if run.profile_snapshot is not None:
+            payload["model"] = model_config_to_json(run.profile_snapshot.model)
             payload["profile_snapshot"] = profile_snapshot_audit_summary(run.profile_snapshot)
         return await self.record_event(
             event_type=AuditEventType.RUN_CREATED,

@@ -9,6 +9,12 @@ from dataclasses import dataclass
 from typing import NewType, cast
 
 from agent_runtime.domain.json import JsonValue, to_json_object
+from agent_runtime.domain.tools import (
+    DecisionReason,
+    PolicyDecision,
+    RiskTier,
+    ToolDecision,
+)
 
 AgentId = NewType("AgentId", str)
 
@@ -38,6 +44,15 @@ def profile_data_id(agent_id: AgentId) -> str:
 def sha256_text(value: str) -> str:
     """Return the lowercase hex SHA-256 digest of UTF-8 text."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    """Effective non-secret model settings for an Agent Profile Run."""
+
+    name: str
+    thinking: bool = False
+    temperature: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +91,10 @@ class AgentProfile:
     name: str
     prompt: PromptReference
     output_schema: dict[str, JsonValue]
+    model: ModelConfig
     skills: tuple[SkillReference, ...] = ()
+    mcp_servers: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +121,7 @@ class SkillSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ProfileSnapshot:
-    """Immutable snapshot of the Agent Profile, Prompt, Skills, schema and instructions."""
+    """Immutable snapshot of Agent Profile, Prompt, Skills, schema, model and Tool decisions."""
 
     agent_id: AgentId
     data_id: str
@@ -114,6 +132,11 @@ class ProfileSnapshot:
     instructions: str
     output_schema: dict[str, JsonValue]
     output_schema_sha256: str
+    model: ModelConfig
+    mcp_servers: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    required_servers: tuple[str, ...] = ()
+    tool_decisions: tuple[ToolDecision, ...] = ()
 
     def __post_init__(self) -> None:
         # Keep callers' schema structures from mutating a frozen snapshot after construction.
@@ -131,9 +154,29 @@ class ProfileSnapshot:
         return sha256_text(canonical)
 
 
-def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
+def model_config_to_json(model: ModelConfig) -> dict[str, JsonValue]:
+    """Serialize Model settings for snapshots and audit payloads."""
     return {
-        "agent_id": str(snapshot.agent_id),
+        "name": model.name,
+        "thinking": model.thinking,
+        "temperature": model.temperature,
+    }
+
+
+def _tool_decision_to_json(decision: ToolDecision) -> dict[str, JsonValue]:
+    return {
+        "name": decision.name,
+        "server_id": decision.server_id,
+        "risk_tier": decision.risk_tier.value,
+        "policy": decision.policy.value,
+        "selected": decision.selected,
+        "decision": decision.decision.value,
+        "reason": decision.reason.value,
+    }
+
+
+def _snapshot_metadata_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
+    return {
         "profile": {
             "data_id": snapshot.data_id,
             "md5": snapshot.md5,
@@ -156,9 +199,21 @@ def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
             }
             for skill in snapshot.skills
         ],
+        "output_schema_sha256": snapshot.output_schema_sha256,
+        "model": model_config_to_json(snapshot.model),
+        "mcp_servers": list(snapshot.mcp_servers),
+        "tools": list(snapshot.tools),
+        "required_servers": list(snapshot.required_servers),
+        "tool_decisions": [_tool_decision_to_json(item) for item in snapshot.tool_decisions],
+    }
+
+
+def _snapshot_core_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
+    return {
+        "agent_id": str(snapshot.agent_id),
+        **_snapshot_metadata_json(snapshot),
         "instructions": snapshot.instructions,
         "output_schema": snapshot.output_schema,
-        "output_schema_sha256": snapshot.output_schema_sha256,
     }
 
 
@@ -170,32 +225,10 @@ def profile_snapshot_to_json(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
 
 
 def profile_snapshot_audit_summary(snapshot: ProfileSnapshot) -> dict[str, JsonValue]:
-    """Return the audit-safe summary: versions and hashes only, never Prompt/Skill text."""
+    """Return the audit-safe summary: versions, hashes, model and Tool decisions only."""
     return {
         "hash": snapshot.digest,
-        "profile": {
-            "data_id": snapshot.data_id,
-            "md5": snapshot.md5,
-            "sha256": snapshot.sha256,
-        },
-        "prompt": {
-            "key": snapshot.prompt.key,
-            "version": snapshot.prompt.version,
-            "label": snapshot.prompt.label,
-            "md5": snapshot.prompt.md5,
-            "sha256": snapshot.prompt.sha256,
-        },
-        "skills": [
-            {
-                "name": skill.name,
-                "version": skill.version,
-                "label": skill.label,
-                "md5": skill.md5,
-                "sha256": skill.sha256,
-            }
-            for skill in snapshot.skills
-        ],
-        "output_schema_sha256": snapshot.output_schema_sha256,
+        **_snapshot_metadata_json(snapshot),
     }
 
 
@@ -223,11 +256,65 @@ def _optional_str(value: object, field: str) -> str | None:
     return _require_str(value, field)
 
 
+def _require_bool(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"profile_snapshot.{field} must be a boolean")
+    return value
+
+
+def _optional_number(value: object, field: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"profile_snapshot.{field} must be a number")
+    return float(value)
+
+
+def _require_string_list(value: object, field: str) -> tuple[str, ...]:
+    return tuple(_require_str(item, f"{field}[]") for item in _require_list(value, field))
+
+
 def _require_json_object(value: object, field: str) -> dict[str, JsonValue]:
     try:
         return to_json_object(value)
     except ValueError as exc:
         raise ValueError(f"profile_snapshot.{field} must be a JSON object: {exc}") from exc
+
+
+def _parse_model(value: object) -> ModelConfig:
+    raw = _require_mapping(value, "model")
+    return ModelConfig(
+        name=_require_str(raw.get("name"), "model.name"),
+        thinking=_require_bool(raw.get("thinking"), "model.thinking"),
+        temperature=_optional_number(raw.get("temperature"), "model.temperature"),
+    )
+
+
+def _parse_tool_decisions(value: object) -> tuple[ToolDecision, ...]:
+    decisions: list[ToolDecision] = []
+    for item in _require_list(value, "tool_decisions"):
+        raw = _require_mapping(item, "tool_decisions[]")
+        try:
+            risk_tier = RiskTier(_require_str(raw.get("risk_tier"), "tool_decisions[].risk_tier"))
+            policy = PolicyDecision(_require_str(raw.get("policy"), "tool_decisions[].policy"))
+            decision = PolicyDecision(
+                _require_str(raw.get("decision"), "tool_decisions[].decision")
+            )
+            reason = DecisionReason(_require_str(raw.get("reason"), "tool_decisions[].reason"))
+        except ValueError as exc:
+            raise ValueError(f"profile_snapshot.tool_decisions[] is invalid: {exc}") from exc
+        decisions.append(
+            ToolDecision(
+                name=_require_str(raw.get("name"), "tool_decisions[].name"),
+                server_id=_require_str(raw.get("server_id"), "tool_decisions[].server_id"),
+                risk_tier=risk_tier,
+                policy=policy,
+                selected=_require_bool(raw.get("selected"), "tool_decisions[].selected"),
+                decision=decision,
+                reason=reason,
+            )
+        )
+    return tuple(decisions)
 
 
 def profile_snapshot_from_json(value: object) -> ProfileSnapshot:
@@ -265,4 +352,9 @@ def profile_snapshot_from_json(value: object) -> ProfileSnapshot:
         instructions=_require_str(raw.get("instructions"), "instructions"),
         output_schema=_require_json_object(raw.get("output_schema"), "output_schema"),
         output_schema_sha256=_require_str(raw.get("output_schema_sha256"), "output_schema_sha256"),
+        model=_parse_model(raw.get("model")),
+        mcp_servers=_require_string_list(raw.get("mcp_servers"), "mcp_servers"),
+        tools=_require_string_list(raw.get("tools"), "tools"),
+        required_servers=_require_string_list(raw.get("required_servers"), "required_servers"),
+        tool_decisions=_parse_tool_decisions(raw.get("tool_decisions")),
     )

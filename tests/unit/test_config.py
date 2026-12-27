@@ -30,8 +30,9 @@ _ALL_ENV_NAMES = (
     "LLM_BASE_URL",
     "LLM_API_KEY",
     "LLM_MODEL",
-    "MCP_FILESYSTEM_URL",
-    "MCP_MEMORY_URL",
+    "LLM_THINKING",
+    "LLM_TEMPERATURE",
+    "MCP_SERVERS",
     "TOOLS_CONFIG_PATH",
     "WORKER_POLL_INTERVAL_S",
     "AGENT_ID",
@@ -84,9 +85,11 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.readiness_timeout_s == 1.5
     assert settings.llm_base_url == "https://api.deepseek.com"
     assert settings.llm_model == "deepseek-flash"
+    assert settings.llm_thinking is False
+    assert settings.llm_temperature is None
     assert settings.llm_api_key.get_secret_value() == ""
-    assert settings.mcp_filesystem_url == "http://mcp-filesystem:3001/mcp"
-    assert settings.mcp_memory_url == ""
+    assert settings.mcp_servers == ""
+    assert settings.mcp_server_urls() == {}
     assert settings.tools_config_path == Path("config/tools.yaml")
     assert settings.worker_poll_interval_s == 0.25
     assert settings.agent_id == "default"
@@ -142,9 +145,13 @@ def test_settings_reads_s1_runtime_overrides(
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("LLM_BASE_URL", "http://host.docker.internal:18089")
     monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("LLM_THINKING", "true")
+    monkeypatch.setenv("LLM_TEMPERATURE", "0.25")
     monkeypatch.setenv("LLM_API_KEY", "sk-test")
-    monkeypatch.setenv("MCP_FILESYSTEM_URL", "http://127.0.0.1:3902/mcp")
-    monkeypatch.setenv("MCP_MEMORY_URL", "http://127.0.0.1:3903/mcp")
+    monkeypatch.setenv(
+        "MCP_SERVERS",
+        "filesystem=http://127.0.0.1:3902/mcp,memory=http://127.0.0.1:3903/mcp",
+    )
     monkeypatch.setenv("POSTGRES_APP_USER", "custom_app")
     monkeypatch.setenv("POSTGRES_APP_PASSWORD", "custom-app-secret")
     monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
@@ -160,8 +167,12 @@ def test_settings_reads_s1_runtime_overrides(
 
     assert settings.llm_base_url == "http://host.docker.internal:18089"
     assert settings.llm_api_key.get_secret_value() == "sk-test"
-    assert settings.mcp_filesystem_url == "http://127.0.0.1:3902/mcp"
-    assert settings.mcp_memory_url == "http://127.0.0.1:3903/mcp"
+    assert settings.llm_thinking is True
+    assert settings.llm_temperature == 0.25
+    assert settings.mcp_server_urls() == {
+        "filesystem": "http://127.0.0.1:3902/mcp",
+        "memory": "http://127.0.0.1:3903/mcp",
+    }
     assert settings.postgres_app_user == "custom_app"
     assert settings.postgres_app_password.get_secret_value() == "custom-app-secret"
     assert settings.tools_config_path == Path("custom/tools.yaml")
@@ -199,6 +210,27 @@ def test_settings_rejects_non_positive_worker_poll_interval(
         load_settings(env_file=None)
 
 
+def test_settings_parses_mcp_servers_json_and_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("MCP_SERVERS", '{"filesystem":"http://mcp-filesystem:3001/mcp"}')
+    assert load_settings(env_file=None).mcp_server_urls() == {
+        "filesystem": "http://mcp-filesystem:3001/mcp"
+    }
+
+    monkeypatch.setenv("MCP_SERVERS", "filesystem")
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+    monkeypatch.setenv("MCP_SERVERS", "Bad=Id=http://example")
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+    monkeypatch.setenv("MCP_SERVERS", "filesystem=http://a,filesystem=http://b")
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+
+
 def test_env_example_lists_every_supported_variable() -> None:
     example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     keys = {
@@ -213,7 +245,9 @@ def test_env_example_lists_every_supported_variable() -> None:
     assert "POSTGRES_APP_PASSWORD=" in example
     assert "LLM_API_KEY=\n" in example + "\n"
     assert "LANGFUSE_SECRET_KEY=\n" in example + "\n"
-    assert "MCP_MEMORY_URL=\n" in example + "\n"
+    assert "MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp" in example
+    assert "LLM_THINKING=false" in example
+    assert "LLM_TEMPERATURE=\n" in example + "\n"
     assert "NACOS_URL=http://nacos:8848" in example
     assert "NACOS_NAMESPACE=public" in example
     assert "NACOS_GROUP=DEFAULT_GROUP" in example

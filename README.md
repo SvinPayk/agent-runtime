@@ -2,7 +2,9 @@
 
 Локальный Docker-стенд агентского рантайма с governance-механиками: политика инструментов, Ledger идемпотентности, durable HITL, append-only аудит и бюджеты. Стенд собирается по слайсам `S0…S5`; план и принятые решения — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), [PRINCIPLES.md](PRINCIPLES.md), [GLOSSARY.md](GLOSSARY.md) и [docs/adr/](docs/adr/). Пошаговое практическое руководство по текущему состоянию — в [GUIDE.md](GUIDE.md).
 
-Сейчас реализованы **S0 «Живой каркас стенда»**, **S1 «Базовый runtime»**, **S2 «Policy, Risk tier и аудит»**, **S2.5a-1 «Nacos в Docker-стенде и обязательная зависимость readiness»**, **S2.5a-2 «Prompt, Skill и Agent Profile из Nacos, снимок Run и agent_id»** и **S2.5a-3 «Schema-driven JSON output из Agent Profile»**: `agent-runtime` (FastAPI + фоновый воркер + CLI), `postgres`, `mcp-filesystem`, `mcp-memory` и `nacos` поднимаются профилем `s2.5`. Тексты инструкций, промпты и сценарий заметок вынесены из production-кода: базовый **Prompt** (версии/labels/переменные), **Skills** (Agent Skills ZIP с `SKILL.md`) и **Agent Profile** (`agent.profile.<agent_id>` в Nacos Config Center) управляются в Nacos 3.3.1 через штатную консоль/API. Итоговые инструкции Run детерминированно собираются из Prompt профиля (с подстановкой переменных) и Skills в объявленном порядке; при создании Run сохраняются `agent_id` и снимок профиля/промпта/скиллов/JSON Schema (версии, хэши, инструкции, полная `output_schema` и `output_schema_sha256`), поэтому правки Nacos не меняют уже созданные/ожидающие Runs и влияют только на новые. `POST /runs` принимает `{agent_id?, task, idempotency_key}` (по умолчанию — профиль контейнера `AGENT_ID`), идемпотентность ограничена парой `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id` и сводку снимка без текстов, полной схемы и секретов. Результат Run валидируется по обязательной JSON Schema `output_schema` (draft 2020-12) из Agent Profile: Pydantic AI динамически строит structured output (`StructuredDict(validate=True)` + `jsonschema`), невалидный ответ модели возвращается ей на исправление, после retry Run падает с `invalid_output` с сохранёнными usage/history/error; `output` в API и Postgres JSONB — произвольный валидированный JSON-объект (демо-заметки возвращают `summary`, `entities`, `observations`, `sources`), а схема заметок — пример конфигурации и тестовая фикстура. Реестр `config/tools.yaml` задаёт Risk tier, Policy и верификатор для каждого Tool; действует deny-by-default, каждый вызов проходит через `PolicyEngine`/`ToolGate` и оставляет запись в append-only `audit_events`. Чтение `mcp-memory` разрешено, а write-вызовы (`create_entities`, `add_observations`) требуют Approval: без него MCP не вызывается, Run уходит в `waiting_hitl`, а pending-запрос виден в `GET /hitl?status=pending` и CLI `runtime inbox` (возобновление — в S4). Run, его история и audit-цепочка доступны через API и CLI. Локальный Nacos 3.3.1 — обязательный конфиг-источник для новых Runs: `GET /ready` публикует проверку `nacos`, порт чтения конфигурации/промптов/скиллов живёт в `application` (адаптер Client/Admin API v3 — в `infrastructure`), отсутствие профиля/промпта/скилла или невалидный формат дают структурированную ошибку `503` без fallback, а при недоступном Nacos новые Runs не создаются/не стартуют (`503` с кодом `nacos_unavailable`).
+Сейчас реализованы **S0 «Живой каркас стенда»**, **S1 «Базовый runtime»**, **S2 «Policy, Risk tier и аудит»**, **S2.5a-1 «Nacos в Docker-стенде и обязательная зависимость readiness»**, **S2.5a-2 «Prompt, Skill и Agent Profile из Nacos, снимок Run и agent_id»**, **S2.5a-3 «Schema-driven JSON output из Agent Profile»** и **S2.5a-4 «Профильные Tool, модель и аудит снимка»**: `agent-runtime` (FastAPI + фоновый воркер + CLI), `postgres`, `mcp-filesystem`, `mcp-memory` и `nacos` поднимаются профилем `s2.5`. Тексты инструкций, промпты и сценарий заметок вынесены из production-кода: базовый **Prompt** (версии/labels/переменные), **Skills** (Agent Skills ZIP с `SKILL.md`) и **Agent Profile** (`agent.profile.<agent_id>` в Nacos Config Center) управляются в Nacos 3.3.1 через штатную консоль/API. Итоговые инструкции Run детерминированно собираются из Prompt профиля (с подстановкой переменных) и Skills в объявленном порядке; при создании Run сохраняются `agent_id` и снимок профиля/промпта/скиллов/JSON Schema (версии, хэши, инструкции, полная `output_schema` и `output_schema_sha256`), поэтому правки Nacos не меняют уже созданные/ожидающие Runs и влияют только на новые. `POST /runs` принимает `{agent_id?, task, idempotency_key}` (по умолчанию — профиль контейнера `AGENT_ID`), идемпотентность ограничена парой `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id`, выбранную `model` и сводку снимка без текстов, полной схемы и секретов.
+
+**S2.5a-4 «Профильные Tool, модель и аудит снимка»:** Agent Profile выбирает `mcp_servers` и/или `tools`, а также несекретные `model`-настройки (`name`, `thinking`, `temperature`) с env-дефолтами `LLM_MODEL`/`LLM_THINKING`/`LLM_TEMPERATURE`; `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env, секретоподобные поля профиля отклоняются. Эффективные Tool — пересечение выбора профиля с git Policy из `config/tools.yaml`: невыбранный/неизвестный Tool скрыт от модели и не исполняется, `deny`/`human_only`/`require_approval` из git не ослабляются. Список MCP-серверов и эндпоинты конфигурируются реестром и env `MCP_SERVERS` без захардкоженных имён в ядре; выбранный сервер без эндпоинта даёт `mcp_server_unavailable`, неизвестный сервер/Tool — `agent_profile_invalid`. Снимок Run и audit `run.created` обогащены `model`, `required_servers` и `tool_decisions` (решения Policy по каждому Tool) без текстов Prompt/Skills и секретов; `/ready` проверяет MCP-серверы, выбранные профилем контейнера, как `mcp_<server_id>` (см. [ADR 0007](docs/adr/0007-domain-agnostic-core-profile-tools-and-model.md)). Результат Run валидируется по обязательной JSON Schema `output_schema` (draft 2020-12) из Agent Profile: Pydantic AI динамически строит structured output (`StructuredDict(validate=True)` + `jsonschema`), невалидный ответ модели возвращается ей на исправление, после retry Run падает с `invalid_output` с сохранёнными usage/history/error; `output` в API и Postgres JSONB — произвольный валидированный JSON-объект (демо-заметки возвращают `summary`, `entities`, `observations`, `sources`), а схема заметок — пример конфигурации и тестовая фикстура. Реестр `config/tools.yaml` задаёт Risk tier, Policy и верификатор для каждого Tool; действует deny-by-default, каждый вызов проходит через `PolicyEngine`/`ToolGate` и оставляет запись в append-only `audit_events`. Чтение `mcp-memory` разрешено, а write-вызовы (`create_entities`, `add_observations`) требуют Approval: без него MCP не вызывается, Run уходит в `waiting_hitl`, а pending-запрос виден в `GET /hitl?status=pending` и CLI `runtime inbox` (возобновление — в S4). Run, его история и audit-цепочка доступны через API и CLI. Локальный Nacos 3.3.1 — обязательный конфиг-источник для новых Runs: `GET /ready` публикует проверку `nacos`, порт чтения конфигурации/промптов/скиллов живёт в `application` (адаптер Client/Admin API v3 — в `infrastructure`), отсутствие профиля/промпта/скилла или невалидный формат дают структурированную ошибку `503` без fallback, а при недоступном Nacos новые Runs не создаются/не стартуют (`503` с кодом `nacos_unavailable`).
 
 ## Предусловия
 
@@ -18,8 +20,8 @@
 Copy-Item .env.example .env
 # Задайте в .env как минимум POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, NACOS_PASSWORD и LLM_API_KEY
 # (для живого DeepSeek: LLM_BASE_URL=https://api.deepseek.com, LLM_MODEL=deepseek-flash)
-# MCP_MEMORY_URL оставьте пустым для профиля s1 (filesystem only) или задайте
-# http://mcp-memory:3001/mcp для профиля s2/s2.5.
+# MCP_SERVERS: для s1 оставьте только filesystem=..., для s2/s2.5 добавьте
+# memory=http://mcp-memory:3001/mcp.
 
 # 2. Поднять стенд S1 (postgres + nacos + mcp-filesystem + agent-runtime) и дождаться healthy
 docker compose --profile s1 up -d --build --wait
@@ -56,17 +58,17 @@ docker compose --profile s1 down -v
 
 ```powershell
 # 1. В .env (из .env.example) задайте POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, NACOS_PASSWORD,
-#    LLM_API_KEY и включите knowledge-graph MCP Server:
-#      MCP_MEMORY_URL=http://mcp-memory:3001/mcp
-#    (в .env.example MCP_MEMORY_URL пустой, чтобы профили s0/s1 оставались filesystem-only;
-#     остальные Nacos-переменные уже заполнены локальными примерами)
+#    LLM_API_KEY и подключите knowledge-graph MCP Server:
+#      MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp
+#    (в .env.example по умолчанию указан только filesystem, чтобы профили s0/s1 оставались
+#     filesystem-only; остальные Nacos-переменные уже заполнены локальными примерами)
 
 # 2. Поднять стенд S2: postgres + nacos + mcp-filesystem + mcp-memory + agent-runtime
 docker compose --profile s2 up -d --build --wait
 
-# 3. Readiness проверяет Postgres, оба MCP Server и Nacos
+# 3. Readiness проверяет Postgres, Nacos и MCP-серверы, выбранные профилем контейнера
 curl.exe http://127.0.0.1:8000/ready
-# {"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
+# {"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 
 # 4. Завести демо-конфигурацию заметок в Nacos по GUIDE.md, раздел 3.2; затем
 #    read-вызовы mcp-memory/mcp-filesystem разрешены; write-вызов уходит в Approval
@@ -85,11 +87,11 @@ curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
 docker compose --profile s2 down -v
 ```
 
-В S2 попытка write **не исполняется**: `mcp-memory` не получает вызов, `memory.jsonl` в томе `memory-data` остаётся пустым/отсутствует, создаётся pending HITL-запрос (`kind=approval`, payload с аргументами Tool, TTL 24 ч), Run переходит в `waiting_hitl`, в аудите появляются `policy.approval_required` и `hitl.requested`. Одобрение/отклонение и resume Run появятся в S4; сейчас waiting Run остаётся pending. Профиль `s1` продолжает работать с одним `mcp-filesystem` (при пустом `MCP_MEMORY_URL`), профиль `s0` не изменился. Профили `s1`/`s2` тоже поднимают `nacos`, потому что Nacos обязателен для новых Runs.
+В S2 попытка write **не исполняется**: `mcp-memory` не получает вызов, `memory.jsonl` в томе `memory-data` остаётся пустым/отсутствует, создаётся pending HITL-запрос (`kind=approval`, payload с аргументами Tool, TTL 24 ч), Run переходит в `waiting_hitl`, в аудите появляются `policy.approval_required` и `hitl.requested`. Одобрение/отклонение и resume Run появятся в S4; сейчас waiting Run остаётся pending. Профиль `s1` продолжает работать с одним `mcp-filesystem` (когда `MCP_SERVERS` содержит только `filesystem=...`), профиль `s0` не изменился. Профили `s1`/`s2` тоже поднимают `nacos`, потому что Nacos обязателен для новых Runs.
 
 ### Быстрый старт S2.5 (Nacos — обязательный конфиг-источник)
 
-Профиль `s2.5` — профиль нового слайса: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`. Скопированный из `.env.example` файл `.env` уже содержит локальные примеры Nacos-переменных; для полного сценария S2 задайте `MCP_MEMORY_URL=http://mcp-memory:3001/mcp`.
+Профиль `s2.5` — профиль нового слайса: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`. Скопированный из `.env.example` файл `.env` уже содержит локальные примеры Nacos-переменных; для полного сценария S2 задайте `MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp`.
 
 ```powershell
 # 1. В .env (из .env.example) уже есть локальные примеры:
@@ -102,9 +104,9 @@ docker compose --profile s2 down -v
 # 2. Поднять стенд S2.5 (сборка Nacos-образа ~0.6 ГБ, первый старт ~30-60 с)
 docker compose --profile s2.5 up -d --build --wait
 
-# 3. Readiness проверяет Postgres, MCP Server'ы и Nacos
+# 3. Readiness проверяет Postgres, Nacos и MCP Server'ы из профиля контейнера
 curl.exe http://127.0.0.1:8000/ready
-# {"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
+# {"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 
 # 4. Консоль Nacos (только loopback): http://127.0.0.1:8080
 #    Логин: NACOS_USERNAME / NACOS_PASSWORD из .env (по умолчанию nacos / change-me-nacos).
@@ -131,14 +133,14 @@ Nacos в локальном стенде:
 
 ```json
 {"status":"ok"}
-{"status":"ready","checks":{"database":"ok","mcp":"ok","nacos":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","nacos":"ok"}}
 ```
 
-Если Postgres, MCP или Nacos недоступен, `/health` продолжает отвечать `200`, а `/ready` возвращает `503` с `unavailable` в соответствующей проверке:
+Ключи MCP-проверок имеют вид `mcp_<server_id>` и собираются из профиля контейнера (`AGENT_ID`) и `MCP_SERVERS`; при недоступном Nacos/профиле проверяются все серверы из `MCP_SERVERS`. Если Postgres, MCP или Nacos недоступен, `/health` продолжает отвечать `200`, а `/ready` возвращает `503` с `unavailable` в соответствующей проверке:
 
 ```json
-{"status":"not_ready","checks":{"database":"ok","mcp":"unavailable","nacos":"ok"}}
-{"status":"not_ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"unavailable"}}
+{"status":"not_ready","checks":{"database":"ok","mcp_filesystem":"unavailable","nacos":"ok"}}
+{"status":"not_ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"unavailable"}}
 ```
 
 При недоступном Nacos создание/старт нового Run завершается явной ошибкой `nacos_unavailable` (fallback-промптов/конфигов в коде нет):
@@ -151,13 +153,13 @@ POST /runs
 
 Run не создаётся и audit-событие `run.created` не пишется. Если Run уже был поставлен в очередь, а Nacos стал недоступен до старта воркера, Run помечается `failed` с `error.code = "nacos_unavailable"`. Уже завершённые Runs и ожидающие HITL Runs не затрагиваются.
 
-Отсутствующий или невалидный Agent Profile/Prompt/Skill/`output_schema` в Nacos даёт структурированную ошибку `503 {"error":{"code":"agent_profile_not_found"|"agent_profile_invalid"|"output_schema_invalid"|"prompt_not_found"|"skill_not_found"|"prompt_variable_missing"|"skill_invalid","message":"..."}}`; Run не создаётся, fallback-инструкций/схемы и локальных файлов-промптов в коде нет. `POST /runs` также принимает опциональный `agent_id` (по умолчанию — профиль контейнера `AGENT_ID`, обычно `default`); невалидный `agent_id` возвращает `422`. Повторный ключ в рамках `agent_id` возвращает `200` и тот же Run, одинаковый ключ разных агентов создаёт разные Runs.
+Отсутствующий или невалидный Agent Profile/Prompt/Skill/`output_schema`/выбор Tool или MCP-сервера/`model`/секретное поле в Nacos даёт структурированную ошибку `503 {"error":{"code":"agent_profile_not_found"|"agent_profile_invalid"|"output_schema_invalid"|"prompt_not_found"|"skill_not_found"|"prompt_variable_missing"|"skill_invalid"|"mcp_server_unavailable","message":"..."}}`; Run не создаётся, fallback-инструкций/схемы/модели/endpoint'ов и локальных файлов-промптов в коде нет. Неизвестный сервер/Tool и секретоподобные поля (`api_key`, `password`, `token`, …) отклоняются как `agent_profile_invalid`; выбранный сервер без эндпоинта в `MCP_SERVERS` — `mcp_server_unavailable`. `POST /runs` также принимает опциональный `agent_id` (по умолчанию — профиль контейнера `AGENT_ID`, обычно `default`); невалидный `agent_id` возвращает `422`. Повторный ключ в рамках `agent_id` возвращает `200` и тот же Run, одинаковый ключ разных агентов создаёт разные Runs.
 
 `runtime run` отправляет Task асинхронно (`202`, статус `queued`) и печатает `run_id` и `status`; опция `--agent <agent_id>` выбирает Agent Profile (по умолчанию контейнерный). `runtime status <run_id>` опрашивает `GET /runs/{run_id}` и печатает JSON с `agent_id`, статусом, `output`, `usage` (`steps`, `input_tokens`, `output_tokens`, `started_at`) и `error`. Повторный `POST /runs` с тем же `idempotency_key` в рамках агента возвращает `200` и тот же Run, дубль не создаётся.
 
 ### Профиль S0
 
-Профиль `s0` по-прежнему поднимает только `postgres` и `agent-runtime` (без `mcp-filesystem` и `nacos`). `/health` отвечает `200`, а `/ready` честно возвращает `503` с `{"database":"ok","mcp":"unavailable","nacos":"unavailable"}`: без MCP и Nacos рантайм не готов исполнять Runs.
+Профиль `s0` по-прежнему поднимает только `postgres` и `agent-runtime` (без `mcp-filesystem` и `nacos`). `/health` отвечает `200`, а `/ready` честно возвращает `503` с `{"database":"ok","mcp_filesystem":"unavailable","nacos":"unavailable"}`: без MCP и Nacos рантайм не готов исполнять Runs.
 
 ### Что поднимается
 
@@ -177,7 +179,8 @@ Run не создаётся и audit-событие `run.created` не пише�
 
 - **Внешние инструкции:** Prompt и Skills управляются только в Nacos AI Registry, Agent Profile — в Nacos Config Center (`agent.profile.<agent_id>` в `NACOS_NAMESPACE`/`NACOS_GROUP`, YAML). Итоговые инструкции Run = Prompt профиля (подстановка переменных `{{name}}` из профиля/`defaultValue`) + содержимое `SKILL.md` Skills в объявленном порядке. В `src/`, `config/`, `examples/` нет текстов инструкций/промптов и имени `notes_agent` (тест-гард `tests/unit/test_no_instructions.py`); демо-тексты заметок — в `GUIDE.md` (раздел 3.2), тестовые фикстуры — только в `tests/`. Подробности и ADR: [ADR 0006](docs/adr/0006-external-prompts-nacos-no-instructions-in-code.md).
 - **Output schema из Agent Profile:** обязательное поле `output_schema` — JSON Schema draft 2020-12 с корнем `type: object`; при загрузке профиля схема линтуется (поддерживаются `required`, вложенные `properties`, массивы/`items`, локальные нерекурсивные `$defs`/`$ref`, `additionalProperties`, базовые ограничения значений и аннотации; осознанно отклоняются рекурсивные/удалённые `$ref`, legacy `definitions`/draft-07, списки `type`, `format` и `oneOf`/`anyOf`/`allOf`/`not`/`if`/`then`/`else`/`patternProperties`/`contains`/`prefixItems`/`dependent*`/`unevaluated*`/`$dynamicRef`/`$anchor`/`$recursiveRef`). Ошибка схемы — `503`/`output_schema_invalid` с dataId профиля; отсутствие поля — `agent_profile_invalid`. Схема уходит модели как параметры output-tool `final_result`; `result.output` — валидированный JSON-объект; свободный текст не принимается, ошибка схемы возвращается модели на исправление, после retry — `failed`/`invalid_output` с сохранёнными usage/history/error. Подробный формат, пример `output_schema` и инструкция «как добавить профиль с другой схемой» — в [GUIDE.md](GUIDE.md), раздел 3.2, и [ADR 0006](docs/adr/0006-external-prompts-nacos-no-instructions-in-code.md).
-- **Снимок Run:** при создании Run в `runs.agent_id` и `runs.profile_snapshot` (JSONB) фиксируются `agent_id`, dataId/md5/sha256 профиля, key/version/label/md5/sha256 Prompt, Skills (версии/метки/md5/sha256), итоговые инструкции, полная `output_schema` с `output_schema_sha256` и общий hash. Правки в Nacos (Prompt/Skill/Profile/схема) после создания Run не меняют существующий/ожидающий Run (resume в S4 использует снимок), но влияют на новые Runs. Audit `run.created` содержит `agent_id` и `profile_snapshot`-сводку (hash/версии/хэши, включая `output_schema_sha256`) без полных текстов, полной схемы и секретов.
+- **Профильные Tool и модель:** Agent Profile задаёт `mcp_servers` и/или `tools` и `model` (`name`/`thinking`/`temperature`; строка или объект, незаданные поля берутся из `LLM_MODEL`/`LLM_THINKING`/`LLM_TEMPERATURE`). Эффективные Tool — пересечение выбора профиля с git Policy: `deny`/`human_only`/`require_approval` не ослабляются, невыбранный Tool не показывается модели и получает отказ `tool_unavailable`/`not_selected_by_profile`; профиль без выбора не видит ни одного Tool. Список MCP-серверов — `config/tools.yaml`, эндпоинты — `MCP_SERVERS`; ядро не содержит имён `filesystem`/`memory`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env. Подробности — [ADR 0007](docs/adr/0007-domain-agnostic-core-profile-tools-and-model.md).
+- **Снимок Run:** при создании Run в `runs.agent_id` и `runs.profile_snapshot` (JSONB) фиксируются `agent_id`, dataId/md5/sha256 профиля, key/version/label/md5/sha256 Prompt, Skills (версии/метки/md5/sha256), итоговые инструкции, полная `output_schema` с `output_schema_sha256`, `model`, `mcp_servers`/`tools`, `required_servers`, `tool_decisions` (эффективные решения Policy по каждому зарегистрированному Tool) и общий hash. Правки в Nacos (Prompt/Skill/Profile/схема/Tool/модель) после создания Run не меняют существующий/ожидающий Run (resume в S4 использует снимок), но влияют на новые Runs. Audit `run.created` содержит `agent_id`, `model` и `profile_snapshot`-сводку (hash/версии/хэши, `output_schema_sha256`, `model`, `required_servers`, `tool_decisions`) без полных текстов, полной схемы и секретов.
 - Демо-заметки: 6 markdown-файлов в `notes/` (книги, путешествия, рецепты, фильмы, походы, кофе — не телеком). В контейнер они монтируются в `/data` только на чтение; модель и инструменты работают с путями вида `/data/books.md`.
 - Реестр инструментов — [config/tools.yaml](config/tools.yaml) (deny-by-default). Каждая запись задаёт MCP Server, Tool, `risk_tier`, `policy` и (для write) верификатор `verify`:
   - `filesystem`: шесть read-инструментов (`list_directory`, `directory_tree`, `search_files`, `read_text_file`, `read_multiple_files`, `get_file_info`) — `read_only` + `allow`;
@@ -202,10 +205,10 @@ Run не создаётся и audit-событие `run.created` не пише�
 | `POSTGRES_APP_PASSWORD` | да (`${VAR:?}` в compose) | пароль restricted-роли приложения; задайте свой (не равен admin-паролю) |
 | `POSTGRES_HOST`, `POSTGRES_PORT` | нет (`postgres`, `5432`) | адрес БД внутри docker-сети |
 | `READINESS_TIMEOUT_S` | нет (`2`) | сколько `/ready` ждёт ответа Postgres, MCP и Nacos |
-| `LLM_BASE_URL`, `LLM_MODEL` | нет (`https://api.deepseek.com`, `deepseek-flash`) | OpenAI-совместимый endpoint DeepSeek и модель |
-| `LLM_API_KEY` | для живых прогонов | ключ DeepSeek; пустой ключ → Run падает с `llm_not_configured` |
-| `MCP_FILESYSTEM_URL` | нет (`http://mcp-filesystem:3001/mcp`) | Streamable HTTP endpoint `mcp-filesystem` внутри docker-сети |
-| `MCP_MEMORY_URL` | нет (пусто) | Streamable HTTP endpoint `mcp-memory`; пусто → memory не подключён (профили s0/s1), для s2+ задайте `http://mcp-memory:3001/mcp` |
+| `LLM_BASE_URL`, `LLM_MODEL` | нет (`https://api.deepseek.com`, `deepseek-flash`) | OpenAI-совместимый endpoint DeepSeek и модель-дефолт для профилей без `model.name` |
+| `LLM_API_KEY` | для живых прогонов | ключ DeepSeek (только env); пустой ключ → Run падает с `llm_not_configured` |
+| `LLM_THINKING`, `LLM_TEMPERATURE` | нет (`false`, пусто) | глобальные дефолты несекретных `model`-настроек Agent Profile |
+| `MCP_SERVERS` | нет (`filesystem=http://mcp-filesystem:3001/mcp` в `.env.example`) | карта `id=url` через запятую или JSON-объект для MCP-серверов из `config/tools.yaml`; для s2+ добавьте `memory=http://mcp-memory:3001/mcp` |
 | `TOOLS_CONFIG_PATH` | нет (`config/tools.yaml`) | путь к YAML-реестру инструментов |
 | `WORKER_POLL_INTERVAL_S` | нет (`0.25`) | период опроса `queued` Runs фоновым воркером, секунды |
 | `AGENT_ID` | нет (`default`) | Agent Profile id по умолчанию, который обслуживает контейнер (`agent.profile.<AGENT_ID>` в Nacos); клиент может переопределить `agent_id` в `POST /runs` |
@@ -261,7 +264,7 @@ uv run pytest -m e2e
 ```powershell
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
-$env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
+$env:MCP_SERVERS = "filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp"
 docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 # Только S0/S1-сценарии на профиле s1:
@@ -282,6 +285,13 @@ Nacos-e2e читает `NACOS_USERNAME`/`NACOS_PASSWORD`/`NACOS_NAMESPACE`/`NACO
 - область идемпотентности `(agent_id, task_id)`: одинаковый ключ у разных агентов создаёт разные Runs, повтор в рамках агента возвращает `200` и тот же Run;
 - Audit `run.created` содержит `agent_id` и `profile_snapshot` (hash/версии/хэши, включая `output_schema_sha256`), но не тексты Prompt/Skills, не полную схему и не секреты; снимок сохранён в Postgres JSONB с полной `output_schema` и её хэшем;
 - отсутствующий профиль, невалидный YAML профиля, невалидная `output_schema` (`output_schema_invalid`) и отсутствующий Prompt дают структурированные `503`-ошибки без создания Run; невалидный `agent_id` — `422`.
+
+`tests/e2e/test_s25_profile_tools_model.py` проверяет S2.5a-4 на реальном Nacos, MCP-стенде и scripted stub:
+
+- профиль с ограниченным Tool (`tools: [read_text_file]`) и другой моделью (`deepseek-alt-model`, `thinking`, `temperature`) выполняет Run; модель видит в запросе только `read_text_file`/`final_result`, скрытые Tool отсутствуют, вызовы скрытых Tool дают `policy.denied`/`not_selected_by_profile`;
+- неизвестный Tool/сервер и секретоподобное поле (`api_key`) отклоняются на `POST /runs` с `503`/`agent_profile_invalid` без создания Run;
+- профиль только с `filesystem` не показывает memory Tool, не создаёт HITL и не пишет `memory.jsonl`; профиль, выбравший `create_entities`, по-прежнему уходит в `waiting_hitl` (`require_approval` не ослабляется);
+- снимок в Postgres и audit `run.created` содержат `model`, `required_servers`, `tool_decisions`, хэши/версии и не содержат текстов Prompt/Skills и секретов.
 
 `tests/e2e/test_s25_schema_output.py` проверяет S2.5a-3 на реальном Nacos и scripted stub:
 
@@ -362,7 +372,7 @@ docs/                            # план, ADR, критика
 - [x] **S2.5a-1. Nacos в Docker-стенде** — ресурс `resources/nacos` (v3.3.1, named volume, healthcheck, non-root), профиль `s2.5`, env `NACOS_*`, порт `ConfigurationSource` + Nacos v3 адаптер (config, AI Prompt/Skill registry, login/`accessToken`), проверка `nacos` в `/ready`, явная ошибка `nacos_unavailable` при создании/старте нового Run, e2e на реальном контейнере.
 - [x] **S2.5a-2. Prompt/Skill/Agent Profile из Nacos и снимок Run** — Prompt и Skill через штатные AI Registry Nacos (Client API чтения, консоль/API жизненного цикла draft → review → publish), Agent Profile в Nacos Config Center (`agent.profile.<agent_id>`), детерминированная композиция Prompt+Skills с переменными, снимок `runs.profile_snapshot`, `agent_id` и идемпотентность `(agent_id, task_id)`, структурированные ошибки конфигурации, audit-сводка без текстов, запрет инструкций в production-путях (тест-гард), e2e на реальном Nacos.
 - [x] **S2.5a-3. Schema-driven JSON output из Agent Profile** — обязательная `output_schema` (draft 2020-12) в Agent Profile с линтингом (`output_schema_invalid`), динамический `StructuredDict(validate=True)` + `jsonschema` по снимку схемы, ретраи и `invalid_output` с usage/history/error, произвольный валидированный `output` в API/Postgres JSONB, снимок с полной схемой и `output_schema_sha256`, e2e двух профилей с разными схемами/Prompt/Skills, retry/invalid_output, смены схемы и отказов загрузки.
-- [ ] S2.5a (продолжение). Выбор Tool/модели из профиля (#16).
+- [x] **S2.5a-4. Профильные Tool, модель и аудит снимка** — выбор `mcp_servers`/`tools` в Agent Profile и пересечение с git Policy (невыбранные/неизвестные Tool скрыты, `deny`/`human_only`/`require_approval` не ослабляются), generic MCP-серверы и эндпоинты через `config/tools.yaml` + `MCP_SERVERS`, профильный `model` (`name`/`thinking`/`temperature`) с env-дефолтами и запретом секретов, динамический `/ready` по выбранным серверам, снимок и audit с моделью, `required_servers` и `tool_decisions`, ADR 0007 и обновлённые GUIDE/GLOSSARY, e2e профильных Tool/модели.
 - [ ] S2.5b. A2A, агенты в отдельных контейнерах, Coordinator Agent.
 - [ ] S3. Ledger: идемпотентность, Lease, read-after-crash.
 - [ ] S4. Durable HITL.

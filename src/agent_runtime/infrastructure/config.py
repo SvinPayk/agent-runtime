@@ -1,15 +1,61 @@
 """Application settings loaded from environment variables and an optional .env file."""
 
+import json
+import re
 from pathlib import Path
+from typing import cast
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_SERVER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def parse_mcp_servers(value: str) -> dict[str, str]:
+    """Parse `MCP_SERVERS`: either JSON object or comma-separated `id=url` pairs."""
+    raw = value.strip()
+    if not raw:
+        return {}
+    items: list[tuple[str, object]] = []
+    if raw.startswith("{"):
+        try:
+            parsed: object = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"MCP_SERVERS is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("MCP_SERVERS JSON must be an object mapping server id to URL")
+        for key, item in cast(dict[object, object], parsed).items():
+            items.append((str(key), item))
+    else:
+        for part in raw.split(","):
+            if "=" not in part:
+                raise ValueError("MCP_SERVERS entries must be 'id=url' pairs")
+            server_id, url = part.split("=", 1)
+            items.append((server_id, url))
+    servers: dict[str, str] = {}
+    for server_id, raw_url in items:
+        normalized_id = server_id.strip()
+        if not _SERVER_ID_PATTERN.fullmatch(normalized_id):
+            raise ValueError(f"MCP_SERVERS server id '{server_id}' must match [a-z0-9][a-z0-9_-]*")
+        if normalized_id in servers:
+            raise ValueError(f"MCP_SERVERS contains duplicate server id '{normalized_id}'")
+        if not isinstance(raw_url, str):
+            raise ValueError(f"MCP_SERVERS URL for '{normalized_id}' must be a string")
+        url = raw_url.strip()
+        if not url:
+            raise ValueError(f"MCP_SERVERS URL for '{normalized_id}' must not be blank")
+        servers[normalized_id] = url
+    return servers
 
 
 class Settings(BaseSettings):
     """Runtime configuration; secrets are wrapped in SecretStr and never printed."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # Owner/admin credentials: used by Postgres init and Alembic migrations.
     postgres_user: str
@@ -25,9 +71,11 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: SecretStr = SecretStr("")
     llm_model: str = "deepseek-flash"
+    llm_thinking: bool = False
+    llm_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
-    mcp_filesystem_url: str = "http://mcp-filesystem:3001/mcp"
-    mcp_memory_url: str = ""
+    # Generic MCP Server endpoint map: `id=url` pairs or a JSON object.
+    mcp_servers: str = ""
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
     agent_id: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -43,6 +91,23 @@ class Settings(BaseSettings):
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")
     langfuse_capture_content: bool = False
+
+    @field_validator("llm_temperature", mode="before")
+    @classmethod
+    def _empty_temperature_is_default(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _validate_mcp_servers(cls, value: str) -> str:
+        parse_mcp_servers(value)
+        return value
+
+    def mcp_server_urls(self) -> dict[str, str]:
+        """Return the validated MCP Server id -> endpoint URL mapping."""
+        return parse_mcp_servers(self.mcp_servers)
 
 
 def load_settings(*, env_file: str | Path | None = ".env") -> Settings:

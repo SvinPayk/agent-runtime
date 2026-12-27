@@ -9,6 +9,7 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_test_config_source,
+    make_test_resolver,
 )
 from tests.support.fixtures import (
     MINIMAL_OUTPUT_SCHEMA,
@@ -22,7 +23,6 @@ from tests.support.fixtures import (
     build_profile_yaml,
 )
 
-from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.ports import (
     AgentOutcome,
@@ -73,7 +73,7 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
         ids,
         audit,
         source,
-        AgentConfigResolver(source),
+        make_test_resolver(source),
         TEST_AGENT_ID,
     )
     runner = RecordingRunner()

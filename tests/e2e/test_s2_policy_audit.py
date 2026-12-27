@@ -204,7 +204,7 @@ def test_ready_checks_database_both_mcp_servers_and_nacos() -> None:
     assert body["status"] == "ready"
     assert body["checks"] == {
         "database": "ok",
-        "mcp": "ok",
+        "mcp_filesystem": "ok",
         "mcp_memory": "ok",
         "nacos": "ok",
     }

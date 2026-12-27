@@ -9,10 +9,10 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_test_config_source,
+    make_test_resolver,
 )
 
 from agent_runtime.api.app import build_app
-from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
@@ -43,7 +43,7 @@ def _app(probe: RecordingProbe) -> FastAPI:
         ids,
         audit_service,
         config_source,
-        AgentConfigResolver(config_source),
+        make_test_resolver(config_source),
         AgentId("default"),
     )
     return build_app(

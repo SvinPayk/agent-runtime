@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator
 
 from agent_runtime.domain.agent_config import (
     AgentId,
+    ModelConfig,
     ProfileSnapshot,
     PromptSnapshot,
     PromptVariable,
@@ -21,6 +22,15 @@ from agent_runtime.domain.agent_config import (
 )
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.output_schema import output_schema_sha256
+from agent_runtime.domain.tools import (
+    PolicyDecision,
+    PolicyEngine,
+    RiskTier,
+    ToolRegistry,
+    ToolSelection,
+    ToolSpec,
+    required_server_ids,
+)
 
 
 class _OutputValidator(Protocol):
@@ -108,6 +118,9 @@ def build_profile_yaml(
     output_schema: Mapping[str, object],
     name: str | None = None,
     skills: Sequence[Mapping[str, object]] = (),
+    mcp_servers: Sequence[str] | None = None,
+    tools: Sequence[str] | None = None,
+    model: Mapping[str, object] | str | None = None,
 ) -> str:
     """Render an Agent Profile YAML (Nacos dataId ``agent.profile.<agent_id>``)."""
     profile: dict[str, object] = {
@@ -117,6 +130,12 @@ def build_profile_yaml(
         "skills": [dict(skill) for skill in skills],
         "output_schema": deepcopy(dict(output_schema)),
     }
+    if mcp_servers is not None:
+        profile["mcp_servers"] = list(mcp_servers)
+    if tools is not None:
+        profile["tools"] = list(tools)
+    if model is not None:
+        profile["model"] = dict(model) if isinstance(model, Mapping) else model
     return str(
         yaml.safe_dump(profile, sort_keys=False, allow_unicode=True, default_flow_style=False)
     )
@@ -140,6 +159,40 @@ TEST_SKILL_B_CONTENT = "UNIT_SKILL_B_MARKER: second skill instructions."
 TEST_SKILL_VERSION = "1.0.0"
 TEST_PROFILE_MD5 = "md5-unit-profile"
 TEST_OUTPUT_SCHEMA = NOTES_OUTPUT_SCHEMA
+TEST_REGISTRY = ToolRegistry(
+    [
+        ToolSpec(
+            name="read_text_file",
+            server_id="filesystem",
+            risk_tier=RiskTier.READ_ONLY,
+            policy=PolicyDecision.ALLOW,
+        ),
+        ToolSpec(
+            name="list_directory",
+            server_id="filesystem",
+            risk_tier=RiskTier.READ_ONLY,
+            policy=PolicyDecision.ALLOW,
+        ),
+        ToolSpec(
+            name="search_nodes",
+            server_id="memory",
+            risk_tier=RiskTier.READ_ONLY,
+            policy=PolicyDecision.ALLOW,
+        ),
+        ToolSpec(
+            name="create_entities",
+            server_id="memory",
+            risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
+            policy=PolicyDecision.REQUIRE_APPROVAL,
+            verifier="memory.open_nodes",
+        ),
+    ]
+)
+TEST_MCP_SERVERS = {
+    "filesystem": "http://test-filesystem:3001/mcp",
+    "memory": "http://test-memory:3001/mcp",
+}
+TEST_DEFAULT_MODEL = ModelConfig(name="deepseek-flash", thinking=False, temperature=None)
 TEST_PROFILE_YAML = build_profile_yaml(
     agent_id="default",
     name="Unit test agent",
@@ -153,6 +206,7 @@ TEST_PROFILE_YAML = build_profile_yaml(
         {"name": TEST_SKILL_B_NAME, "label": "latest"},
     ],
     output_schema=TEST_OUTPUT_SCHEMA,
+    mcp_servers=["filesystem", "memory"],
 )
 TEST_RENDERED_PROMPT = "UNIT_PROMPT_MARKER_V1: use /data for operators."
 TEST_COMPOSED_INSTRUCTIONS = (
@@ -168,10 +222,15 @@ def make_test_snapshot(
     prompt_version: str = TEST_PROMPT_VERSION,
     skill_contents: tuple[str, ...] = (TEST_SKILL_A_CONTENT, TEST_SKILL_B_CONTENT),
     output_schema: dict[str, JsonValue] | None = None,
+    model: ModelConfig | None = None,
+    mcp_servers: tuple[str, ...] = ("filesystem", "memory"),
+    tools: tuple[str, ...] = (),
 ) -> ProfileSnapshot:
     """Build a deterministic test ProfileSnapshot stored on test Runs."""
     skill_names = (TEST_SKILL_A_NAME, TEST_SKILL_B_NAME)
     schema = deepcopy(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA)
+    selection = ToolSelection(servers=frozenset(mcp_servers), tools=frozenset(tools))
+    required_servers = required_server_ids(TEST_REGISTRY, selection)
     return ProfileSnapshot(
         agent_id=agent_id,
         data_id=f"agent.profile.{agent_id}",
@@ -197,6 +256,11 @@ def make_test_snapshot(
         instructions=instructions,
         output_schema=schema,
         output_schema_sha256=output_schema_sha256(schema),
+        model=model if model is not None else TEST_DEFAULT_MODEL,
+        mcp_servers=mcp_servers,
+        tools=tools,
+        required_servers=required_servers,
+        tool_decisions=PolicyEngine(TEST_REGISTRY, selection).decisions(),
     )
 
 
@@ -258,6 +322,7 @@ DEMO_PROFILE_YAML = build_profile_yaml(
         {"name": "knowledge-graph", "label": "latest"},
     ],
     output_schema=DEMO_OUTPUT_SCHEMA,
+    mcp_servers=["filesystem", "memory"],
 )
 
 

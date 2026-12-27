@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from tests.support.fakes import FakeConfigSource, make_test_config_source
+from tests.support.fakes import FakeConfigSource, make_test_config_source, make_test_resolver
 from tests.support.fixtures import (
     TEST_AGENT_ID,
     TEST_COMPOSED_INSTRUCTIONS,
@@ -24,7 +24,6 @@ from tests.support.fixtures import (
     build_profile_yaml,
 )
 
-from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.errors import AgentConfigurationError
 from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
 from agent_runtime.domain.agent_config import (
@@ -41,7 +40,7 @@ async def test_resolve_builds_deterministic_snapshot_with_versions_hashes_and_in
     None
 ):
     source = make_test_config_source()
-    resolver = AgentConfigResolver(source)
+    resolver = make_test_resolver(source)
 
     snapshot = await resolver.resolve(TEST_AGENT_ID)
     again = await resolver.resolve(TEST_AGENT_ID)
@@ -108,7 +107,7 @@ async def test_resolve_selects_prompt_version_and_profile_variable_override() ->
         label="latest",
     )
 
-    snapshot = await AgentConfigResolver(source).resolve(AgentId("default"))
+    snapshot = await make_test_resolver(source).resolve(AgentId("default"))
 
     assert snapshot.prompt.version == "2.0.0"
     assert snapshot.prompt.label is None
@@ -119,7 +118,7 @@ async def test_resolve_selects_prompt_version_and_profile_variable_override() ->
 
 async def test_resolve_reports_missing_profile_without_fallback() -> None:
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(FakeConfigSource()).resolve(AgentId("missing-agent"))
+        await make_test_resolver(FakeConfigSource()).resolve(AgentId("missing-agent"))
 
     error = exc_info.value
     assert error.code == "agent_profile_not_found"
@@ -138,7 +137,7 @@ async def test_resolve_reports_invalid_profile() -> None:
     )
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     assert exc_info.value.code == "agent_profile_invalid"
     assert "agent.profile.default" in exc_info.value.message
@@ -154,7 +153,7 @@ async def test_resolve_reports_missing_prompt_reference() -> None:
     source.prompt_labels.clear()
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     error = exc_info.value
     assert error.code == "prompt_not_found"
@@ -167,7 +166,7 @@ async def test_resolve_reports_missing_skill_reference() -> None:
     del source.skills[(TEST_SKILL_B_NAME, TEST_SKILL_VERSION)]
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     error = exc_info.value
     assert error.code == "skill_not_found"
@@ -186,7 +185,7 @@ async def test_resolve_reports_missing_prompt_variable() -> None:
     )
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     error = exc_info.value
     assert error.code == "prompt_variable_missing"
@@ -201,7 +200,7 @@ async def test_resolve_reports_empty_or_unversioned_skill() -> None:
     )
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     assert exc_info.value.code == "skill_invalid"
 
@@ -211,7 +210,7 @@ async def test_resolve_reports_empty_or_unversioned_skill() -> None:
     )
 
     with pytest.raises(AgentConfigurationError) as exc_info_unversioned:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     assert exc_info_unversioned.value.code == "skill_invalid"
 
@@ -238,7 +237,7 @@ async def test_resolve_maps_invalid_output_schema_to_output_schema_invalid() -> 
     )
 
     with pytest.raises(AgentConfigurationError) as exc_info:
-        await AgentConfigResolver(source).resolve(TEST_AGENT_ID)
+        await make_test_resolver(source).resolve(TEST_AGENT_ID)
 
     error = exc_info.value
     assert error.code == "output_schema_invalid"

@@ -1,6 +1,6 @@
-"""Pydantic AI + DeepSeek adapter executing a Run with snapshotted instructions and schema."""
+"""Pydantic AI + DeepSeek adapter executing a Run with its snapshotted config and Tools."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import cast
 
@@ -36,15 +36,26 @@ from agent_runtime.application.ports import (
     DeferredApproval,
 )
 from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.agent_config import ModelConfig
 from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
 from agent_runtime.infrastructure.tool_gate_toolset import (
     AgentRunDeps,
+    build_gated_toolset,
     build_policy_hooks,
     build_policy_refusal_toolset,
 )
+
+type ModelFactory = Callable[[ModelConfig], Model | None]
+type ToolsetFactory = Callable[[str, str, ToolGate], AbstractToolset[AgentRunDeps]]
+
+
+def _default_toolset_factory(
+    server_id: str, url: str, gate: ToolGate
+) -> AbstractToolset[AgentRunDeps]:
+    return build_gated_toolset(server_id=server_id, url=url, gate=gate)
 
 
 def _failure_details(exc: AgentRunError) -> tuple[JsonValue | None, RunUsage | None]:
@@ -77,46 +88,115 @@ def _execution_error(code: str, message: str, exc: AgentRunError) -> AgentExecut
     )
 
 
-def build_deepseek_model(settings: Settings) -> Model | None:
-    """Build the DeepSeek chat model, or None when no API key is configured."""
-    api_key = settings.llm_api_key.get_secret_value()
-    if not api_key:
-        return None
-    provider = DeepSeekProvider(api_key=api_key, base_url=settings.llm_base_url)
-    return DeepSeekChatModel(settings.llm_model, provider=provider)
+def _is_mcp_connection_failure(exc: BaseException) -> bool:
+    """Whether an exception chain describes a failure to reach a selected MCP Server."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ConnectionError, TimeoutError, OSError)):
+            return True
+        failure_type = type(current).__name__.lower()
+        module_root = type(current).__module__.split(".", 1)[0]
+        if "connect" in failure_type and module_root in {
+            "httpx",
+            "httpx2",
+            "httpcore",
+            "httpcore2",
+        }:
+            return True
+        message = str(current).lower()
+        if "failed to connect" in message:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+class DeepSeekModelFactory:
+    """Builds the env-configured DeepSeek model for each Run's snapshotted model name."""
+
+    def __init__(self, *, api_key: str, base_url: str) -> None:
+        self._api_key = api_key
+        self._base_url = base_url
+
+    def __call__(self, config: ModelConfig) -> Model | None:
+        """Return a DeepSeek chat model for the chosen name, or None without an API key."""
+        if not self._api_key:
+            return None
+        provider = DeepSeekProvider(api_key=self._api_key, base_url=self._base_url)
+        return DeepSeekChatModel(config.name, provider=provider)
+
+
+def build_deepseek_model_factory(settings: Settings) -> DeepSeekModelFactory:
+    """Build a model factory holding the env-only DeepSeek credentials."""
+    return DeepSeekModelFactory(
+        api_key=settings.llm_api_key.get_secret_value(),
+        base_url=settings.llm_base_url,
+    )
 
 
 class PydanticAIAgentRunner:
-    """AgentRunner adapter: typed output, gated MCP tools, usage and HITL pauses."""
+    """AgentRunner adapter: per-Run model/Tools, gated MCP tools, usage and HITL pauses."""
 
     def __init__(
         self,
         *,
-        model: Model | None,
-        toolsets: Sequence[AbstractToolset[AgentRunDeps]],
         gate: ToolGate,
+        model_factory: ModelFactory,
+        mcp_servers: Mapping[str, str] | None = None,
+        toolset_factory: ToolsetFactory | None = None,
     ) -> None:
-        self._model = model
         self._gate = gate
-        self._toolsets = list(toolsets)
-        self._refusal_toolset = build_policy_refusal_toolset(gate)
+        self._model_factory = model_factory
+        self._mcp_servers = dict(mcp_servers or {})
+        self._toolset_factory: ToolsetFactory = toolset_factory or _default_toolset_factory
+
+    def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
+        toolsets: list[AbstractToolset[AgentRunDeps]] = []
+        for server_id in task.required_servers:
+            url = self._mcp_servers.get(server_id, "").strip()
+            if not url:
+                raise AgentExecutionError(
+                    "mcp_server_unavailable",
+                    f"MCP server '{server_id}' selected by the Run snapshot has no configured "
+                    "endpoint",
+                )
+            if not url.startswith(("http://", "https://")):
+                raise AgentExecutionError(
+                    "mcp_server_unavailable",
+                    f"MCP server '{server_id}' selected by the Run snapshot has an unsupported "
+                    "endpoint; expected an http(s) URL",
+                )
+            toolsets.append(self._toolset_factory(server_id, url, gate))
+        return toolsets
 
     async def run(self, task: AgentTask) -> AgentResult:
-        """Execute one Run with its snapshotted instructions/schema and return result or pause."""
-        if self._model is None:
+        """Execute one Run with its snapshotted instructions/schema/model/Tools."""
+        model = self._model_factory(task.model)
+        if model is None:
             raise AgentExecutionError(
                 "llm_not_configured",
                 "LLM_API_KEY is not configured; live DeepSeek runs are unavailable",
             )
+        gate = self._gate.scoped(task.tool_selection)
+        toolsets = self._toolsets_for(task, gate)
+        refusal_toolset = build_policy_refusal_toolset(gate)
         structured_output = StructuredDict(deepcopy(task.output_schema), validate=True)
+        if task.model.temperature is None:
+            model_settings = ModelSettings(thinking=task.model.thinking)
+        else:
+            model_settings = ModelSettings(
+                thinking=task.model.thinking,
+                temperature=task.model.temperature,
+            )
         agent: Agent[AgentRunDeps, object] = Agent(
-            self._model,
+            model,
             output_type=[structured_output, DeferredToolRequests],
             instructions=task.instructions,
-            toolsets=[*self._toolsets, self._refusal_toolset],
+            toolsets=[*toolsets, refusal_toolset],
             capabilities=[build_policy_hooks()],
             deps_type=AgentRunDeps,
-            model_settings=ModelSettings(thinking=False),
+            model_settings=model_settings,
         )
         task_id = str(task.idempotency_key)
         try:
@@ -157,6 +237,15 @@ class PydanticAIAgentRunner:
             raise _execution_error(
                 "agent_error", f"Agent run failed: {type(exc).__name__}", exc
             ) from exc
+        except RuntimeError as exc:
+            if _is_mcp_connection_failure(exc):
+                raise AgentExecutionError(
+                    "mcp_server_unavailable",
+                    "An MCP server selected by the Run snapshot is unreachable",
+                ) from exc
+            raise AgentExecutionError(
+                "agent_error", f"Agent run failed: {type(exc).__name__}"
+            ) from exc
 
         agent_usage = result.usage
         usage = RunUsage(
@@ -179,7 +268,7 @@ class PydanticAIAgentRunner:
             approvals: list[DeferredApproval] = []
             for part in output.approvals:
                 args_dict = part.args_as_dict()
-                await self._gate.request_approval(
+                await gate.request_approval(
                     run_id=task.run_id,
                     task_id=task_id,
                     tool_call_id=part.tool_call_id,

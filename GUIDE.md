@@ -1,4 +1,4 @@
-# Гайд: как запустить и проверить Agent Runtime (S0–S2.5a-3)
+# Гайд: как запустить и проверить Agent Runtime (S0–S2.5a-4)
 
 Практическое руководство по текущему состоянию проекта. Подробные детали и таблица переменных — в [README.md](README.md), план — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), решения — в [docs/adr/](docs/adr/).
 
@@ -12,11 +12,12 @@
 | **S2.5a-1** | Локальный Nacos 3.3.1 как Docker-ресурс (профиль `s2.5`, свой Dockerfile, named volume `nacos-data`, healthcheck, non-root), порт чтения конфигурации в `application` и Nacos v3 адаптер в `infrastructure` (логин/`accessToken`, config, AI Prompt/Skill Registry), проверка `nacos` в `/ready`, явная ошибка `nacos_unavailable` для новых Runs при недоступном Nacos. |
 | **S2.5a-2** | Prompt, Skill и Agent Profile управляются в Nacos (AI Prompt/Skill Registry + Config Center) без текстов инструкций в коде; итоговые инструкции Run собираются детерминированно (Prompt + Skills в объявленном порядке, подстановка переменных); Run хранит `agent_id` и снимок профиля/промпта/скиллов (версии/хэши/инструкции); `POST /runs` принимает опциональный `agent_id`, идемпотентность ограничена `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id` и сводку снимка без текстов и секретов. |
 | **S2.5a-3** | Schema-driven JSON output: обязательная `output_schema` (JSON Schema draft 2020-12) в Agent Profile линтуется при загрузке (`output_schema_invalid` при ошибке), Pydantic AI динамически строит structured output по снимку схемы (`StructuredDict(validate=True)` + `jsonschema`), невалидный ответ модели возвращается ей на исправление, после retry — `failed`/`invalid_output` с сохранёнными usage/history/error; `output` в API и Postgres JSONB — произвольный валидированный JSON-объект; снимок хранит полную схему и её SHA-256, audit-сводка — только хэш. |
+| **S2.5a-4** | Профильные Tool и модель: Agent Profile выбирает `mcp_servers` и/или `tools`, эффективные Tool — пересечение с git Policy (невыбранный/неизвестный скрыт и не исполняется, `deny`/`human_only`/`require_approval` не ослабляются); MCP-серверы и эндпоинты задаются реестром + `MCP_SERVERS` без захардкоженных имён в ядре; `model` (`name`/`thinking`/`temperature`) задаётся профилем с env-дефолтами, `LLM_BASE_URL`/`LLM_API_KEY` только в env, секреты в профиле отклоняются; снимок и audit `run.created` обогащены моделью, требуемыми серверами и решениями Policy по Tool; `/ready` проверяет `mcp_<server_id>` по выбору профиля контейнера. |
 
 Важно понимать границы текущего состояния:
 
 - **Инструкций и промптов в production-коде нет**: `src/`, `config/`, `examples/` не содержат текстов инструкций, имени `notes_agent`, удалённого единого класса результата заметок и демо-сценария заметок; это проверяет тест-гард `tests/unit/test_no_instructions.py`. Демо-конфигурация заметок (Prompt `notes-base`, Skills `notes-reading`/`knowledge-graph`, Agent Profile `agent.profile.default` с `output_schema`) вводится в Nacos по шагам раздела 3.2. Без профиля/промпта/скилла/валидной схемы в Nacos новый Run не создаётся: возвращается структурированная ошибка `503`, fallback-инструкций и fallback-схемы нет.
-- **Результат Run — произвольный JSON-объект по `output_schema` профиля**: ядро не знает про заметки; другой агент с другой схемой и другим Prompt/Skills добавляется только конфигурацией в Nacos. Выбор Tool и модели из профиля — следующий тикет S2.5a (#16); пока агент видит разрешённые `config/tools.yaml` Tool.
+- **Результат Run — произвольный JSON-объект по `output_schema` профиля**: ядро не знает про заметки; другой агент с другой схемой, Prompt/Skills, набором Tool и моделью добавляется только конфигурацией в Nacos. Профиль видит только выбранные им Tool из разрешённых `config/tools.yaml`; профиль без `mcp_servers`/`tools` не видит ни одного Tool. Имена MCP-серверов и их эндпоинты не захардкожены в ядре: серверы перечислены в `config/tools.yaml`, эндпоинты — в env `MCP_SERVERS`.
 - Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются**: Run останавливается в `waiting_hitl`, создаётся pending Approval. Одобрение/отклонение и resume Run появятся в S4; снимок ожидающего Run уже сохранён в `runs.profile_snapshot`.
 - Ledger/Lease/read-after-crash — S3; бюджеты, отмена, Langfuse и мини-eval — S5.
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
@@ -42,9 +43,10 @@ POSTGRES_APP_PASSWORD=change-me-app
 LLM_BASE_URL=https://api.deepseek.com
 LLM_API_KEY=<ваш ключ DeepSeek>
 LLM_MODEL=deepseek-flash
+LLM_THINKING=false
+LLM_TEMPERATURE=
 
-MCP_FILESYSTEM_URL=http://mcp-filesystem:3001/mcp
-MCP_MEMORY_URL=http://mcp-memory:3001/mcp
+MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp
 
 # Профиль агента, который обслуживает контейнер по умолчанию (dataId agent.profile.<AGENT_ID>)
 AGENT_ID=default
@@ -65,8 +67,9 @@ NACOS_AUTH_IDENTITY_VALUE=change-me-identity-value
 Пояснения:
 
 - `POSTGRES_USER` — admin/owner для init и Alembic; `POSTGRES_APP_USER` — restricted-роль, под которой работает runtime. На `audit_events` у неё только `SELECT`/`INSERT`.
-- `MCP_MEMORY_URL` должен быть **пустым** для профилей `s0`/`s1` (там нет контейнера `mcp-memory`) и равен `http://mcp-memory:3001/mcp` для `s2/s2.5+`.
+- `MCP_SERVERS` — карта `id=url` через запятую (или JSON-объект) для MCP-серверов из `config/tools.yaml`. Для `s0`/`s1` без `mcp-memory` оставьте только `filesystem=...`; для `s2/s2.5+` добавьте `memory=http://mcp-memory:3001/mcp` (как в `.env.example` для s2.5 удобнее сразу указать оба сервера). Сервер, выбранный профилем, но отсутствующий в `MCP_SERVERS`, даёт структурированную ошибку `mcp_server_unavailable`.
 - `NACOS_URL`/`NACOS_NAMESPACE`/`NACOS_GROUP`/`NACOS_USERNAME`/`NACOS_PASSWORD` читает `agent-runtime`; `NACOS_CONSOLE_PORT`, `NACOS_AUTH_TOKEN`, `NACOS_AUTH_IDENTITY_KEY/VALUE` нужны локальному контейнеру Nacos. Секреты храните только в `.env`; в `.env.example` — имена и локальные примеры-заглушки. `NACOS_AUTH_TOKEN` — Base64, декодирующийся минимум в 32 байта.
+- `LLM_THINKING`/`LLM_TEMPERATURE` — глобальные дефолты несекретных `model`-настроек; профиль может переопределить `name`/`thinking`/`temperature`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env и в профиль не попадают.
 - `deepseek-chat` — устаревший legacy-алиас, по умолчанию используется `deepseek-flash` (см. ADR 0004).
 - Переменные окружения оболочки имеют приоритет над `.env` при подстановке в compose.
 
@@ -90,8 +93,10 @@ uv run runtime health
 Ожидаемый `/ready`:
 
 ```json
-{"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 ```
+
+Ключи MCP-проверок строятся динамически как `mcp_<server_id>` по серверам, выбранным профилем контейнера (`AGENT_ID`), а не по захардкоженным именам. Если профиль или Nacos недоступны, проверяются все серверы из `MCP_SERVERS`, чтобы отказ Nacos не скрывал состояние MCP.
 
 На хост опубликованы только loopback-порт API `127.0.0.1:8000` и консоль Nacos `127.0.0.1:8080`; Postgres, Client/Admin API Nacos (`8848`), gRPC (`9848`) и MCP-серверы доступны только внутри docker-сети.
 
@@ -108,7 +113,7 @@ uv run runtime health
 ```powershell
 docker compose --profile s2.5 stop nacos
 curl.exe -i http://127.0.0.1:8000/ready
-# 503 {"status":"not_ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"unavailable"}}
+# 503 {"status":"not_ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"unavailable"}}
 curl.exe http://127.0.0.1:8000/health
 # 200 {"status":"ok"}
 uv run runtime run "Read notes" --key nacos-down-demo
@@ -184,6 +189,9 @@ skills:
     label: latest
   - name: knowledge-graph
     label: latest
+mcp_servers:
+  - filesystem
+  - memory
 output_schema:
   $schema: https://json-schema.org/draft/2020-12/schema
   title: NotesReport
@@ -231,7 +239,25 @@ output_schema:
       additionalProperties: false
 ```
 
-Профиль ссылается на Prompt и Skills по `version` или `label` (ровно одно из двух; можно не указывать — тогда берётся последняя online-версия). `variables` в профиле переопределяют `defaultValue` переменных Prompt. Формат строгий: неизвестные поля (включая `api_key`/секреты) и невалидный YAML отклоняются ошибкой `agent_profile_invalid`; ссылки на отсутствующий Prompt/Skill — `prompt_not_found`/`skill_not_found`; неразрешённая переменная — `prompt_variable_missing`. `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` остаются только в env и в профиль не попадают.
+Профиль ссылается на Prompt и Skills по `version` или `label` (ровно одно из двух; можно не указывать — тогда берётся последняя online-версия). `variables` в профиле переопределяют `defaultValue` переменных Prompt. Формат строгий: неизвестные поля (включая `api_key`/секреты) и невалидный YAML отклоняются ошибкой `agent_profile_invalid`; ссылки на отсутствующий Prompt/Skill — `prompt_not_found`/`skill_not_found`; неразрешённая переменная — `prompt_variable_missing`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env и в профиль не попадают. Для профиля `s1` (где нет контейнера `mcp-memory`) уберите `memory` из `mcp_servers`.
+
+**Выбор Tool и модели профилем.** Поля `mcp_servers` и/или `tools` задают поверхность агента, а `model` — модель и несекретные настройки:
+
+```yaml
+# Только чтение одного файла: конкретный Tool без всего сервера
+mcp_servers: []
+tools:
+  - read_text_file
+model:
+  name: deepseek-flash
+  thinking: false
+  temperature: 0.2
+```
+
+- `mcp_servers` открывает все разрешённые git-Policy Tool перечисленных серверов; `tools` открывает конкретные Tool (и подключает их серверы). Эффективные Tool — пересечение с `config/tools.yaml`: `deny`/`human_only`/`require_approval` нельзя ослабить, невыбранный Tool не показывается модели и не исполняется (вызов получает структурированный отказ `tool_unavailable` и `policy.denied` с причиной `not_selected_by_profile`). Профиль без `mcp_servers`/`tools` не видит ни одного Tool.
+- Неизвестный сервер/Tool, дубликаты, невалидный `model` или секретоподобное поле (`api_key`, `password`, `token`, `secret`, `credential`, …) дают `503`/`agent_profile_invalid` без создания Run. Выбранный сервер без эндпоинта в `MCP_SERVERS` даёт `503`/`mcp_server_unavailable`.
+- `model` можно задать строкой (`model: deepseek-flash`) или объектом `{name, thinking, temperature}`; незаданные поля наследуются от env-дефолтов `LLM_MODEL`, `LLM_THINKING`, `LLM_TEMPERATURE`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env.
+- Снимок Run фиксирует выбранную модель (`model`), `mcp_servers`, `tools`, `required_servers` и `tool_decisions` по каждому зарегистрированному Tool; audit `run.created` содержит `agent_id`, `model` и сводку снимка с хэшами/версиями, `required_servers` и `tool_decisions` без текстов Prompt/Skills, полной схемы и секретов. Правки профиля в Nacos влияют только на новые Runs.
 
 `output_schema` — **обязательное** поле Agent Profile: JSON Schema draft 2020-12 с корнем `type: object`. Она линтуется при загрузке профиля (`POST /runs`), а ошибка возвращается как `503 {"error":{"code":"output_schema_invalid","message":"..."}}` с dataId профиля и без создания Run. Поддерживаются:
 
@@ -312,7 +338,7 @@ Audit-цепочка чтения:
 uv run runtime audit <run_id>
 ```
 
-В ней будут `run.created` и `tool.called` для реальных вызовов `mcp-filesystem`. Payload `run.created` содержит `agent_id` и `profile_snapshot`-сводку (общий hash снимка, версии/хэши профиля, Prompt, Skills и `output_schema_sha256`), но **не** полные тексты Prompt/Skills, не полную схему и не секреты.
+В ней будут `run.created` и `tool.called` для реальных вызовов `mcp-filesystem`. Payload `run.created` содержит `agent_id`, выбранную `model` и `profile_snapshot`-сводку (общий hash снимка, версии/хэши профиля, Prompt, Skills, `output_schema_sha256`, `required_servers` и `tool_decisions` — эффективные решения Policy по Tool), но **не** полные тексты Prompt/Skills, не полную схему, не аргументы Tool и не секреты.
 
 Проверка влияния Nacos на новые Runs: измените Prompt (например, опубликуйте версию `2.0.0` и обновите label `latest`) или `output_schema` в профиле, затем отправьте новый Run с тем же агентом — stub/модель получит новые инструкции и/или новую схему output-tool, а `profile_snapshot` старого Run и его audit останутся прежними. Если в профиле указан `version: '1.0.0'` вместо `label: latest`, новые Runs продолжат использовать закреплённую версию.
 
@@ -356,7 +382,7 @@ uv run runtime audit <run_id>
 
 ### 4.4. Запрещённые инструменты
 
-Модель видит только разрешённые `config/tools.yaml` инструменты. Удаление/изменение сущностей (`delete_entities`, `delete_observations`, …) и запись файлов (`write_file`, `edit_file`, …) скрыты. Даже если модель назовёт скрытый Tool, MCP не вызывается: модель получает структурированный отказ `{tool, code, message, next_action}`, а в аудит пишется `policy.denied`.
+Модель видит только разрешённые `config/tools.yaml` инструменты, выбранные профилем (`mcp_servers`/`tools`). Удаление/изменение сущностей (`delete_entities`, `delete_observations`, …), запись файлов (`write_file`, `edit_file`, …) и любые Tool вне выбора профиля скрыты. Даже если модель назовёт скрытый Tool, MCP не вызывается: модель получает структурированный отказ `{tool, code, message, next_action}`, а в аудит пишется `policy.denied` (`unknown_tool` для незарегистрированного или `not_selected_by_profile` для известного, но не выбранного Tool).
 
 ## 5. Сценарий B — без ключа DeepSeek (scripted stub)
 
@@ -385,7 +411,7 @@ uv run python -m tests.support.llm_stub --port 18089
 ```powershell
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
-$env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
+$env:MCP_SERVERS = "filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp"
 docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 ```
@@ -395,7 +421,7 @@ uv run pytest -m e2e
 ```powershell
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
-$env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
+$env:MCP_SERVERS = "filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp"
 docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 ```
@@ -445,7 +471,7 @@ ERROR:  permission denied for table audit_events
 
 ## 7. Реестр инструментов и Policy
 
-Файл `config/tools.yaml` — единственный источник правды для Tool:
+Файл `config/tools.yaml` — единственный источник правды для Tool и состава MCP-серверов; эндпоинты серверов задаются env `MCP_SERVERS` (пары `id=url` или JSON-объект). Серверы и Tool не захардкожены в ядре:
 
 - `risk_tier`: `read_only | idempotent_write | non_idempotent_write | human_only`;
 - `policy`: `allow | deny | require_approval | human_only`;
@@ -454,6 +480,7 @@ ERROR:  permission denied for table audit_events
 Правила:
 
 - Tool вне реестра → `deny` (deny-by-default) и модели не показывается.
+- Tool вне выбора профиля (`mcp_servers`/`tools`) скрыт, даже если разрешён в git; попытка вызова даёт `policy.denied`/`not_selected_by_profile`.
 - `allow` → показывается и исполняется, аудит `tool.called`.
 - `require_approval` → показывается, но вызов создаёт pending HITL, Run → `waiting_hitl`, MCP не вызывается.
 - `deny` / `human_only` → не показывается и не исполняется; попытка вызывает структурированный отказ и `policy.denied`.
@@ -471,8 +498,8 @@ docker compose --profile s2.5 up -d --build --wait
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/health` | liveness (всегда `200`, пока процесс жив) |
-| `GET` | `/ready` | готовность Postgres + настроенных MCP + Nacos (`503` если что-то недоступно, с `nacos: unavailable` при недоступном Nacos) |
-| `POST` | `/runs` `{agent_id?, task, idempotency_key}` | создать Task/Run: `202` новый, `200` повторный ключ в рамках агента, `422` невалидный `agent_id`/`task`, `503` `nacos_unavailable` или структурированная ошибка конфигурации (`agent_profile_not_found`/`agent_profile_invalid`/`output_schema_invalid`/`prompt_not_found`/`skill_not_found`/`prompt_variable_missing`/`skill_invalid`) |
+| `GET` | `/ready` | готовность Postgres + Nacos + MCP-серверов, выбранных профилем контейнера (`mcp_<server_id>`), `503` если что-то недоступно |
+| `POST` | `/runs` `{agent_id?, task, idempotency_key}` | создать Task/Run: `202` новый, `200` повторный ключ в рамках агента, `422` невалидный `agent_id`/`task`, `503` `nacos_unavailable`/`mcp_server_unavailable` или структурированная ошибка конфигурации (`agent_profile_not_found`/`agent_profile_invalid`/`output_schema_invalid`/`prompt_not_found`/`skill_not_found`/`prompt_variable_missing`/`skill_invalid`) |
 | `GET` | `/runs/{run_id}` | `agent_id`, статус, `output` (валидированный JSON-объект по `output_schema`), `usage`, `error` |
 | `GET` | `/runs/{run_id}/audit` | упорядоченная цепочка Audit event Run |
 | `GET` | `/hitl?status=pending` | очередь HITL-запросов |
@@ -517,7 +544,7 @@ uv run pytest -m e2e          # e2e-тесты против поднятого s
 uv run pytest -m llm          # живой DeepSeek; пропускается без LLM_API_KEY
 ```
 
-E2E-набор проверяет S0, S1, S2, S2.5a-1, S2.5a-2 и S2.5a-3: readiness (database/mcp/mcp_memory/nacos), валидированный JSON-результат по JSON Schema профиля, идемпотентность (включая область `(agent_id, task_id)`), allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку, запрет `UPDATE`/`DELETE` для роли приложения; Nacos: создание/чтение конфига через Console API, `/ready` `200`; остановку Nacos → `/ready` `503`, `/health` `200` и `503 nacos_unavailable` на `POST /runs`; возврат Nacos → снова `/ready` `200`; Prompt/Skill/Agent Profile через API Nacos (жизненный цикл draft → review → publish, ZIP Skill с `SKILL.md` и опциональным файлом), композицию инструкций в stub, смену Prompt/Schema в Nacos только для новых Runs, закреплённую версию, снимок в `runs.profile_snapshot` (включая `output_schema` и `output_schema_sha256`), audit без текстов и полной схемы, `agent_id` в `GET /runs/{id}`, структурированные ошибки отсутствующего/невалидного профиля, схемы (`output_schema_invalid`) и промпта; два Agent Profile с разными JSON Schema и разными Prompt/Skills работают без изменения кода и возвращают `output` своей формы; retry после ошибки схемы и `INVALID_OUTPUT` → `failed`/`invalid_output` с сохранёнными usage/history; рекурсивная/неподдерживаемая схема отклоняется на `POST /runs` с `503`/`output_schema_invalid`. Юнит-гард `tests/unit/test_no_instructions.py` проверяет отсутствие инструкций, имени `notes_agent` и удалённого `NotesReport`/`domain/reports` в `src/`, `config/` и `examples/`.
+E2E-набор проверяет S0, S1, S2, S2.5a-1, S2.5a-2, S2.5a-3 и S2.5a-4: readiness (database, `mcp_<server_id>` по выбору профиля, nacos), валидированный JSON-результат по JSON Schema профиля, идемпотентность (включая область `(agent_id, task_id)`), allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку, запрет `UPDATE`/`DELETE` для роли приложения; Nacos: создание/чтение конфига через Console API, `/ready` `200`; остановку Nacos → `/ready` `503`, `/health` `200` и `503 nacos_unavailable` на `POST /runs`; возврат Nacos → снова `/ready` `200`; Prompt/Skill/Agent Profile через API Nacos (жизненный цикл draft → review → publish, ZIP Skill с `SKILL.md` и опциональным файлом), композицию инструкций в stub, смену Prompt/Schema в Nacos только для новых Runs, закреплённую версию, снимок в `runs.profile_snapshot` (включая `output_schema`, `output_schema_sha256`, `model`, `required_servers` и `tool_decisions`), audit без текстов и полной схемы, `agent_id` в `GET /runs/{id}`, структурированные ошибки отсутствующего/невалидного профиля, схемы (`output_schema_invalid`), промпта, неизвестного сервера/Tool и секретных полей (`agent_profile_invalid`); два Agent Profile с разными JSON Schema и разными Prompt/Skills работают без изменения кода и возвращают `output` своей формы; retry после ошибки схемы и `INVALID_OUTPUT` → `failed`/`invalid_output` с сохранёнными usage/history; рекурсивная/неподдерживаемая схема отклоняется на `POST /runs` с `503`/`output_schema_invalid`; профиль с ограниченным набором Tool и другой моделью (`deepseek-alt-model`, `temperature`, `thinking`) работает, скрытые Tool отсутствуют в запросе к модели, неизвестный/запрещённый Tool не даёт доступа, `require_approval` из профиля не ослабляется, снимок и audit содержат модель и решения Policy по Tool. Юнит-гард `tests/unit/test_no_instructions.py` проверяет отсутствие инструкций, имени `notes_agent` и удалённого `NotesReport`/`domain/reports` в `src/`, `config/` и `examples/`.
 
 ## 10. Остановка и сброс
 
@@ -534,4 +561,4 @@ docker compose --profile s2.5 down -v
 - Архитектура и принципы: [PRINCIPLES.md](PRINCIPLES.md), [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr/).
 - Решения S1/S2: [ADR 0004](docs/adr/0004-pydantic-ai-v2-toolset-and-deepseek-model.md), [ADR 0005](docs/adr/0005-policy-toolgate-and-append-only-audit.md).
 - Внешнее управление промптами, схемой результата и запрет инструкций в коде: [ADR 0006](docs/adr/0006-external-prompts-nacos-no-instructions-in-code.md).
-- Дальше по S2.5: выбор Tool/модели профилем (#16), затем A2A/Coordinator (S2.5b); после них — S3 Ledger/Lease/read-after-crash, S4 durable HITL (approve/reject/answer/confirm, verification), S5 бюджеты/отмена/Langfuse и мини-eval.
+- Дальше по S2.5: A2A/Coordinator и отдельные контейнеры агентов (S2.5b); после них — S3 Ledger/Lease/read-after-crash, S4 durable HITL (approve/reject/answer/confirm, verification), S5 бюджеты/отмена/Langfuse и мини-eval.

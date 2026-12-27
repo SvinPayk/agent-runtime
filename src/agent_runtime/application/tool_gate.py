@@ -13,6 +13,7 @@ from agent_runtime.domain.tools import (
     PolicyEvaluation,
     RefusalCode,
     ToolRefusal,
+    ToolSelection,
 )
 
 
@@ -23,6 +24,14 @@ class ToolGate:
         self._policy = policy
         self._audit = audit
         self._hitl = hitl
+
+    def scoped(self, selection: ToolSelection) -> "ToolGate":
+        """Return a ToolGate narrowed to one Agent Profile's Tool selection."""
+        return ToolGate(
+            policy=self._policy.with_selection(selection),
+            audit=self._audit,
+            hitl=self._hitl,
+        )
 
     def evaluate(self, tool_name: str) -> PolicyEvaluation:
         """Evaluate the Policy for a Tool name."""

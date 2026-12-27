@@ -49,3 +49,20 @@ def test_domain_and_application_do_not_import_io_or_outer_layers() -> None:
                     offenders.append(f"{path.relative_to(SRC)} imports {module}")
 
     assert offenders == []
+
+
+def test_core_does_not_hardcode_scenario_mcp_server_names() -> None:
+    forbidden_literals = {"filesystem", "memory"}
+    offenders: list[str] = []
+    for package in CORE_PACKAGES:
+        for path in sorted((SRC / package).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in forbidden_literals
+                ):
+                    offenders.append(f"{path.relative_to(SRC)} hardcodes {node.value!r}")
+
+    assert offenders == []
