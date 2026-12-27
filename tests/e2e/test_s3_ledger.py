@@ -137,8 +137,8 @@ def _seed_expired_ledger_row(*, key: str, args: dict[str, object]) -> str:
     run_insert = psql_as_app(
         "INSERT INTO runs (id, agent_id, task_id, input, status, message_history, budget, "
         "usage, created_at, updated_at) "
-        f"VALUES ('{dummy_run_id}', 'default', '{key}', 'crashed ledger seed', 'completed', "
-        "'[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now())",
+        f"VALUES ('{dummy_run_id}', 'ledger-seed', '{key}', 'crashed ledger seed', "
+        "'completed', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now())",
         profile="s3",
     )
     assert run_insert.returncode == 0, f"{run_insert.stdout}\n{run_insert.stderr}"
