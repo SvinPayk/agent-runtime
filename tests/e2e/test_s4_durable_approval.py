@@ -109,6 +109,30 @@ def _hitl_for_run(
     return [item for item in _hitl_queue(client, status) if item["run_id"] == run_id]
 
 
+def _wait_for_pending_hitl(
+    client: httpx.Client,
+    run_id: str,
+    *,
+    kind: str,
+    timeout_s: float = 60.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last: list[dict[str, object]] = []
+    while time.monotonic() < deadline:
+        last = _hitl_for_run(client, run_id)
+        matching = [item for item in last if item["kind"] == kind]
+        if len(matching) == 1:
+            return matching[0]
+        time.sleep(0.2)
+    raise AssertionError(
+        f"Run {run_id} did not get one pending {kind} HITL in {timeout_s}s; last: {last}"
+    )
+
+
+def _event_types(events: list[dict[str, object]]) -> list[str]:
+    return [str(event["event_type"]) for event in events]
+
+
 def _audit(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
     response = client.get(f"/runs/{run_id}/audit")
     assert response.status_code == 200, response.text
@@ -245,10 +269,6 @@ def _assert_valid_notes(run: dict[str, object]) -> dict[str, object]:
     return output
 
 
-def _event_types(events: list[dict[str, object]]) -> list[str]:
-    return [str(event["event_type"]) for event in events]
-
-
 def test_s4_stack_is_ready_with_both_mcp_servers() -> None:
     with _client() as client:
         response = client.get("/ready")
@@ -262,7 +282,7 @@ def test_s4_stack_is_ready_with_both_mcp_servers() -> None:
     assert checks["nacos"] == "ok"
 
 
-def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledger(
+def test_approval_survives_runtime_kill_and_approve_then_confirm_completes_once(
     stub: RunningStub,
 ) -> None:
     token = uuid4().hex[:12]
@@ -345,11 +365,54 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
     assert resolved_body["decided_by"] == "user"
 
     with _client() as client:
+        verification_item = _wait_for_pending_hitl(client, run_id, kind="verification")
+        assert verification_item["status"] == "pending"
+        assert verification_item["tool_name"] == "create_entities"
+        assert verification_item["tool_call_id"] == "call_s4_create"
+        verification_id = str(verification_item["id"])
+        verification_payload = cast(dict[str, object], verification_item["payload"])
+        assert verification_payload["tool"] == "create_entities"
+        assert verification_payload["args"] == {
+            "entities": [
+                {
+                    "name": entity_name,
+                    "entityType": "note",
+                    "observations": [f"S4 observation {token}"],
+                }
+            ]
+        }
+        receipt = cast(dict[str, object], verification_payload["read_back"])
+        assert receipt["outcome"] == "applied"
+        assert isinstance(receipt["result"], (dict, list, str))
+        assert verification_item["expires_at"] is not None
+        assert verification_item["response"] is None
+        still_waiting = _wait_for_status(client, run_id, {"waiting_hitl"})
+        assert still_waiting["status"] == "waiting_hitl"
+        assert still_waiting["output"] is None
+
+    assert len(_memory_records_for(entity_name)) == 1
+    ledger_rows = _ledger_rows(key)
+    assert len(ledger_rows) == 1
+    assert ledger_rows[0]["status"] == "completed"
+    assert ledger_rows[0]["attempt"] == 1
+    assert len(stub.state.snapshot()) == 1, "approve runs the write and pauses without LLM"
+
+    confirm_cli = _run_cli("confirm", verification_id)
+    assert confirm_cli.returncode == 0, confirm_cli.stderr
+    confirm_body = cast(dict[str, object], json.loads(confirm_cli.stdout))
+    assert confirm_body["id"] == verification_id
+    assert confirm_body["kind"] == "verification"
+    assert confirm_body["status"] == "resolved"
+    assert confirm_body["response"] == {"confirmed": True, "comment": None}
+    assert confirm_body["decided_by"] == "user"
+
+    with _client() as client:
         completed = _wait_for_status(client, run_id, {"completed", "failed"})
         events = _audit(client, run_id)
         resolved_queue = _hitl_queue(client, "resolved")
         pending_queue = _hitl_queue(client, "pending")
         repeat = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        repeat_confirm = client.post(f"/hitl/{verification_id}/resolve", json={"confirmed": False})
 
     assert completed["status"] == "completed", completed
     assert completed["error"] is None
@@ -376,19 +439,25 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
+        "hitl.requested",
+        "hitl.resolved",
     ]
-    resolved_event = next(event for event in events if event["event_type"] == "hitl.resolved")
-    resolved_payload = cast(dict[str, object], resolved_event["payload"])
-    assert resolved_payload["decision"] == "approved"
-    assert resolved_payload["tool_name"] == "create_entities"
-    assert token not in json.dumps(resolved_payload, ensure_ascii=False)
+    resolved_events = [event for event in events if event["event_type"] == "hitl.resolved"]
+    assert [cast(dict[str, object], event["payload"])["decision"] for event in resolved_events] == [
+        "approved",
+        "confirmed",
+    ]
+    assert [cast(dict[str, object], event["payload"])["kind"] for event in resolved_events] == [
+        "approval",
+        "verification",
+    ]
+    for event in resolved_events:
+        assert token not in json.dumps(event["payload"], ensure_ascii=False)
     assert any(entry["id"] == hitl_id for entry in resolved_queue)
-    assert all(entry["id"] != hitl_id for entry in pending_queue)
-    resolved_item = next(entry for entry in resolved_queue if entry["id"] == hitl_id)
-    assert resolved_item["response"] == {"approved": True, "comment": None}
-    assert resolved_item["decided_by"] == "user"
-    assert isinstance(resolved_item["resolved_at"], str)
+    assert any(entry["id"] == verification_id for entry in resolved_queue)
+    assert pending_queue == []
     assert repeat.status_code == 409
+    assert repeat_confirm.status_code == 409
     repeat_cli = _run_cli("approve", hitl_id)
     assert repeat_cli.returncode == 1
 
@@ -396,7 +465,7 @@ def test_approval_survives_runtime_kill_and_approve_completes_once_through_ledge
     assert len(requests) == 2
     assert any("create_entities" in json.dumps(request) for request in requests[1:])
     assert tool_messages_text(requests[1]), "resumed model request must contain the tool result"
-    assert len(_hitl_rows(run_id)) == 1
+    assert len(_hitl_rows(run_id)) == 2
 
 
 def test_rejected_approval_never_calls_mcp_and_completes_with_refusal_report(
@@ -504,7 +573,7 @@ def test_approval_ttl_expiry_expires_hitl_fails_run_and_rejects_late_resolve(
     assert len(stub.state.snapshot()) == 1
 
 
-def test_repeated_resume_replays_ledger_without_second_memory_record(
+def test_verification_restart_keeps_pending_request_and_ledger_without_repeat(
     stub: RunningStub,
 ) -> None:
     token = uuid4().hex[:12]
@@ -513,44 +582,76 @@ def test_repeated_resume_replays_ledger_without_second_memory_record(
     with _client() as client:
         run_id, key = _submit(client, task)
         _wait_for_status(client, run_id, {"waiting_hitl"})
-        pending = _hitl_for_run(client, run_id)
-        assert len(pending) == 1
-        hitl_id = str(pending[0]["id"])
-        resolved = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True, "comment": "ok"})
-        assert resolved.status_code == 200, resolved.text
-        completed = _wait_for_status(client, run_id, {"completed", "failed"})
-        repeat = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+        approval = _wait_for_pending_hitl(client, run_id, kind="approval")
+        approval_resolve = client.post(
+            f"/hitl/{approval['id']}/resolve", json={"approved": True, "comment": "ok"}
+        )
+        assert approval_resolve.status_code == 200, approval_resolve.text
+        verification_item = _wait_for_pending_hitl(client, run_id, kind="verification")
+        verification_id = str(verification_item["id"])
+        events_before = _audit(client, run_id)
 
-    assert completed["status"] == "completed", completed
-    assert completed["error"] is None
-    _assert_valid_notes(completed)
-    assert repeat.status_code == 409
+    run_before = _run_row(run_id)
+    assert run_before["status"] == "waiting_hitl"
+    assert _event_types(events_before) == [
+        "run.created",
+        "policy.approval_required",
+        "hitl.requested",
+        "hitl.resolved",
+        "ledger.claimed",
+        "ledger.completed",
+        "tool.called",
+        "hitl.requested",
+    ]
     assert len(_memory_records_for(entity_name)) == 1
     ledger_rows = _ledger_rows(key)
     assert len(ledger_rows) == 1
     assert ledger_rows[0]["status"] == "completed"
     assert ledger_rows[0]["attempt"] == 1
-    assert len(stub.state.snapshot()) == 2
+    assert len(_hitl_rows(run_id)) == 2
+    requests_before = stub.state.snapshot()
+    assert len(requests_before) == 1, "approve executes the write without an LLM call"
 
-    # Simulate a redelivered Run returned to waiting_hitl after the write was already
-    # completed: the worker resumes the stored conversation again and Ledger replays.
-    reset = _psql(
-        f"UPDATE runs SET status = 'waiting_hitl', finished_at = NULL WHERE id = '{run_id}'"
-    )
-    assert reset.returncode == 0, f"{reset.stdout}\n{reset.stderr}"
+    _kill_and_restart_runtime()
 
     with _client() as client:
-        completed_again = _wait_for_status(client, run_id, {"completed", "failed"})
+        pending_after = _hitl_for_run(client, run_id)
+        assert [entry["id"] for entry in pending_after] == [verification_id]
+        assert pending_after[0]["kind"] == "verification"
+        assert pending_after[0]["status"] == "pending"
+        assert _audit(client, run_id) == events_before
+    run_after = _run_row(run_id)
+    assert run_after["conversation"] == run_before["conversation"]
+    assert run_after["message_history"] == run_before["message_history"]
+    restored_history = cast(list[object], run_after["message_history"])
+    assert restored_history
+    assert len(_hitl_rows(run_id)) == 2
+    assert len(_memory_records_for(entity_name)) == 1
+    ledger_after_restart = _ledger_rows(key)
+    assert len(ledger_after_restart) == 1
+    assert ledger_after_restart[0]["status"] == "completed"
+    assert ledger_after_restart[0]["attempt"] == 1
+    assert len(stub.state.snapshot()) == 1, "restart while verification waits must not call LLM"
+
+    with _client() as client:
+        confirmed = client.post(
+            f"/hitl/{verification_id}/resolve",
+            json={"confirmed": True, "comment": "checked"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        completed = _wait_for_status(client, run_id, {"completed", "failed"})
+        repeat = client.post(f"/hitl/{verification_id}/resolve", json={"confirmed": False})
         events = _audit(client, run_id)
 
-    assert completed_again["status"] == "completed", completed_again
-    assert completed_again["error"] is None
-    _assert_valid_notes(completed_again)
+    assert completed["status"] == "completed", completed
+    assert completed["error"] is None
+    _assert_valid_notes(completed)
     assert len(_memory_records_for(entity_name)) == 1
-    ledger_rows_after = _ledger_rows(key)
-    assert len(ledger_rows_after) == 1
-    assert ledger_rows_after[0]["status"] == "completed"
-    assert ledger_rows_after[0]["attempt"] == 1
+    ledger_rows_final = _ledger_rows(key)
+    assert len(ledger_rows_final) == 1
+    assert ledger_rows_final[0]["status"] == "completed"
+    assert ledger_rows_final[0]["attempt"] == 1
+    assert repeat.status_code == 409
     assert _event_types(events) == [
         "run.created",
         "policy.approval_required",
@@ -559,14 +660,14 @@ def test_repeated_resume_replays_ledger_without_second_memory_record(
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
-        "ledger.replayed",
+        "hitl.requested",
+        "hitl.resolved",
     ]
-    replayed = next(event for event in events if event["event_type"] == "ledger.replayed")
-    assert replayed["tool_name"] == "create_entities"
-    assert len(stub.state.snapshot()) == 3
+    assert len(_hitl_rows(run_id)) == 2
+    assert len(stub.state.snapshot()) == 2
 
 
-def test_kill_during_resumed_execution_recovers_and_replays_ledger_once(
+def test_kill_during_confirmed_resume_recovers_without_second_write(
     stub: RunningStub,
 ) -> None:
     token = uuid4().hex[:12]
@@ -575,15 +676,17 @@ def test_kill_during_resumed_execution_recovers_and_replays_ledger_once(
     with _client() as client:
         run_id, key = _submit(client, task)
         _wait_for_status(client, run_id, {"waiting_hitl"})
-        pending = _hitl_for_run(client, run_id)
-        assert len(pending) == 1
-        hitl_id = str(pending[0]["id"])
+        approval = _wait_for_pending_hitl(client, run_id, kind="approval")
+        resolved = client.post(f"/hitl/{approval['id']}/resolve", json={"approved": True})
+        assert resolved.status_code == 200, resolved.text
+        verification = _wait_for_pending_hitl(client, run_id, kind="verification")
+        verification_id = str(verification["id"])
 
     stub.state.block_next_response(marker=f"S4_WRITE:{token}", min_turns=1)
     try:
         with _client() as client:
-            resolved = client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
-        assert resolved.status_code == 200, resolved.text
+            confirmed = client.post(f"/hitl/{verification_id}/resolve", json={"confirmed": True})
+        assert confirmed.status_code == 200, confirmed.text
         assert stub.state.block_entered.wait(timeout=60.0), "resume never reached the LLM"
         with _client() as client:
             running = _wait_for_status(client, run_id, {"running"})
@@ -613,9 +716,10 @@ def test_kill_during_resumed_execution_recovers_and_replays_ledger_once(
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
-        "ledger.replayed",
+        "hitl.requested",
+        "hitl.resolved",
     ]
-    assert len(_hitl_rows(run_id)) == 1
+    assert len(_hitl_rows(run_id)) == 2
     assert len(stub.state.snapshot()) == 3
 
 
@@ -671,7 +775,17 @@ def test_resolve_endpoint_validation_over_http() -> None:
             "/hitl/00000000-0000-4000-8000-999999999999/resolve",
             json={"approved": "yes"},
         )
+        wrong_field = client.post(
+            "/hitl/00000000-0000-4000-8000-999999999999/resolve",
+            json={"approved": True, "confirmed": True},
+        )
+        text_with_comment = client.post(
+            "/hitl/00000000-0000-4000-8000-999999999999/resolve",
+            json={"text": "answer", "comment": "extra"},
+        )
     assert unknown.status_code == 404
     assert malformed.status_code == 422
     assert missing.status_code == 422
     assert wrong_type.status_code == 422
+    assert wrong_field.status_code == 422
+    assert text_with_comment.status_code == 422
