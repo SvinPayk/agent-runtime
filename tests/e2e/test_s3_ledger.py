@@ -270,7 +270,7 @@ def test_repeated_write_replays_stored_result_without_second_mcp_effect(
     tool_called = next(event for event in audit if event["event_type"] == "tool.called")
     assert tool_called["payload"] == {
         "decision": "allow",
-        "risk_tier": "non_idempotent_write",
+        "risk_tier": "idempotent_write",
     }
     audit_text = json.dumps(audit, ensure_ascii=False)
     assert "S3_REPEAT_SECRET_VALUE" not in audit_text

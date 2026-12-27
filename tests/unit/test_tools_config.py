@@ -36,7 +36,7 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     assert [server.id for server in config.servers] == ["filesystem", "memory", "runtime"]
     assert engine.exposed_tool_names("filesystem") == EXPECTED_FILESYSTEM_TOOLS
     assert engine.exposed_tool_names("memory") == EXPECTED_MEMORY_READS | EXPECTED_MEMORY_WRITES
-    assert engine.exposed_tool_names("runtime") == frozenset({"delegate_to_agent"})
+    assert engine.exposed_tool_names("runtime") == frozenset({"delegate_to_agent", "ask_human"})
 
     registry = config.to_registry()
     delegate = registry.get("delegate_to_agent")
@@ -46,6 +46,13 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     assert delegate.risk_tier is RiskTier.IDEMPOTENT_WRITE
     assert delegate.policy is PolicyDecision.ALLOW
     assert delegate.verifier == "delegate_to_agent"
+    ask_human = registry.get("ask_human")
+    assert ask_human is not None
+    assert ask_human.server_id == "runtime"
+    assert ask_human.runtime is True
+    assert ask_human.risk_tier is RiskTier.READ_ONLY
+    assert ask_human.policy is PolicyDecision.ALLOW
+    assert ask_human.verifier is None
     for name in EXPECTED_FILESYSTEM_TOOLS | EXPECTED_MEMORY_READS:
         spec = registry.get(name)
         assert spec is not None
@@ -324,7 +331,7 @@ def test_s3_test_registry_keeps_production_policy_and_adds_allowed_stub_write() 
     ]
     stub = engine.evaluate("stub_write")
     assert stub.decision is PolicyDecision.ALLOW
-    assert stub.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+    assert stub.risk_tier is RiskTier.IDEMPOTENT_WRITE
     assert stub.spec is not None
     assert stub.spec.verifier is not None
     assert engine.evaluate("create_entities").decision is PolicyDecision.REQUIRE_APPROVAL

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from typing import cast
+from typing import Any, cast
 
 from pydantic import StrictBool
 from pydantic_ai import (
@@ -46,6 +46,7 @@ from agent_runtime.application.ports import (
     AgentResume,
     AgentTask,
     DeferredApproval,
+    DeferredCall,
 )
 from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
@@ -53,7 +54,11 @@ from agent_runtime.domain.json import JsonValue, strip_nul, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
-from agent_runtime.infrastructure.runtime_tools import DELEGATE_TOOL_NAME, build_runtime_toolset
+from agent_runtime.infrastructure.runtime_tools import (
+    ASK_HUMAN_TOOL_NAME,
+    DELEGATE_TOOL_NAME,
+    build_runtime_toolset,
+)
 from agent_runtime.infrastructure.tool_gate_toolset import (
     AgentRunDeps,
     build_gated_toolset,
@@ -183,8 +188,17 @@ class PydanticAIAgentRunner:
                     "endpoint; expected an http(s) URL",
                 )
             toolsets.append(self._toolset_factory(server_id, url, gate))
-        if gate.is_exposed(DELEGATE_TOOL_NAME):
-            toolsets.append(build_runtime_toolset(gate=gate, delegation=self._delegation))
+        include_delegate = gate.is_exposed(DELEGATE_TOOL_NAME)
+        include_ask_human = gate.is_exposed(ASK_HUMAN_TOOL_NAME)
+        if include_delegate or include_ask_human:
+            toolsets.append(
+                build_runtime_toolset(
+                    gate=gate,
+                    delegation=self._delegation,
+                    include_delegate=include_delegate,
+                    include_ask_human=include_ask_human,
+                )
+            )
         return toolsets
 
     def _build_agent(self, task: AgentTask) -> tuple[Agent[AgentRunDeps, object], ToolGate]:
@@ -235,13 +249,17 @@ class PydanticAIAgentRunner:
                 "resume_state_invalid", "Stored conversation cannot be resumed"
             ) from exc
         deferred = conversation.deferred_tool_requests
-        if deferred is None or not deferred.approvals:
+        if deferred is None or (not deferred.approvals and not deferred.calls):
             raise AgentExecutionError(
                 "resume_state_invalid",
-                "Stored conversation has no pending deferred approvals",
+                "Stored conversation has no pending deferred tool calls",
             )
         decisions_by_id = {decision.tool_call_id: decision for decision in resume.decisions}
+        call_decisions_by_id = {
+            decision.tool_call_id: decision for decision in resume.call_decisions
+        }
         approval_results: dict[str, DeferredToolApprovalResult | StrictBool] = {}
+        call_results: dict[str, Any] = {}
         answered_by: dict[str, str] = {}
         for call in deferred.approvals:
             decision = decisions_by_id.get(call.tool_call_id)
@@ -258,7 +276,21 @@ class PydanticAIAgentRunner:
                 )
             if decision.decided_by:
                 answered_by[call.tool_call_id] = decision.decided_by
-        results = DeferredToolResults(approvals=approval_results, answered_by=answered_by)
+        for call in deferred.calls:
+            call_decision = call_decisions_by_id.get(call.tool_call_id)
+            if call_decision is None:
+                raise AgentExecutionError(
+                    "resume_state_invalid",
+                    "Missing human decision for a deferred tool call",
+                )
+            call_results[call.tool_call_id] = call_decision.result
+            if call_decision.decided_by:
+                answered_by[call.tool_call_id] = call_decision.decided_by
+        results = DeferredToolResults(
+            approvals=approval_results,
+            calls=call_results,
+            answered_by=answered_by,
+        )
         return await self._execute(
             task,
             conversation=conversation,
@@ -368,14 +400,9 @@ class PydanticAIAgentRunner:
         message_history = json_value_from_bytes(result.all_messages_json())
         output: object = result.output
         if isinstance(output, DeferredToolRequests):
-            if output.calls:
+            if not output.calls and not output.approvals:
                 raise AgentExecutionError(
-                    "deferred_unsupported",
-                    "External deferred tool calls are not supported yet",
-                )
-            if not output.approvals:
-                raise AgentExecutionError(
-                    "unexpected_deferred", "Agent paused without pending approvals"
+                    "unexpected_deferred", "Agent paused without pending deferred calls"
                 )
             approvals: list[DeferredApproval] = []
             for part in output.approvals:
@@ -394,11 +421,38 @@ class PydanticAIAgentRunner:
                         args=to_json_value(args_dict),
                     )
                 )
+            calls: list[DeferredCall] = []
+            for part in output.calls:
+                args_dict = part.args_as_dict()
+                if part.tool_name == ASK_HUMAN_TOOL_NAME:
+                    raw_question = args_dict.get("question")
+                    question = raw_question if isinstance(raw_question, str) else ""
+                    await gate.request_input(
+                        run_id=task.run_id,
+                        task_id=task_id,
+                        tool_call_id=part.tool_call_id,
+                        question=question,
+                    )
+                else:
+                    metadata = output.metadata.get(part.tool_call_id, {})
+                    if metadata.get("hitl_kind") != "verification":
+                        raise AgentExecutionError(
+                            "deferred_unsupported",
+                            "External deferred tool calls are not supported",
+                        )
+                calls.append(
+                    DeferredCall(
+                        tool_call_id=part.tool_call_id,
+                        tool_name=part.tool_name,
+                        args=to_json_value(args_dict),
+                    )
+                )
             conversation_json = json_value_from_bytes(
                 ConversationTypeAdapter.dump_json(result.conversation)
             )
             return AgentPausedOutcome(
                 approvals=tuple(approvals),
+                calls=tuple(calls),
                 message_history=message_history,
                 conversation=conversation_json,
                 usage=usage,

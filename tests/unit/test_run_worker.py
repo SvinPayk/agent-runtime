@@ -31,13 +31,14 @@ from agent_runtime.application.ports import (
     AgentResume,
     AgentTask,
     DeferredApproval,
+    DeferredCallDecision,
     DeferredDecision,
 )
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.hitl import HitlStatus
-from agent_runtime.domain.ledger import LedgerKey
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
+from agent_runtime.domain.ledger import LedgerKey, VerificationOutcome, VerificationResult
 from agent_runtime.domain.runs import JsonValue, RunId, RunStatus, RunUsage
 
 VALID_REPORT: dict[str, JsonValue] = {
@@ -345,6 +346,143 @@ async def _waiting_run_with_approval(
             decided_by="user",
         )
     return run_id, request.id
+
+
+PAUSED_CALL_CONVERSATION: JsonValue = {
+    "messages": [{"kind": "request", "parts": []}],
+    "deferred_tool_requests": {
+        "calls": [
+            {
+                "part_kind": "tool-call",
+                "tool_name": "ask_human",
+                "args": {"question": "Which token?"},
+                "tool_call_id": "call_ask",
+            }
+        ]
+    },
+}
+
+
+async def test_worker_resumes_waiting_run_after_input_answer_and_completes() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id = await _enqueue(harness.runs, clock, "input-key", task="Ask the human")
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=PAUSED_CALL_CONVERSATION,
+        message_history=PAUSED_HISTORY,
+        usage=RunUsage(steps=1, input_tokens=100, output_tokens=20, started_at=clock.now()),
+        updated_at=clock.now(),
+    )
+    request, _ = await harness.hitl.request_input(
+        run_id=run_id, tool_call_id="call_ask", question="Which token?"
+    )
+    runner = ScriptedRunner(
+        resume_outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"kind": "response"}],
+            usage=RunUsage(steps=2, input_tokens=250, output_tokens=70),
+        )
+    )
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    assert await worker.process_next() is False
+    assert runner.resumes == []
+
+    await harness.hitl.resolve_input(request.id, text="Dune", decided_by="user")
+    assert await worker.process_next() is True
+
+    assert len(runner.resumes) == 1
+    task, resume = runner.resumes[0]
+    assert task.run_id == run_id
+    assert resume.conversation == PAUSED_CALL_CONVERSATION
+    assert resume.call_decisions == (
+        DeferredCallDecision(tool_call_id="call_ask", result="Dune", decided_by="user"),
+    )
+    completed = harness.runs.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.output == VALID_REPORT
+
+
+async def test_worker_resumes_waiting_run_after_confirmed_verification_and_completes() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id = await _enqueue(harness.runs, clock, "verification-key", task="Verify write")
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    conversation: JsonValue = {
+        "deferred_tool_requests": {
+            "calls": [
+                {
+                    "part_kind": "tool-call",
+                    "tool_name": "create_entities",
+                    "args": {"entities": [{"name": "Dune"}]},
+                    "tool_call_id": "call_write",
+                }
+            ]
+        }
+    }
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=conversation,
+        message_history=PAUSED_HISTORY,
+        usage=RunUsage(steps=2, input_tokens=150, output_tokens=30, started_at=clock.now()),
+        updated_at=clock.now(),
+    )
+    request, _ = await harness.hitl.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write",
+        tool_name="create_entities",
+        args={"entities": [{"name": "Dune"}]},
+        idempotency_key=LedgerKey("d" * 64),
+        read_back=VerificationResult(
+            outcome=VerificationOutcome.APPLIED, result={"entities": [{"name": "Dune"}]}
+        ),
+    )
+    runner = ScriptedRunner(
+        resume_outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"kind": "response"}],
+            usage=RunUsage(steps=3, input_tokens=300, output_tokens=90),
+        )
+    )
+    worker = RunWorker(
+        harness.runs,
+        runner,
+        clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+        hitl=harness.hitl,
+    )
+
+    assert await worker.process_next() is False
+    resolved = await harness.hitl.resolve_verification(
+        request.id, confirmed=True, comment="ok", decided_by="user"
+    )
+    assert resolved.kind is HitlKind.VERIFICATION
+    assert harness.runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+    assert await worker.process_next() is True
+
+    assert len(runner.resumes) == 1
+    _task, resume = runner.resumes[0]
+    assert resume.conversation == conversation
+    assert resume.call_decisions == (
+        DeferredCallDecision(
+            tool_call_id="call_write",
+            result={"entities": [{"name": "Dune"}]},
+            decided_by="user",
+        ),
+    )
+    completed = harness.runs.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.output == VALID_REPORT
 
 
 async def test_worker_resumes_waiting_run_with_resolved_approval_and_completes() -> None:

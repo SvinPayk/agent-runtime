@@ -95,12 +95,14 @@ class RunWorker:
             task = self._task_for(run, snapshot)
             if resumed:
                 decisions = await self._hitl.resolved_approval_decisions(run.id)
+                call_decisions = await self._hitl.resolved_call_decisions(run.id)
                 outcome = await self._runner.resume(
                     task,
                     AgentResume(
                         conversation=run.conversation,
                         message_history=run.message_history,
                         decisions=decisions,
+                        call_decisions=call_decisions,
                     ),
                 )
             else:

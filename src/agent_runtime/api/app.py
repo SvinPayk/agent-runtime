@@ -27,6 +27,7 @@ from agent_runtime.application.errors import (
     ConfigurationUnavailableError,
     HitlConflictError,
     HitlExpiredError,
+    HitlInvalidResolutionError,
     HitlNotFoundError,
     HitlUnsupportedKindError,
     RunNotFoundError,
@@ -35,7 +36,7 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ReadinessProbe
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.agent_config import InvalidAgentIdError
-from agent_runtime.domain.hitl import HitlRequestId, HitlStatus
+from agent_runtime.domain.hitl import HitlKind, HitlRequestId, HitlStatus
 from agent_runtime.domain.runs import InvalidTaskError, RunId
 
 type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
@@ -166,20 +167,41 @@ def build_app(
         tags=["hitl"],
     )
     async def resolve_hitl(hitl_id: UUID, payload: ResolveHitlRequest) -> HitlRequestResponse:
-        """Record a one-time approval or rejection for a pending HITL request."""
+        """Record a one-time approval, answer or verification decision for a HITL request."""
+        request_id = HitlRequestId(str(hitl_id))
         try:
-            request = await hitl_service.resolve_approval(
-                HitlRequestId(str(hitl_id)),
-                approved=payload.approved,
-                comment=payload.comment,
-            )
+            pending = await hitl_service.get(request_id)
+            if pending.kind is HitlKind.APPROVAL:
+                if payload.approved is None:
+                    raise HitlInvalidResolutionError(
+                        "Approval HITL request requires {'approved': bool}"
+                    )
+                request = await hitl_service.resolve_approval(
+                    request_id,
+                    approved=payload.approved,
+                    comment=payload.comment,
+                )
+            elif pending.kind is HitlKind.INPUT:
+                if payload.text is None:
+                    raise HitlInvalidResolutionError("Input HITL request requires {'text': string}")
+                request = await hitl_service.resolve_input(request_id, text=payload.text)
+            else:
+                if payload.confirmed is None:
+                    raise HitlInvalidResolutionError(
+                        "Verification HITL request requires {'confirmed': bool}"
+                    )
+                request = await hitl_service.resolve_verification(
+                    request_id,
+                    confirmed=payload.confirmed,
+                    comment=payload.comment,
+                )
         except HitlNotFoundError as exc:
             raise HTTPException(status_code=404, detail="HITL request not found") from exc
         except HitlExpiredError as exc:
             raise HTTPException(status_code=409, detail="HITL request has expired") from exc
         except HitlConflictError as exc:
             raise HTTPException(status_code=409, detail=exc.message) from exc
-        except HitlUnsupportedKindError as exc:
+        except (HitlUnsupportedKindError, HitlInvalidResolutionError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return HitlRequestResponse.from_request(request)
 

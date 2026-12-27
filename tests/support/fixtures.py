@@ -201,6 +201,13 @@ TEST_REGISTRY = ToolRegistry(
             verifier="delegate_to_agent",
             runtime=True,
         ),
+        ToolSpec(
+            name="ask_human",
+            server_id="runtime",
+            risk_tier=RiskTier.READ_ONLY,
+            policy=PolicyDecision.ALLOW,
+            runtime=True,
+        ),
     ]
 )
 TEST_MCP_SERVERS = {
@@ -339,6 +346,7 @@ DEMO_PROFILE_YAML = build_profile_yaml(
     ],
     output_schema=DEMO_OUTPUT_SCHEMA,
     mcp_servers=["filesystem", "memory"],
+    tools=["ask_human"],
 )
 
 # Second agent served by its own compose container (AGENT_ID=minimal).

@@ -101,17 +101,38 @@ def is_hitl_expired(request: HitlRequest, *, now: datetime) -> bool:
     return request.expires_at is not None and request.expires_at <= now
 
 
-def approval_resolution_verdict(
-    request: HitlRequest, *, now: datetime
+def _resolution_verdict(
+    request: HitlRequest,
+    *,
+    expected_kind: HitlKind,
+    now: datetime,
 ) -> ApprovalResolutionVerdict:
-    """Classify whether a HITL request can still receive an approval decision."""
-    if request.kind is not HitlKind.APPROVAL:
+    if request.kind is not expected_kind:
         return ApprovalResolutionVerdict.UNSUPPORTED_KIND
     if request.status is HitlStatus.RESOLVED:
         return ApprovalResolutionVerdict.ALREADY_RESOLVED
     if request.status is HitlStatus.EXPIRED or is_hitl_expired(request, now=now):
         return ApprovalResolutionVerdict.EXPIRED
     return ApprovalResolutionVerdict.ALLOWED
+
+
+def approval_resolution_verdict(
+    request: HitlRequest, *, now: datetime
+) -> ApprovalResolutionVerdict:
+    """Classify whether a HITL request can still receive an approval decision."""
+    return _resolution_verdict(request, expected_kind=HitlKind.APPROVAL, now=now)
+
+
+def input_resolution_verdict(request: HitlRequest, *, now: datetime) -> ApprovalResolutionVerdict:
+    """Classify whether a HITL question request can still receive a human answer."""
+    return _resolution_verdict(request, expected_kind=HitlKind.INPUT, now=now)
+
+
+def verification_resolution_verdict(
+    request: HitlRequest, *, now: datetime
+) -> ApprovalResolutionVerdict:
+    """Classify whether a HITL verification request can still be confirmed or rejected."""
+    return _resolution_verdict(request, expected_kind=HitlKind.VERIFICATION, now=now)
 
 
 def clean_approval_comment(comment: str | None) -> str | None:
@@ -122,6 +143,21 @@ def clean_approval_comment(comment: str | None) -> str | None:
     return cleaned or None
 
 
+def clean_input_text(text: str) -> str:
+    """Normalize a human answer for durable storage: NUL-free and trimmed."""
+    return strip_nul(text).strip()
+
+
 def approval_response(*, approved: bool, comment: str | None) -> dict[str, JsonValue]:
     """Build the stored response object of one approval decision."""
     return {"approved": approved, "comment": clean_approval_comment(comment)}
+
+
+def input_response(*, text: str) -> dict[str, JsonValue]:
+    """Build the stored response object of one human answer to an input request."""
+    return {"text": clean_input_text(text)}
+
+
+def verification_response(*, confirmed: bool, comment: str | None) -> dict[str, JsonValue]:
+    """Build the stored response object of one post-action verification decision."""
+    return {"confirmed": confirmed, "comment": clean_approval_comment(comment)}

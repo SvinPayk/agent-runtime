@@ -31,6 +31,7 @@ from agent_runtime.domain.tools import (
     PolicyEngine,
     PolicyEvaluation,
     RefusalCode,
+    RiskTier,
     ToolRefusal,
     ToolSelection,
 )
@@ -55,6 +56,8 @@ class ToolExecution:
 
     result: JsonValue
     invoked: bool
+    idempotency_key: LedgerKey | None = None
+    completed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +137,16 @@ class ToolGate:
             return False
         return spec.risk_tier in WRITE_RISK_TIERS
 
+    def requires_post_action_verification(self, tool_name: str) -> bool:
+        """Whether a successful Tool call must pause for human receipt verification."""
+        evaluation = self._policy.evaluate(tool_name)
+        spec = evaluation.spec
+        return (
+            spec is not None
+            and not spec.runtime
+            and spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+        )
+
     async def execute_write(
         self,
         *,
@@ -179,7 +192,12 @@ class ToolGate:
                             owner_id=owner_id,
                             result=verification.result,
                         )
-                        return ToolExecution(result=verification.result, invoked=False)
+                        return ToolExecution(
+                            result=verification.result,
+                            invoked=False,
+                            idempotency_key=key,
+                            completed=True,
+                        )
                     if verification.outcome is VerificationOutcome.UNKNOWN:
                         error = await self._escalate_uncertain(
                             ledger=ledger,
@@ -251,11 +269,21 @@ class ToolGate:
                     result=result_value,
                 )
                 await self.record_tool_called(run_id=run_id, task_id=task_id, tool_name=tool_name)
-                return ToolExecution(result=result_value, invoked=True)
+                return ToolExecution(
+                    result=result_value,
+                    invoked=True,
+                    idempotency_key=key,
+                    completed=True,
+                )
             finally:
                 await _stop_heartbeat(heartbeat_task)
         if claim.kind is LedgerClaimKind.REPLAYED:
-            return ToolExecution(result=claim.entry.result, invoked=False)
+            return ToolExecution(
+                result=claim.entry.result,
+                invoked=False,
+                idempotency_key=claim.entry.idempotency_key,
+                completed=True,
+            )
         if claim.kind is LedgerClaimKind.IN_PROGRESS:
             return ToolExecution(
                 result=_ledger_refusal(tool_name, RefusalCode.LEDGER_IN_PROGRESS), invoked=False
@@ -295,6 +323,15 @@ class ToolGate:
         tool_name: str,
         args: Mapping[str, object],
     ) -> VerificationResult:
+        return await self._verify_read_back(run_id=run_id, tool_name=tool_name, args=args)
+
+    async def _verify_read_back(
+        self,
+        *,
+        run_id: RunId,
+        tool_name: str,
+        args: Mapping[str, object],
+    ) -> VerificationResult:
         if self._verifier is None:
             return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
         evaluation = self._policy.evaluate(tool_name)
@@ -311,7 +348,7 @@ class ToolGate:
             )
         except Exception:
             logger.exception(
-                "Ledger write verifier failed; treating read-after-crash outcome as unknown",
+                "Ledger write verifier failed; treating read-back outcome as unknown",
                 extra={"run_id": run_id, "tool_name": tool_name, "verifier": verifier_name},
             )
             return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
@@ -482,6 +519,52 @@ class ToolGate:
             risk_tier=evaluation.risk_tier,
             details=details,
         )
+
+    async def request_input(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_call_id: str,
+        question: str,
+    ) -> HitlRequest:
+        """Create an idempotent pending input-required HITL request and audit when created."""
+        request, created = await self._hitl.request_input(
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            question=question,
+        )
+        if created:
+            await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
+        return request
+
+    async def request_post_action_verification(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args: Mapping[str, object],
+        idempotency_key: LedgerKey,
+        tool_call_id: str | None = None,
+    ) -> HitlRequest:
+        """Read back a successful write and create its pending verification receipt request."""
+        read_back = await self._verify_read_back(
+            run_id=run_id,
+            tool_name=tool_name,
+            args=args,
+        )
+        request, created = await self._hitl.request_post_action_verification(
+            run_id=run_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            args=args,
+            idempotency_key=idempotency_key,
+            read_back=read_back,
+        )
+        if created:
+            await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
+        return request
 
     async def request_approval(
         self,

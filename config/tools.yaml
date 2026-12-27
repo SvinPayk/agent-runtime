@@ -58,3 +58,6 @@ servers:
         risk_tier: idempotent_write
         policy: allow
         verify: delegate_to_agent
+      - name: ask_human
+        risk_tier: read_only
+        policy: allow

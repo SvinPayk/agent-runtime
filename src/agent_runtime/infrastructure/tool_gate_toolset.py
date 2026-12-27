@@ -4,7 +4,7 @@ import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pydantic_ai import ModelResponse, RunContext, ToolCallPart
+from pydantic_ai import CallDeferred, ModelResponse, RunContext, ToolCallPart
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
 from pydantic_ai.mcp import MCPToolset
@@ -82,6 +82,26 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
                 invoke=invoke,
                 tool_call_id=ctx.tool_call_id,
             )
+            if (
+                execution.completed
+                and execution.idempotency_key is not None
+                and self.gate.requires_post_action_verification(name)
+            ):
+                request = await self.gate.request_post_action_verification(
+                    run_id=ctx.deps.run_id,
+                    task_id=ctx.deps.task_id,
+                    tool_name=name,
+                    args=tool_args,
+                    idempotency_key=execution.idempotency_key,
+                    tool_call_id=ctx.tool_call_id,
+                )
+                raise CallDeferred(
+                    metadata={
+                        "hitl_kind": "verification",
+                        "hitl_request_id": str(request.id),
+                    },
+                    kind="external",
+                )
             return execution.result
         result = await super().call_tool(name, tool_args, ctx, tool)
         await self.gate.record_tool_called(

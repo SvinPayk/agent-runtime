@@ -38,6 +38,7 @@ from agent_runtime.application.ports import (
     AgentPausedOutcome,
     AgentResume,
     AgentTask,
+    DeferredCallDecision,
     DeferredDecision,
 )
 from agent_runtime.application.run_worker import RunWorker
@@ -75,8 +76,14 @@ CALL_ARGS: dict[str, object] = {"name": "Dune"}
 
 
 class FakeVerifier:
-    def __init__(self, outcome: VerificationOutcome = VerificationOutcome.UNKNOWN) -> None:
+    def __init__(
+        self,
+        outcome: VerificationOutcome = VerificationOutcome.UNKNOWN,
+        *,
+        result: JsonValue | None = None,
+    ) -> None:
         self.outcome = outcome
+        self.result = result
         self.calls: list[dict[str, object]] = []
 
     async def verify(
@@ -90,7 +97,7 @@ class FakeVerifier:
         self.calls.append(
             {"run_id": run_id, "tool_name": tool_name, "verifier": verifier, "args": dict(args)}
         )
-        return VerificationResult(outcome=self.outcome)
+        return VerificationResult(outcome=self.outcome, result=self.result)
 
 
 class ScriptedModel:
@@ -128,13 +135,14 @@ class AdapterHarness:
         self.audit = AuditService(self.audit_repository, self.clock)
         audit = self.audit
         self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
-        hitl = HitlService(
+        self.hitl = HitlService(
             self.hitl_repository,
             self.clock,
             ids,
             audit=audit,
             runs=self.runs,
         )
+        hitl = self.hitl
         self.ledger = LedgerService(
             repository=self.ledger_repository,
             audit=audit,
@@ -273,11 +281,29 @@ class AdapterHarness:
         self,
         conversation: JsonValue,
         decisions: tuple[DeferredDecision, ...],
+        *,
+        call_decisions: tuple[DeferredCallDecision, ...] = (),
     ) -> object:
         return await self.runner.resume(
             self._task(),
-            AgentResume(conversation=conversation, message_history=[], decisions=decisions),
+            AgentResume(
+                conversation=conversation,
+                message_history=[],
+                decisions=decisions,
+                call_decisions=call_decisions,
+            ),
         )
+
+    async def confirm_pending_verifications(
+        self, *, confirmed: bool = True
+    ) -> tuple[DeferredCallDecision, ...]:
+        pending = await self.hitl.list_by_status(HitlStatus.PENDING)
+        for request in pending:
+            if request.kind is HitlKind.VERIFICATION:
+                await self.hitl.resolve_verification(
+                    request.id, confirmed=confirmed, comment=None, decided_by="user"
+                )
+        return await self.hitl.resolved_call_decisions(RUN_ID)
 
 
 async def test_two_identical_write_calls_in_one_run_invoke_tool_once_and_replay_second() -> None:
@@ -287,9 +313,20 @@ async def test_two_identical_write_calls_in_one_run_invoke_tool_once_and_replay_
             [("call_write_2", "write_tool", {"name": "Dune"})],
         ]
     )
-    harness = AdapterHarness(script)
+    verifier = FakeVerifier(VerificationOutcome.APPLIED, result={"ok": True, "written": "Dune"})
+    harness = AdapterHarness(script, verifier=verifier)
 
-    result = await harness.run()
+    first = await harness.run()
+
+    assert isinstance(first, AgentPausedOutcome)
+    assert first.calls[0].tool_call_id == "call_write_1"
+    first_decisions = await harness.confirm_pending_verifications()
+    second = await harness.resume(first.conversation, (), call_decisions=first_decisions)
+
+    assert isinstance(second, AgentPausedOutcome)
+    assert second.calls[0].tool_call_id == "call_write_2"
+    second_decisions = await harness.confirm_pending_verifications()
+    result = await harness.resume(second.conversation, (), call_decisions=second_decisions)
 
     assert isinstance(result, AgentOutcome)
     assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
@@ -298,13 +335,8 @@ async def test_two_identical_write_calls_in_one_run_invoke_tool_once_and_replay_
     second_return = script.tool_returns[2][0]
     assert first_return.tool_name == "write_tool"
     assert second_return.tool_name == "write_tool"
-    expected: dict[str, object] = {
-        "ok": True,
-        "written": "Dune",
-        "secret": "tool-result-secret",
-    }
-    assert first_return.content == expected
-    assert second_return.content == expected
+    assert first_return.content == {"ok": True, "written": "Dune"}
+    assert second_return.content == {"ok": True, "written": "Dune"}
     rows = list(harness.ledger_repository.entries.values())
     assert len(rows) == 1
     assert rows[0].status is LedgerStatus.COMPLETED
@@ -313,8 +345,24 @@ async def test_two_identical_write_calls_in_one_run_invoke_tool_once_and_replay_
         AuditEventType.LEDGER_CLAIMED,
         AuditEventType.LEDGER_COMPLETED,
         AuditEventType.TOOL_CALLED,
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.HITL_RESOLVED,
         AuditEventType.LEDGER_REPLAYED,
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.HITL_RESOLVED,
     ]
+    verification_requests = [
+        request
+        for request in harness.hitl_repository.requests.values()
+        if request.kind is HitlKind.VERIFICATION
+    ]
+    assert len(verification_requests) == 2
+    assert all(
+        request.payload["read_back"]
+        == {"outcome": "applied", "result": {"ok": True, "written": "Dune"}}
+        for request in verification_requests
+    )
+    assert all(request.payload["args"] == {"name": "Dune"} for request in verification_requests)
 
 
 async def test_read_tool_stays_on_plain_toolgate_path_without_ledger_rows() -> None:
@@ -367,37 +415,73 @@ async def test_unapproved_write_still_pauses_before_ledger_claim() -> None:
     assert cast(dict[str, object], result.approvals[0].args) == {"name": "Dune"}
 
 
-async def test_resume_approved_approval_tool_claims_ledger_completes_and_calls_once() -> None:
+async def test_resume_approved_approval_tool_claims_ledger_completes_and_waits_verification() -> (
+    None
+):
     script = ScriptedModel([[("call_approval", "approval_tool", {"name": "Dune"})]])
-    harness = AdapterHarness(script)
+    verifier = FakeVerifier(
+        VerificationOutcome.APPLIED, result={"ok": True, "written": "approved write Dune"}
+    )
+    harness = AdapterHarness(script, verifier=verifier)
     paused = await harness.run()
     assert isinstance(paused, AgentPausedOutcome)
     assert harness.calls == []
     assert harness.ledger_repository.entries == {}
 
-    result = await harness.resume(
+    verification_pause = await harness.resume(
         paused.conversation,
         (DeferredDecision(tool_call_id="call_approval", approved=True),),
     )
 
-    assert isinstance(result, AgentOutcome)
-    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert isinstance(verification_pause, AgentPausedOutcome)
+    assert len(verification_pause.calls) == 1
+    assert verification_pause.calls[0].tool_name == "approval_tool"
+    assert verification_pause.calls[0].tool_call_id == "call_approval"
     assert harness.calls == [("approval_tool", {"name": "Dune"})]
     rows = list(harness.ledger_repository.entries.values())
     assert len(rows) == 1
     assert rows[0].status is LedgerStatus.COMPLETED
     assert rows[0].attempt == 1
     assert rows[0].result == "approved write Dune"
+    pending = [
+        request
+        for request in await harness.hitl.list_by_status(HitlStatus.PENDING)
+        if request.kind is HitlKind.VERIFICATION
+    ]
+    assert len(pending) == 1
+    receipt = pending[0]
+    assert receipt.tool_name == "approval_tool"
+    assert receipt.tool_call_id == "call_approval"
+    assert receipt.payload == {
+        "tool": "approval_tool",
+        "args": {"name": "Dune"},
+        "read_back": {
+            "outcome": "applied",
+            "result": {"ok": True, "written": "approved write Dune"},
+        },
+        "reason": "post_action_verification",
+        "idempotency_key": rows[0].idempotency_key,
+    }
     assert [event.event_type for event in harness.audit_repository.events] == [
         AuditEventType.POLICY_APPROVAL_REQUIRED,
         AuditEventType.HITL_REQUESTED,
         AuditEventType.LEDGER_CLAIMED,
         AuditEventType.LEDGER_COMPLETED,
         AuditEventType.TOOL_CALLED,
+        AuditEventType.HITL_REQUESTED,
     ]
+
+    call_decisions = await harness.confirm_pending_verifications()
+    result = await harness.resume(
+        verification_pause.conversation, (), call_decisions=call_decisions
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert harness.calls == [("approval_tool", {"name": "Dune"})]
     last_returns = script.tool_returns[-1]
     assert [part.tool_name for part in last_returns] == ["approval_tool"]
-    assert last_returns[0].content == "approved write Dune"
+    assert last_returns[0].content == {"ok": True, "written": "approved write Dune"}
 
 
 async def test_resume_rejected_approval_tool_never_calls_mcp_or_ledger() -> None:
@@ -431,7 +515,7 @@ async def test_resume_rejected_approval_tool_never_calls_mcp_or_ledger() -> None
     assert "не сохранять" in denied_content
 
 
-async def test_repeated_resume_replays_ledger_without_second_mcp_call() -> None:
+async def test_repeated_resume_replays_ledger_without_second_mcp_call_or_hitl_duplicate() -> None:
     script = ScriptedModel([[("call_approval", "approval_tool", {"name": "Dune"})]])
     harness = AdapterHarness(script)
     paused = await harness.run()
@@ -441,20 +525,29 @@ async def test_repeated_resume_replays_ledger_without_second_mcp_call() -> None:
     first = await harness.resume(paused.conversation, decision)
     second = await harness.resume(paused.conversation, decision)
 
-    assert isinstance(first, AgentOutcome)
-    assert isinstance(second, AgentOutcome)
-    assert first.output == second.output
+    assert isinstance(first, AgentPausedOutcome)
+    assert isinstance(second, AgentPausedOutcome)
+    assert first.calls[0].tool_call_id == "call_approval"
+    assert second.calls[0].tool_call_id == "call_approval"
     assert harness.calls == [("approval_tool", {"name": "Dune"})]
     rows = list(harness.ledger_repository.entries.values())
     assert len(rows) == 1
     assert rows[0].status is LedgerStatus.COMPLETED
     assert rows[0].attempt == 1
+    pending = [
+        request
+        for request in await harness.hitl.list_by_status(HitlStatus.PENDING)
+        if request.kind is HitlKind.VERIFICATION
+    ]
+    assert len(pending) == 1
+    assert pending[0].tool_call_id == "call_approval"
     assert [event.event_type for event in harness.audit_repository.events] == [
         AuditEventType.POLICY_APPROVAL_REQUIRED,
         AuditEventType.HITL_REQUESTED,
         AuditEventType.LEDGER_CLAIMED,
         AuditEventType.LEDGER_COMPLETED,
         AuditEventType.TOOL_CALLED,
+        AuditEventType.HITL_REQUESTED,
         AuditEventType.LEDGER_REPLAYED,
     ]
 
