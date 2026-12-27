@@ -37,7 +37,7 @@ _Avoid_: системный промпт в коде, инструкции в р
 _Avoid_: плагин, инструмент, промпт-файл в коде
 
 **Output schema**:
-Обязательное поле `output_schema` Agent Profile — JSON Schema draft 2020-12, описывающая JSON-объект `output` соответствующего Run. Схема линтуется при загрузке профиля: поддерживаются `required`, вложенные объекты/`properties`, массивы/`items`, локальные нерекурсивные `$defs`/`$ref`, `additionalProperties` и базовые ограничения значений; рекурсивные `$ref`, legacy `definitions` и неподдерживаемые конструкции отклоняются ошибкой `output_schema_invalid`. По схеме на каждый Run динамически строится structured output Pydantic AI (`StructuredDict(validate=True)` + `jsonschema`); `output` в API и Postgres — произвольный валидированный JSON-объект.
+Обязательное поле `output_schema` Agent Profile — JSON Schema draft 2020-12, описывающая JSON-объект `output` соответствующего Run. Схема линтуется при загрузке профиля: поддерживаются `required`, вложенные объекты/`properties`, массивы/`items`, локальные нерекурсивные `$defs`/`$ref`, `additionalProperties` и базовые ограничения значений; рекурсивные `$ref`, legacy `definitions`, `format`, `oneOf`/`anyOf`/`allOf`, списки `type` и другие неподдерживаемые конструкции осознанно отклоняются ошибкой `output_schema_invalid`. По схеме на каждый Run динамически строится structured output Pydantic AI (`StructuredDict(validate=True)` + `jsonschema`); `output` в API и Postgres — произвольный валидированный JSON-объект.
 _Avoid_: NotesReport, Pydantic-класс результата в коде, схема заметок в ядре
 
 **Profile snapshot**:

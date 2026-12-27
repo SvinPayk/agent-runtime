@@ -6,7 +6,7 @@ operator enters the same content in Nacos. Unit tests use scenario-neutral marke
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from typing import Any, cast
+from typing import Protocol, cast
 
 import yaml
 from jsonschema import Draft202012Validator
@@ -23,10 +23,14 @@ from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.output_schema import output_schema_sha256
 
 
+class _OutputValidator(Protocol):
+    def validate(self, instance: object) -> None: ...
+
+
 def assert_valid_output(schema: Mapping[str, object], value: object) -> None:
     """Validate a Run output against a JSON Schema draft 2020-12 fixture schema."""
-    # jsonschema is untyped for strict pyright, so call validate through an explicit Any cast.
-    validator = cast(Any, Draft202012Validator(dict(schema)))
+    # jsonschema's validate member is untyped; narrow it through a typed Protocol.
+    validator = cast(_OutputValidator, Draft202012Validator(dict(schema)))
     validator.validate(value)
 
 

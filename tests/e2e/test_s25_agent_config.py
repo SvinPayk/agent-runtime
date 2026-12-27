@@ -3,16 +3,18 @@
 import contextlib
 import json
 import os
-import shlex
-import subprocess
-import time
-from collections.abc import Iterator, Mapping
-from pathlib import Path
+from collections.abc import Iterator
 from typing import cast
 from uuid import uuid4
 
 import httpx
 import pytest
+from tests.support.e2e import api_client as _client
+from tests.support.e2e import instruction_text as _instruction_text
+from tests.support.e2e import run_audit as _audit
+from tests.support.e2e import snapshot_from_db as _snapshot_from_db
+from tests.support.e2e import submit_run
+from tests.support.e2e import wait_terminal as _wait_terminal
 from tests.support.fixtures import (
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_MARKER,
@@ -28,9 +30,7 @@ from tests.support.nacos_api import NacosConsoleApi
 
 pytestmark = pytest.mark.e2e
 
-BASE_URL = os.environ.get("AGENT_RUNTIME_URL", "http://127.0.0.1:8000").rstrip("/")
 STUB_PORT = int(os.environ.get("LLM_STUB_PORT", "18089"))
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope="module")
@@ -47,25 +47,6 @@ def _reset_stub(stub: RunningStub) -> None:
     stub.state.reset()
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(base_url=BASE_URL, timeout=20.0)
-
-
-def _wait_terminal(client: httpx.Client, run_id: str, timeout_s: float = 60.0) -> dict[str, object]:
-    deadline = time.monotonic() + timeout_s
-    last: dict[str, object] = {}
-    while time.monotonic() < deadline:
-        response = client.get(f"/runs/{run_id}")
-        assert response.status_code == 200, response.text
-        body = cast(dict[str, object], response.json())
-        last = body
-        if body["status"] in ("completed", "failed", "cancelled", "budget_exceeded"):
-            return body
-        assert body["status"] != "waiting_hitl", f"unexpected HITL pause: {body}"
-        time.sleep(0.2)
-    raise AssertionError(f"Run {run_id} did not finish in {timeout_s}s; last: {last}")
-
-
 def _submit(
     client: httpx.Client,
     *,
@@ -73,83 +54,15 @@ def _submit(
     key: str | None = None,
     agent_id: str | None = None,
 ) -> httpx.Response:
-    payload: dict[str, object] = {
-        "task": task,
-        "idempotency_key": key or f"e2e-agent-{uuid4().hex}",
-    }
-    if agent_id is not None:
-        payload["agent_id"] = agent_id
-    return client.post("/runs", json=payload)
-
-
-def _audit(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
-    response = client.get(f"/runs/{run_id}/audit")
-    assert response.status_code == 200, response.text
-    return [cast(dict[str, object], item) for item in response.json()]
-
-
-def _instruction_text(request_body: Mapping[str, object]) -> str:
-    messages = request_body.get("messages")
-    assert isinstance(messages, list), f"request has no messages: {request_body}"
-    parts: list[str] = []
-    for item in cast(list[object], messages):
-        if not isinstance(item, Mapping):
-            continue
-        message = cast(Mapping[str, object], item)
-        if message.get("role") != "system":
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-        elif isinstance(content, list):
-            for block in cast(list[object], content):
-                if isinstance(block, Mapping):
-                    text = cast(Mapping[str, object], block).get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-    return "\n".join(parts)
+    return submit_run(
+        client, task=task, idempotency_key=key, agent_id=agent_id, key_prefix="e2e-agent"
+    )
 
 
 def _first_instructions(stub: RunningStub) -> str:
     requests = stub.state.snapshot()
     assert requests, "LLM stub received no requests"
     return _instruction_text(requests[0])
-
-
-def _psql_as_app(sql: str) -> subprocess.CompletedProcess[str]:
-    script = (
-        'PGPASSWORD="$POSTGRES_APP_PASSWORD" psql -v ON_ERROR_STOP=1 '
-        '-U "$POSTGRES_APP_USER" -d "$POSTGRES_DB" -Atc ' + shlex.quote(sql)
-    )
-    return subprocess.run(
-        [
-            "docker",
-            "compose",
-            "--profile",
-            "s2.5",
-            "exec",
-            "-T",
-            "postgres",
-            "sh",
-            "-c",
-            script,
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-
-def _snapshot_from_db(run_id: str) -> dict[str, object]:
-    result = _psql_as_app(f"SELECT profile_snapshot::text FROM runs WHERE id = '{run_id}'")
-    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
-    raw = result.stdout.strip()
-    assert raw, f"runs.profile_snapshot is empty for {run_id}"
-    parsed: object = json.loads(raw)
-    assert isinstance(parsed, Mapping)
-    return cast(dict[str, object], parsed)
 
 
 def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(

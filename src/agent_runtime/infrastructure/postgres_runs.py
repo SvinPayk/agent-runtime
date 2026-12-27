@@ -17,7 +17,7 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_from_json,
     profile_snapshot_to_json,
 )
-from agent_runtime.domain.json import sanitize_json_value
+from agent_runtime.domain.json import sanitize_json_value, to_json_object
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -124,10 +124,10 @@ def _serialize_output(output: dict[str, JsonValue]) -> JsonValue:
 def _parse_output(value: object) -> dict[str, JsonValue] | None:
     if value is None:
         return None
-    converted = as_json_value(value)
-    if not isinstance(converted, dict):
-        raise ValueError("runs.output must be a JSON object")
-    return cast(dict[str, JsonValue], converted)
+    try:
+        return to_json_object(value)
+    except ValueError as exc:
+        raise ValueError("runs.output must be a JSON object") from exc
 
 
 def _serialize_error(error: RunError) -> dict[str, JsonValue]:
@@ -143,7 +143,13 @@ def _require_run_id(value: object) -> RunId:
 def _parse_snapshot(value: object) -> ProfileSnapshot | None:
     if value is None:
         return None
-    return profile_snapshot_from_json(value)
+    try:
+        return profile_snapshot_from_json(value)
+    except ValueError:
+        # Legacy pre-#15 snapshots lack output_schema/output_schema_sha256 and other malformed
+        # JSON is unusable: treat them as absent so GET stays readable and the worker fails the
+        # Run with run_snapshot_missing instead of head-of-line blocking the queue.
+        return None
 
 
 def _row_to_run(values: RowMapping) -> Run:

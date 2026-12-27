@@ -22,6 +22,7 @@ from tests.support.fixtures import (
     TEST_OUTPUT_SCHEMA,
     assert_valid_output,
 )
+from tests.support.llm_stub import MINIMAL_ARGS, REPORT_ARGS
 
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import AgentExecutionError
@@ -46,19 +47,13 @@ from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_wi
 RUN_ID = RunId("00000000-0000-4000-8000-000000000001")
 TASK_ID = IdempotencyKey("runner-task-1")
 TEST_INSTRUCTIONS = "UNIT_AGENT_INSTRUCTIONS_MARKER: follow the snapshotted config."
-REPORT_ARGS: dict[str, object] = {
-    "summary": "Notes cover Dune.",
-    "entities": ["Dune"],
-    "observations": ["Dune is a novel."],
-    "sources": [{"file": "/data/books.md", "quote": "Dune"}],
-}
 INVALID_REPORT_ARGS: dict[str, object] = {
     "summary": "",
     "entities": [],
     "observations": [],
     "sources": [],
+    "raw_provider_marker": "RAW_PROVIDER_TEXT_MUST_NOT_LEAK",
 }
-MINIMAL_ARGS: dict[str, object] = {"answer": "MINIMAL_OUTPUT_ANSWER", "confidence": 0.9}
 
 
 class ScriptedModel:
@@ -210,7 +205,7 @@ async def test_allow_tool_executes_through_gate_and_is_audited() -> None:
 
     assert isinstance(result, AgentOutcome)
     assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
-    assert result.output["summary"] == "Notes cover Dune."
+    assert result.output["summary"] == REPORT_ARGS["summary"]
     assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
     events = harness.audit_repository.events
     assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
@@ -378,7 +373,7 @@ async def test_schema_validation_error_is_returned_to_model_and_retried() -> Non
 
     assert isinstance(result, AgentOutcome)
     assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
-    assert result.output["summary"] == "Notes cover Dune."
+    assert result.output["summary"] == REPORT_ARGS["summary"]
     assert len(script.seen_output_parameters) == 2
     assert script.tool_returns[1], "model must receive the schema validation error on retry"
     retry_text = json.dumps(
@@ -397,8 +392,11 @@ async def test_exhausted_retries_raise_invalid_output_with_history_and_usage() -
 
     error = exc_info.value
     assert error.code == "invalid_output"
-    assert "output_schema" in error.message
+    assert (
+        error.message == "Model output did not match the Agent Profile output_schema after retries"
+    )
     assert "NotesReport" not in error.message
+    assert "RAW_PROVIDER_TEXT_MUST_NOT_LEAK" not in error.message
     assert isinstance(error.message_history, list)
     assert error.message_history
     assert error.usage is not None
