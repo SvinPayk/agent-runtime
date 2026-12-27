@@ -54,3 +54,16 @@ def test_production_paths_exist_and_are_scanned() -> None:
 
     assert any(path.parts[-4:-2] == ("src", "agent_runtime") for path in files)
     assert any(path.name == "tools.yaml" for path in files)
+
+
+def test_production_paths_do_not_reference_removed_notes_report_output() -> None:
+    legacy_markers = ("NotesReport", "ReportSource", "domain.reports", "domain/reports")
+    offenders: list[str] = []
+    for path in _production_files():
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for marker in legacy_markers:
+            if marker in text:
+                offenders.append(f"{path.relative_to(REPO_ROOT)} contains {marker!r}")
+
+    assert offenders == []
+    assert not (REPO_ROOT / "src" / "agent_runtime" / "domain" / "reports.py").exists()

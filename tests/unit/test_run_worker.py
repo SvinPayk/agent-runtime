@@ -10,7 +10,7 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     make_keyed_draft,
 )
-from tests.support.fixtures import TEST_COMPOSED_INSTRUCTIONS
+from tests.support.fixtures import TEST_COMPOSED_INSTRUCTIONS, TEST_OUTPUT_SCHEMA
 
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.ports import (
@@ -21,17 +21,14 @@ from agent_runtime.application.ports import (
     DeferredApproval,
 )
 from agent_runtime.application.run_worker import RunWorker
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import JsonValue, RunStatus, RunUsage
 
-VALID_REPORT = NotesReport.model_validate(
-    {
-        "summary": "Notes cover books.",
-        "entities": ["Dune"],
-        "observations": ["Dune is a novel by Frank Herbert."],
-        "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
-    }
-)
+VALID_REPORT: dict[str, JsonValue] = {
+    "summary": "Notes cover books.",
+    "entities": ["Dune"],
+    "observations": ["Dune is a novel by Frank Herbert."],
+    "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
+}
 
 
 class ScriptedRunner:
@@ -94,6 +91,7 @@ async def test_process_next_runs_queued_run_and_persists_typed_outcome() -> None
     assert task.input == "Read notes"
     assert task.agent_id == "default"
     assert task.instructions == TEST_COMPOSED_INSTRUCTIONS
+    assert task.output_schema == TEST_OUTPUT_SCHEMA
     assert task.budget.max_steps > 0
 
     completed = repository.runs_by_id[run_id]
@@ -129,7 +127,42 @@ async def test_process_next_marks_run_failed_on_agent_execution_error() -> None:
     assert failed.error.message == "LLM endpoint is not reachable"
     assert failed.usage.started_at is not None
     assert failed.finished_at is not None
+    assert failed.usage.steps == 0
     assert failed.message_history == []
+
+
+async def test_worker_persists_error_history_and_usage_for_failed_runner() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "invalid-output-key")
+    history: list[JsonValue] = [
+        {"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "Read notes"}]},
+        {"kind": "response", "parts": [{"part_kind": "text", "content": "free text"}]},
+    ]
+    runner = ScriptedRunner(
+        error=AgentExecutionError(
+            "invalid_output",
+            "Model output did not match output_schema after retries",
+            message_history=history,
+            usage=RunUsage(steps=2, input_tokens=120, output_tokens=30),
+        )
+    )
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "invalid_output"
+    assert failed.message_history == history
+    assert failed.usage.steps == 2
+    assert failed.usage.input_tokens == 120
+    assert failed.usage.output_tokens == 30
+    assert failed.usage.started_at is not None
+    assert failed.finished_at is not None
+    assert failed.finished_at >= failed.usage.started_at
 
 
 async def test_unexpected_runner_exception_marks_failed_without_leaking_details() -> None:

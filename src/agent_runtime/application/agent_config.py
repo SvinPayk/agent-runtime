@@ -1,5 +1,6 @@
 """Agent Profile parsing and resolution from the external configuration source."""
 
+from copy import deepcopy
 from typing import cast
 
 import yaml
@@ -22,6 +23,11 @@ from agent_runtime.domain.instructions import (
     PromptVariableError,
     compose_instructions,
     render_prompt_template,
+)
+from agent_runtime.domain.output_schema import (
+    OutputSchemaError,
+    output_schema_sha256,
+    validate_output_schema,
 )
 
 
@@ -77,6 +83,7 @@ class _AgentProfileModel(BaseModel):
     id: str = Field(min_length=1)
     name: str | None = Field(default=None, min_length=1)
     prompt: _PromptRefModel
+    output_schema: dict[str, object]
     skills: list[_SkillRefModel] = Field(default_factory=list[_SkillRefModel])
 
     @field_validator("id", "name")
@@ -129,6 +136,13 @@ def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: s
         label=model.prompt.label,
         variables=tuple(sorted(model.prompt.variables.items())),
     )
+    try:
+        output_schema = validate_output_schema(model.output_schema)
+    except OutputSchemaError as exc:
+        raise AgentConfigurationError(
+            "output_schema_invalid",
+            f"Agent Profile '{data_id}' output_schema is invalid: {exc}",
+        ) from exc
     skills = tuple(
         SkillReference(name=skill.name, version=skill.version, label=skill.label)
         for skill in model.skills
@@ -137,6 +151,7 @@ def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: s
         id=requested_agent_id,
         name=model.name or model.id,
         prompt=prompt,
+        output_schema=output_schema,
         skills=skills,
     )
 
@@ -232,6 +247,8 @@ class AgentConfigResolver:
             ),
             skills=tuple(skill_snapshots),
             instructions=instructions,
+            output_schema=deepcopy(profile.output_schema),
+            output_schema_sha256=output_schema_sha256(profile.output_schema),
         )
 
     @staticmethod

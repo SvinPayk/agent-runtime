@@ -1,8 +1,15 @@
-"""Test-only prompts, skills, profiles and snapshots (never imported by production code).
+"""Test-only prompts, skills, profiles, schemas and snapshots (never imported by production code).
 
 Demo notes fixtures are seeded into the real Nacos by e2e tests; the guide documents how an
 operator enters the same content in Nacos. Unit tests use scenario-neutral marker fixtures.
 """
+
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from typing import Any, cast
+
+import yaml
+from jsonschema import Draft202012Validator
 
 from agent_runtime.domain.agent_config import (
     AgentId,
@@ -12,6 +19,104 @@ from agent_runtime.domain.agent_config import (
     SkillSnapshot,
     sha256_text,
 )
+from agent_runtime.domain.json import JsonValue
+from agent_runtime.domain.output_schema import output_schema_sha256
+
+
+def assert_valid_output(schema: Mapping[str, object], value: object) -> None:
+    """Validate a Run output against a JSON Schema draft 2020-12 fixture schema."""
+    # jsonschema is untyped for strict pyright, so call validate through an explicit Any cast.
+    validator = cast(Any, Draft202012Validator(dict(schema)))
+    validator.validate(value)
+
+
+# --- Output schema fixtures (JSON Schema draft 2020-12, kept only in tests) ---
+
+NOTES_OUTPUT_SCHEMA: dict[str, JsonValue] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "NotesReport",
+    "description": "Structured report extracted from the personal notes.",
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "entities": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        },
+        "observations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        },
+        "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"$ref": "#/$defs/source"},
+        },
+    },
+    "required": ["summary", "entities", "observations", "sources"],
+    "additionalProperties": False,
+    "$defs": {
+        "source": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "minLength": 1, "pattern": r"\S"},
+                "quote": {"type": "string", "minLength": 1, "pattern": r"\S"},
+            },
+            "required": ["file", "quote"],
+            "additionalProperties": False,
+        }
+    },
+}
+
+MINIMAL_OUTPUT_SCHEMA: dict[str, JsonValue] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "MinimalOutput",
+    "description": "MINIMAL_OUTPUT_SCHEMA_MARKER_V1",
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+
+MINIMAL_OUTPUT_SCHEMA_V2: dict[str, JsonValue] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "MinimalOutput",
+    "description": "MINIMAL_OUTPUT_SCHEMA_MARKER_V2",
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+    "required": ["answer", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def build_profile_yaml(
+    *,
+    agent_id: str,
+    prompt: Mapping[str, object],
+    output_schema: Mapping[str, object],
+    name: str | None = None,
+    skills: Sequence[Mapping[str, object]] = (),
+) -> str:
+    """Render an Agent Profile YAML (Nacos dataId ``agent.profile.<agent_id>``)."""
+    profile: dict[str, object] = {
+        "id": agent_id,
+        "name": name or agent_id,
+        "prompt": dict(prompt),
+        "skills": [dict(skill) for skill in skills],
+        "output_schema": deepcopy(dict(output_schema)),
+    }
+    return str(
+        yaml.safe_dump(profile, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    )
+
 
 # --- Unit-test fixtures (markers make composition and hashing assertions unambiguous) ---
 
@@ -30,20 +135,21 @@ TEST_SKILL_B_NAME = "unit-skill-b"
 TEST_SKILL_B_CONTENT = "UNIT_SKILL_B_MARKER: second skill instructions."
 TEST_SKILL_VERSION = "1.0.0"
 TEST_PROFILE_MD5 = "md5-unit-profile"
-TEST_PROFILE_YAML = """\
-id: default
-name: Unit test agent
-prompt:
-  key: unit-prompt
-  label: latest
-  variables:
-    notes_dir: /data
-skills:
-  - name: unit-skill-a
-    label: latest
-  - name: unit-skill-b
-    label: latest
-"""
+TEST_OUTPUT_SCHEMA = NOTES_OUTPUT_SCHEMA
+TEST_PROFILE_YAML = build_profile_yaml(
+    agent_id="default",
+    name="Unit test agent",
+    prompt={
+        "key": TEST_PROMPT_KEY,
+        "label": "latest",
+        "variables": {"notes_dir": "/data"},
+    },
+    skills=[
+        {"name": TEST_SKILL_A_NAME, "label": "latest"},
+        {"name": TEST_SKILL_B_NAME, "label": "latest"},
+    ],
+    output_schema=TEST_OUTPUT_SCHEMA,
+)
 TEST_RENDERED_PROMPT = "UNIT_PROMPT_MARKER_V1: use /data for operators."
 TEST_COMPOSED_INSTRUCTIONS = (
     f"{TEST_RENDERED_PROMPT}\n\n{TEST_SKILL_A_CONTENT}\n\n{TEST_SKILL_B_CONTENT}"
@@ -57,9 +163,11 @@ def make_test_snapshot(
     prompt_template: str = TEST_PROMPT_TEMPLATE,
     prompt_version: str = TEST_PROMPT_VERSION,
     skill_contents: tuple[str, ...] = (TEST_SKILL_A_CONTENT, TEST_SKILL_B_CONTENT),
+    output_schema: dict[str, JsonValue] | None = None,
 ) -> ProfileSnapshot:
     """Build a deterministic test ProfileSnapshot stored on test Runs."""
     skill_names = (TEST_SKILL_A_NAME, TEST_SKILL_B_NAME)
+    schema = deepcopy(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA)
     return ProfileSnapshot(
         agent_id=agent_id,
         data_id=f"agent.profile.{agent_id}",
@@ -83,6 +191,8 @@ def make_test_snapshot(
             for index, content in enumerate(skill_contents)
         ),
         instructions=instructions,
+        output_schema=schema,
+        output_schema_sha256=output_schema_sha256(schema),
     )
 
 
@@ -129,20 +239,22 @@ DEMO_SKILLS: tuple[tuple[str, str, str], ...] = (
 DEMO_SKILL_VERSION = "1.0.0"
 DEMO_SKILL_MARKERS = tuple(body for _, _, body in DEMO_SKILLS)
 
-DEMO_PROFILE_YAML = """\
-id: default
-name: Notes assistant
-prompt:
-  key: notes-base
-  label: latest
-  variables:
-    notes_dir: /data
-skills:
-  - name: notes-reading
-    label: latest
-  - name: knowledge-graph
-    label: latest
-"""
+DEMO_OUTPUT_SCHEMA = NOTES_OUTPUT_SCHEMA
+
+DEMO_PROFILE_YAML = build_profile_yaml(
+    agent_id=DEMO_AGENT_ID,
+    name="Notes assistant",
+    prompt={
+        "key": DEMO_PROMPT_KEY,
+        "label": "latest",
+        "variables": {"notes_dir": "/data"},
+    },
+    skills=[
+        {"name": "notes-reading", "label": "latest"},
+        {"name": "knowledge-graph", "label": "latest"},
+    ],
+    output_schema=DEMO_OUTPUT_SCHEMA,
+)
 
 
 def demo_skill_markdown(

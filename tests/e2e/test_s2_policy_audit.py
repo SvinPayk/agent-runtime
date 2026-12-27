@@ -23,9 +23,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, assert_valid_output
 from tests.support.llm_stub import RunningStub, start_stub
-
-from agent_runtime.domain.reports import NotesReport
 
 pytestmark = pytest.mark.e2e
 
@@ -190,6 +189,12 @@ def _assert_model_sees_only_exposed_tools(request_body: dict[str, object]) -> No
     assert visible & FORBIDDEN_TOOLS == set()
 
 
+def _assert_valid_notes_output(run: dict[str, object]) -> dict[str, object]:
+    output = cast(dict[str, object], run["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
+    return output
+
+
 def test_ready_checks_database_both_mcp_servers_and_nacos() -> None:
     with _client() as client:
         response = client.get("/ready")
@@ -304,8 +309,8 @@ def test_read_calls_to_both_servers_emit_tool_called_and_complete(
 
     assert terminal["status"] == "completed", terminal
     assert terminal["error"] is None
-    report = NotesReport.model_validate(terminal["output"])
-    assert report.sources
+    output = _assert_valid_notes_output(terminal)
+    assert output["sources"]
     _assert_memory_empty()
 
     requests = stub.state.snapshot()
@@ -337,7 +342,7 @@ def test_unknown_denied_and_human_hidden_tools_are_not_exposed_and_return_struct
         events = _audit(client, run_id)
 
     assert terminal["status"] == "completed", terminal
-    assert NotesReport.model_validate(terminal["output"]).sources
+    assert _assert_valid_notes_output(terminal)["sources"]
 
     requests = stub.state.snapshot()
     assert len(requests) == 2

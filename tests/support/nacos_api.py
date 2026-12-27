@@ -220,6 +220,10 @@ class NacosConsoleApi:
         )
         self._envelope(response, action=f"delete config {data_id}", allow_not_found=True)
 
+    def publish_agent_profile(self, agent_id: str, content: str) -> None:
+        """Publish an Agent Profile YAML (with its required output_schema) to Nacos Config."""
+        self.publish_config(f"agent.profile.{agent_id}", content)
+
     # --- Prompt Registry ---
 
     def get_prompt_governance(self, prompt_key: str) -> dict[str, object] | None:
@@ -498,12 +502,12 @@ class NacosConsoleApi:
     # --- Demo notes fixtures (seed the same content documented in GUIDE.md) ---
 
     def ensure_demo_agent(self) -> None:
-        """Ensure the demo notes Prompt, Skills and default Agent Profile are online."""
+        """Ensure the demo notes Prompt, Skills and default Agent Profile with schema are online."""
         self._ensure_demo_prompt()
         for name, description, body in DEMO_SKILLS:
             skill_md = demo_skill_markdown(name, description, body)
             self._ensure_demo_skill(name, skill_md)
-        self.publish_config(f"agent.profile.{DEMO_AGENT_ID}", DEMO_PROFILE_YAML)
+        self.publish_agent_profile(DEMO_AGENT_ID, DEMO_PROFILE_YAML)
 
     def _ensure_demo_prompt(self) -> None:
         variables: list[dict[str, object]] = [

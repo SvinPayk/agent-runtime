@@ -18,7 +18,6 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_to_json,
 )
 from agent_runtime.domain.json import sanitize_json_value
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -118,8 +117,17 @@ def _serialize_usage(usage: RunUsage) -> dict[str, JsonValue]:
     }
 
 
-def _serialize_output(output: NotesReport) -> JsonValue:
-    return as_json_value(output.model_dump(mode="json"))
+def _serialize_output(output: dict[str, JsonValue]) -> JsonValue:
+    return sanitize_json_value(output)
+
+
+def _parse_output(value: object) -> dict[str, JsonValue] | None:
+    if value is None:
+        return None
+    converted = as_json_value(value)
+    if not isinstance(converted, dict):
+        raise ValueError("runs.output must be a JSON object")
+    return cast(dict[str, JsonValue], converted)
 
 
 def _serialize_error(error: RunError) -> dict[str, JsonValue]:
@@ -139,8 +147,7 @@ def _parse_snapshot(value: object) -> ProfileSnapshot | None:
 
 
 def _row_to_run(values: RowMapping) -> Run:
-    output_raw = values["output"]
-    output = NotesReport.model_validate(output_raw) if output_raw is not None else None
+    output = _parse_output(values["output"])
     conversation_raw = values["conversation"]
     return Run(
         id=_require_run_id(values["id"]),
@@ -271,12 +278,12 @@ class PostgresRunRepository:
         self,
         run_id: RunId,
         *,
-        output: NotesReport,
+        output: dict[str, JsonValue],
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
     ) -> None:
-        """Persist a completed Run with typed output, message history and usage."""
+        """Persist a completed Run with JSON object output, message history and usage."""
         await self._finish(
             run_id,
             status=RunStatus.COMPLETED,
