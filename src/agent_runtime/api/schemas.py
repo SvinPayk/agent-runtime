@@ -7,7 +7,6 @@ from pydantic import BaseModel, ConfigDict
 
 from agent_runtime.domain.audit import AuditEvent
 from agent_runtime.domain.hitl import HitlKind, HitlRequest, HitlStatus
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import JsonValue, Run, RunStatus, RunUsage
 
 
@@ -86,7 +85,7 @@ class RunResponse(BaseModel):
     run_id: str
     agent_id: str
     status: RunStatus
-    output: NotesReport | None
+    output: dict[str, JsonValue] | None
     usage: RunUsageResponse
     error: RunErrorResponse | None
     created_at: datetime

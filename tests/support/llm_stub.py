@@ -2,7 +2,8 @@
 
 Implements just enough of POST /chat/completions for Pydantic AI's DeepSeekChatModel:
 turn 1 lists and searches /data, turn 2 reads /data/books.md through the real MCP
-filesystem server, turn 3 returns a valid NotesReport via the final_result output tool.
+filesystem server, turn 3 returns a valid notes result via the final_result output tool.
+Task markers select deterministic retry, invalid-output and minimal-schema scripts.
 
 Run standalone for manual checks:
     uv run python -m tests.support.llm_stub --host 0.0.0.0 --port 18089
@@ -33,6 +34,13 @@ REPORT_ARGS: JsonObject = {
         }
     ],
 }
+
+MINIMAL_ARGS: JsonObject = {
+    "answer": "MINIMAL_OUTPUT: handled by the minimal Agent Profile.",
+    "confidence": 0.9,
+}
+
+INVALID_FINAL_ARGS: JsonObject = {"unexpected": "invalid output shape"}
 
 PROMPT_TOKENS = 100
 COMPLETION_TOKENS = 20
@@ -155,9 +163,21 @@ def scripted_completion(body: JsonObject) -> JsonObject:
     raw_model = body.get("model")
     model = raw_model if isinstance(raw_model, str) else "deepseek-flash"
     if _conversation_contains(body, "FORCE_TEXT"):
-        return _completion_text("Here is a free-form answer instead of a NotesReport.", model)
+        return _completion_text("Here is a free-form answer instead of a result.", model)
 
     turns = _assistant_turns(body)
+    if _conversation_contains(body, "MINIMAL_OUTPUT"):
+        return _completion_with_tool_calls([("call_final", "final_result", MINIMAL_ARGS)], model)
+    if _conversation_contains(body, "INVALID_OUTPUT"):
+        return _completion_with_tool_calls(
+            [("call_final", "final_result", INVALID_FINAL_ARGS)], model
+        )
+    if _conversation_contains(body, "RETRY_OUTPUT"):
+        if turns == 0:
+            return _completion_with_tool_calls(
+                [("call_final", "final_result", INVALID_FINAL_ARGS)], model
+            )
+        return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
     if _conversation_contains(body, "S2_WRITE_APPROVAL"):
         if turns == 0:
             return _completion_with_tool_calls(

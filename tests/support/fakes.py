@@ -13,7 +13,6 @@ from agent_runtime.domain.hitl import (
     HitlRequestId,
     HitlStatus,
 )
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -129,7 +128,7 @@ class InMemoryRunRepository:
         self,
         run_id: RunId,
         *,
-        output: NotesReport,
+        output: dict[str, JsonValue],
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,

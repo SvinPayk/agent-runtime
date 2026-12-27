@@ -1,6 +1,7 @@
-"""Application flow: Run snapshots freeze instructions; new config affects new Runs only."""
+"""Application flow: Run snapshots freeze instructions/schema; new config affects new Runs only."""
 
 import json
+from typing import cast
 
 from tests.support.fakes import (
     FakeClock,
@@ -10,11 +11,15 @@ from tests.support.fakes import (
     make_test_config_source,
 )
 from tests.support.fixtures import (
+    MINIMAL_OUTPUT_SCHEMA,
     TEST_AGENT_ID,
     TEST_COMPOSED_INSTRUCTIONS,
+    TEST_OUTPUT_SCHEMA,
+    TEST_PROFILE_MD5,
     TEST_PROMPT_KEY,
     TEST_PROMPT_MD5,
     TEST_PROMPT_VARIABLES,
+    build_profile_yaml,
 )
 
 from agent_runtime.application.agent_config import AgentConfigResolver
@@ -23,21 +28,19 @@ from agent_runtime.application.ports import (
     AgentOutcome,
     AgentResult,
     AgentTask,
+    ConfigDocument,
     PromptDocument,
 )
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
-from agent_runtime.domain.reports import NotesReport
-from agent_runtime.domain.runs import RunId, RunUsage
+from agent_runtime.domain.runs import JsonValue, RunId, RunUsage
 
-VALID_REPORT = NotesReport.model_validate(
-    {
-        "summary": "Notes cover books.",
-        "entities": ["Dune"],
-        "observations": ["Dune is a novel by Frank Herbert."],
-        "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
-    }
-)
+VALID_REPORT: dict[str, JsonValue] = {
+    "summary": "Notes cover books.",
+    "entities": ["Dune"],
+    "observations": ["Dune is a novel by Frank Herbert."],
+    "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
+}
 
 
 class RecordingRunner:
@@ -81,8 +84,9 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
     first_snapshot = first.run.profile_snapshot
     assert first_snapshot.instructions == TEST_COMPOSED_INSTRUCTIONS
     assert first_snapshot.prompt.version == "1.0.0"
+    assert first_snapshot.output_schema == TEST_OUTPUT_SCHEMA
 
-    # Simulate editing the Prompt in Nacos after the Run was created.
+    # Simulate editing the Prompt and output_schema in Nacos after the Run was created.
     source.add_prompt(
         PromptDocument(
             key=TEST_PROMPT_KEY,
@@ -93,10 +97,33 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
         ),
         label="latest",
     )
+    new_profile_yaml = build_profile_yaml(
+        agent_id="default",
+        name="Unit test agent",
+        prompt={
+            "key": TEST_PROMPT_KEY,
+            "label": "latest",
+            "variables": {"notes_dir": "/data"},
+        },
+        skills=[
+            {"name": "unit-skill-a", "label": "latest"},
+            {"name": "unit-skill-b", "label": "latest"},
+        ],
+        output_schema=MINIMAL_OUTPUT_SCHEMA,
+    )
+    source.configs["agent.profile.default"] = ConfigDocument(
+        data_id="agent.profile.default",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=new_profile_yaml,
+        md5=TEST_PROFILE_MD5,
+        config_type="yaml",
+    )
 
     await worker.process_next()
     assert len(runner.tasks) == 1
     assert runner.tasks[0].instructions == TEST_COMPOSED_INSTRUCTIONS
+    assert runner.tasks[0].output_schema == TEST_OUTPUT_SCHEMA
     stored_first = await repository.get(first.run.id)
     assert stored_first is not None
     assert stored_first.profile_snapshot == first_snapshot
@@ -106,6 +133,8 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
     second_snapshot = second.run.profile_snapshot
     assert second_snapshot.prompt.version == "2.0.0"
     assert "UNIT_PROMPT_MARKER_V2: use /data for operators." in second_snapshot.instructions
+    assert second_snapshot.output_schema == MINIMAL_OUTPUT_SCHEMA
+    assert second_snapshot.output_schema_sha256 != first_snapshot.output_schema_sha256
     assert second_snapshot.digest != first_snapshot.digest
     first_after = await repository.get(RunId(str(first.run.id)))
     assert first_after is not None
@@ -114,10 +143,14 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
     await worker.process_next()
     assert len(runner.tasks) == 2
     assert runner.tasks[1].instructions == second_snapshot.instructions
+    assert runner.tasks[1].output_schema == MINIMAL_OUTPUT_SCHEMA
 
     first_created = audit_repository.events[0]
     second_created = audit_repository.events[1]
     first_payload = json.dumps(first_created.payload, ensure_ascii=False)
     assert "UNIT_PROMPT_MARKER_V1" not in first_payload
     assert "UNIT_PROMPT_MARKER_V2" not in first_payload
+    assert "properties" not in first_payload
     assert first_created.payload["profile_snapshot"] != second_created.payload["profile_snapshot"]
+    first_summary = cast(dict[str, object], first_created.payload["profile_snapshot"])
+    assert first_summary["output_schema_sha256"] == first_snapshot.output_schema_sha256

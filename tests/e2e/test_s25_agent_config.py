@@ -18,12 +18,13 @@ from tests.support.fixtures import (
     DEMO_PROMPT_MARKER,
     DEMO_PROMPT_TEMPLATE,
     DEMO_SKILLS,
+    NOTES_OUTPUT_SCHEMA,
+    assert_valid_output,
+    build_profile_yaml,
     demo_skill_markdown,
 )
 from tests.support.llm_stub import RunningStub, start_stub
 from tests.support.nacos_api import NacosConsoleApi
-
-from agent_runtime.domain.reports import NotesReport
 
 pytestmark = pytest.mark.e2e
 
@@ -163,7 +164,7 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
 
     assert terminal["status"] == "completed", terminal
     assert terminal["agent_id"] == "default"
-    NotesReport.model_validate(terminal["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, terminal["output"])
     instructions = _first_instructions(stub)
     assert DEMO_PROMPT_MARKER in instructions
     assert "{{notes_dir}}" not in instructions
@@ -180,6 +181,8 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     snapshot_summary = cast(dict[str, object], payload["profile_snapshot"])
     assert isinstance(snapshot_summary["hash"], str)
     assert len(str(snapshot_summary["hash"])) == 64
+    assert isinstance(snapshot_summary["output_schema_sha256"], str)
+    assert len(str(snapshot_summary["output_schema_sha256"])) == 64
     prompt_summary = cast(dict[str, object], snapshot_summary["prompt"])
     assert prompt_summary["key"] == DEMO_PROMPT_KEY
     assert isinstance(prompt_summary["version"], str)
@@ -196,6 +199,7 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     for _, _, body in DEMO_SKILLS:
         assert body not in audit_text
     assert "api_key" not in audit_text.lower()
+    assert "properties" not in audit_text
 
     snapshot = _snapshot_from_db(run_id)
     assert snapshot["agent_id"] == "default"
@@ -203,6 +207,8 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     assert snapshot["instructions"]
     assert DEMO_PROMPT_MARKER in str(snapshot["instructions"])
     assert snapshot["hash"] == snapshot_summary["hash"]
+    assert snapshot["output_schema"] == NOTES_OUTPUT_SCHEMA
+    assert snapshot["output_schema_sha256"] == snapshot_summary["output_schema_sha256"]
 
 
 def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
@@ -215,23 +221,19 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
     marker_v1 = f"E2E_PROMPT_V1_{suffix}"
     marker_v2 = f"E2E_PROMPT_V2_{suffix}"
     variables = [{"name": "notes_dir", "defaultValue": "/data", "description": "notes directory"}]
-    profile_latest = (
-        f"id: {agent_id}\n"
-        "name: E2E latest agent\n"
-        "prompt:\n"
-        f"  key: {prompt_key}\n"
-        "  label: latest\n"
-        "skills:\n"
-        "  - name: notes-reading\n"
-        "    label: latest\n"
+    profile_latest = build_profile_yaml(
+        agent_id=agent_id,
+        name="E2E latest agent",
+        prompt={"key": prompt_key, "label": "latest"},
+        skills=[{"name": "notes-reading", "label": "latest"}],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
-    profile_pinned = (
-        f"id: {pinned_agent_id}\n"
-        "name: E2E pinned agent\n"
-        "prompt:\n"
-        f"  key: {prompt_key}\n"
-        "  version: '1.0.0'\n"
-        "skills: []\n"
+    profile_pinned = build_profile_yaml(
+        agent_id=pinned_agent_id,
+        name="E2E pinned agent",
+        prompt={"key": prompt_key, "version": "1.0.0"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
     try:
         nacos_api.create_and_publish_prompt(
@@ -371,13 +373,12 @@ def test_idempotency_key_is_scoped_by_agent_and_get_exposes_agent_id(
 ) -> None:
     suffix = uuid4().hex[:8]
     agent_id = f"e2e-scope-{suffix}"
-    profile = (
-        f"id: {agent_id}\n"
-        "name: E2E scoped agent\n"
-        "prompt:\n"
-        f"  key: {DEMO_PROMPT_KEY}\n"
-        "  label: latest\n"
-        "skills: []\n"
+    profile = build_profile_yaml(
+        agent_id=agent_id,
+        name="E2E scoped agent",
+        prompt={"key": DEMO_PROMPT_KEY, "label": "latest"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
     key = f"e2e-shared-{suffix}"
     try:
@@ -418,13 +419,12 @@ def test_missing_or_invalid_agent_configuration_gives_structured_error_without_f
         nacos_api.publish_config(f"agent.profile.{invalid_agent}", "id: invalid\nprompt: [\n")
         nacos_api.publish_config(
             f"agent.profile.{no_prompt_agent}",
-            (
-                f"id: {no_prompt_agent}\n"
-                "name: Missing prompt agent\n"
-                "prompt:\n"
-                f"  key: {missing_prompt}\n"
-                "  label: latest\n"
-                "skills: []\n"
+            build_profile_yaml(
+                agent_id=no_prompt_agent,
+                name="Missing prompt agent",
+                prompt={"key": missing_prompt, "label": "latest"},
+                skills=[],
+                output_schema=NOTES_OUTPUT_SCHEMA,
             ),
         )
         with _client() as client:

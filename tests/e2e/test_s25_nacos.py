@@ -185,7 +185,7 @@ def test_nacos_unavailable_makes_ready_503_refuses_new_run_and_recovers() -> Non
         submitted = httpx.post(
             f"{BASE_URL}/runs",
             json={
-                "task": "Read the notes in /data and build a NotesReport.",
+                "task": "Read the notes in /data and build the notes report.",
                 "idempotency_key": key,
             },
             timeout=15.0,

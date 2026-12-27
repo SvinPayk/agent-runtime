@@ -4,25 +4,34 @@ import json
 from datetime import timedelta
 from typing import cast
 
+import pytest
 from pydantic_ai import ModelResponse, RunContext, ToolCallPart
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RequestUsage
 from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     SequentialIdGenerator,
 )
+from tests.support.fixtures import (
+    MINIMAL_OUTPUT_SCHEMA,
+    NOTES_OUTPUT_SCHEMA,
+    TEST_OUTPUT_SCHEMA,
+    assert_valid_output,
+)
 
 from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
-from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
 from agent_runtime.domain.tools import (
     PolicyDecision,
@@ -43,35 +52,62 @@ REPORT_ARGS: dict[str, object] = {
     "observations": ["Dune is a novel."],
     "sources": [{"file": "/data/books.md", "quote": "Dune"}],
 }
+INVALID_REPORT_ARGS: dict[str, object] = {
+    "summary": "",
+    "entities": [],
+    "observations": [],
+    "sources": [],
+}
+MINIMAL_ARGS: dict[str, object] = {"answer": "MINIMAL_OUTPUT_ANSWER", "confidence": 0.9}
 
 
 class ScriptedModel:
     """FunctionModel script: emits configured tool calls per turn, then final_result."""
 
-    def __init__(self, turns: list[list[tuple[str, str, dict[str, object]]]]) -> None:
+    def __init__(
+        self,
+        turns: list[list[tuple[str, str, dict[str, object]]]],
+        *,
+        final_args: dict[str, object] | None = None,
+        final_args_sequence: list[dict[str, object]] | None = None,
+    ) -> None:
         self._turns = turns
         self._index = 0
+        self._final_calls = 0
+        if final_args_sequence is not None:
+            self._final_args_sequence = final_args_sequence
+        else:
+            self._final_args_sequence = [final_args if final_args is not None else REPORT_ARGS]
         self.seen_tools: list[set[str]] = []
+        self.seen_output_parameters: list[list[dict[str, object]]] = []
         self.seen_instructions: list[str] = []
         self.tool_returns: list[list[ToolReturnPart]] = []
 
+    def _response(self, parts: list[ToolCallPart]) -> ModelResponse:
+        return ModelResponse(
+            parts=parts,
+            usage=RequestUsage(input_tokens=10, output_tokens=2),
+        )
+
     def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         self.seen_tools.append({tool.name for tool in info.function_tools})
+        self.seen_output_parameters.append(
+            [dict(tool.parameters_json_schema) for tool in info.output_tools]
+        )
         self.seen_instructions.append(info.instructions or "")
         last = messages[-1]
         self.tool_returns.append([part for part in last.parts if isinstance(part, ToolReturnPart)])
-        if self._index >= len(self._turns):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        "final_result", REPORT_ARGS, tool_call_id=f"call_final_{self._index}"
-                    )
-                ]
+        if self._index < len(self._turns):
+            turn = self._turns[self._index]
+            self._index += 1
+            return self._response(
+                [ToolCallPart(name, args, tool_call_id=call_id) for call_id, name, args in turn]
             )
-        turn = self._turns[self._index]
-        self._index += 1
-        return ModelResponse(
-            parts=[ToolCallPart(name, args, tool_call_id=call_id) for call_id, name, args in turn]
+        index = min(self._final_calls, len(self._final_args_sequence) - 1)
+        args = self._final_args_sequence[index]
+        self._final_calls += 1
+        return self._response(
+            [ToolCallPart("final_result", args, tool_call_id=f"call_final_{self._final_calls}")]
         )
 
 
@@ -148,7 +184,11 @@ class RunnerHarness:
             gate=self.gate,
         )
 
-    async def run(self, instructions: str = TEST_INSTRUCTIONS) -> object:
+    async def run(
+        self,
+        instructions: str = TEST_INSTRUCTIONS,
+        output_schema: dict[str, JsonValue] | None = None,
+    ) -> object:
         return await self.runner.run(
             AgentTask(
                 run_id=RUN_ID,
@@ -157,6 +197,7 @@ class RunnerHarness:
                 budget=RunBudget(),
                 agent_id=AgentId("default"),
                 instructions=instructions,
+                output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
             )
         )
 
@@ -168,8 +209,8 @@ async def test_allow_tool_executes_through_gate_and_is_audited() -> None:
     result = await harness.run()
 
     assert isinstance(result, AgentOutcome)
-    assert isinstance(result.output, NotesReport)
-    assert result.output.summary == "Notes cover Dune."
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert result.output["summary"] == "Notes cover Dune."
     assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
     events = harness.audit_repository.events
     assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
@@ -179,6 +220,10 @@ async def test_allow_tool_executes_through_gate_and_is_audited() -> None:
     return_part = script.tool_returns[1][0]
     assert return_part.tool_name == "read_tool"
     assert return_part.content == "content of /data/books.md"
+    output_schema_params = script.seen_output_parameters[0][0]
+    properties = cast(dict[str, object], output_schema_params["properties"])
+    assert "summary" in properties
+    assert "sources" in properties
 
 
 async def test_denied_unknown_and_human_only_tools_never_execute_and_model_gets_refusals() -> None:
@@ -196,7 +241,7 @@ async def test_denied_unknown_and_human_only_tools_never_execute_and_model_gets_
     result = await harness.run()
 
     assert isinstance(result, AgentOutcome)
-    assert isinstance(result.output, NotesReport)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
     assert harness.calls == []
     events = harness.audit_repository.events
     assert [event.event_type for event in events] == [AuditEventType.POLICY_DENIED] * 3
@@ -278,7 +323,7 @@ async def test_first_model_request_hides_denied_human_only_and_refusal_tools() -
     result = await harness.run()
 
     assert isinstance(result, AgentOutcome)
-    assert isinstance(result.output, NotesReport)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
     assert script.seen_tools == [{"read_tool", "write_tool"}]
     assert TEST_INSTRUCTIONS in script.seen_instructions[0]
 
@@ -294,3 +339,69 @@ async def test_runner_uses_task_snapshotted_instructions_for_each_run() -> None:
     assert "FIRST_SNAPSHOT_INSTRUCTIONS" in script.seen_instructions[0]
     assert "SECOND_SNAPSHOT_INSTRUCTIONS" not in script.seen_instructions[0]
     assert "SECOND_SNAPSHOT_INSTRUCTIONS" in script.seen_instructions[1]
+
+
+async def test_runner_builds_output_tool_dynamically_from_the_task_snapshot_schema() -> None:
+    minimal_script = ScriptedModel([], final_args=MINIMAL_ARGS)
+    minimal_harness = RunnerHarness(minimal_script)
+
+    minimal_result = await minimal_harness.run(output_schema=MINIMAL_OUTPUT_SCHEMA)
+
+    assert isinstance(minimal_result, AgentOutcome)
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, minimal_result.output)
+    assert minimal_result.output == MINIMAL_ARGS
+    minimal_params = minimal_script.seen_output_parameters[0][0]
+    minimal_properties = cast(dict[str, object], minimal_params["properties"])
+    assert set(minimal_properties) == {"answer", "confidence"}
+    assert minimal_params["required"] == ["answer"]
+    assert "summary" not in minimal_properties
+
+    notes_script = ScriptedModel([])
+    notes_harness = RunnerHarness(notes_script)
+    notes_result = await notes_harness.run(output_schema=NOTES_OUTPUT_SCHEMA)
+    assert isinstance(notes_result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, notes_result.output)
+    notes_params = notes_script.seen_output_parameters[0][0]
+    notes_properties = cast(dict[str, object], notes_params["properties"])
+    assert "summary" in notes_properties
+    assert "answer" not in notes_properties
+
+
+async def test_schema_validation_error_is_returned_to_model_and_retried() -> None:
+    script = ScriptedModel(
+        [],
+        final_args_sequence=[INVALID_REPORT_ARGS, dict(REPORT_ARGS)],
+    )
+    harness = RunnerHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert result.output["summary"] == "Notes cover Dune."
+    assert len(script.seen_output_parameters) == 2
+    assert script.tool_returns[1], "model must receive the schema validation error on retry"
+    retry_text = json.dumps(
+        [str(part.content) for part in script.tool_returns[1]], ensure_ascii=False
+    )
+    assert "json_schema_mismatch" in retry_text
+    assert "summary" in retry_text
+
+
+async def test_exhausted_retries_raise_invalid_output_with_history_and_usage() -> None:
+    script = ScriptedModel([], final_args=INVALID_REPORT_ARGS)
+    harness = RunnerHarness(script)
+
+    with pytest.raises(AgentExecutionError) as exc_info:
+        await harness.run()
+
+    error = exc_info.value
+    assert error.code == "invalid_output"
+    assert "output_schema" in error.message
+    assert "NotesReport" not in error.message
+    assert isinstance(error.message_history, list)
+    assert error.message_history
+    assert error.usage is not None
+    assert error.usage.steps >= 1
+    assert error.usage.input_tokens > 0
+    assert error.usage.output_tokens > 0

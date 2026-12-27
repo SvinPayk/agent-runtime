@@ -7,7 +7,6 @@ from typing import Protocol
 from agent_runtime.domain.agent_config import AgentId, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -114,7 +113,7 @@ class IdGenerator(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AgentTask:
-    """Task handed to the agent runner for one Run, including its snapshotted instructions."""
+    """Task handed to the runner for one Run with its snapshotted instructions and schema."""
 
     run_id: RunId
     idempotency_key: IdempotencyKey
@@ -122,13 +121,14 @@ class AgentTask:
     budget: RunBudget
     agent_id: AgentId
     instructions: str
+    output_schema: dict[str, JsonValue]
 
 
 @dataclass(frozen=True, slots=True)
 class AgentOutcome:
-    """Successful typed result of the agent run."""
+    """Successful validated JSON result of the agent run."""
 
-    output: NotesReport
+    output: dict[str, JsonValue]
     message_history: JsonValue
     usage: RunUsage
 
@@ -194,12 +194,12 @@ class RunRepository(Protocol):
         self,
         run_id: RunId,
         *,
-        output: NotesReport,
+        output: dict[str, JsonValue],
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
     ) -> None:
-        """Mark a running Run completed with its typed output, history and usage."""
+        """Mark a running Run completed with its JSON object output, history and usage."""
         ...
 
     async def fail(
