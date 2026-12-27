@@ -123,11 +123,11 @@ _Avoid_: авто-одобрение родителем, обход Approval, у
 _Avoid_: кэш, журнал вызовов, история
 
 **Lease**:
-Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger (`owner_id`, TTL, `attempt`): `complete`/`fail` и heartbeat возможны только от имени владельца, а истёкший Lease перехватывается атомарным `UPDATE` с `attempt+1`.
-_Avoid_: claim, блокировка
+Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger (`owner_id`, TTL, `attempt`): `complete`/`fail`/`mark_uncertain` и heartbeat возможны только от имени владельца, а истёкший Lease перехватывается атомарным `UPDATE` с `attempt+1`. Атомарный `claim` (`INSERT … ON CONFLICT DO NOTHING RETURNING`) переводит ключ в статус `claimed` и выдаёт Lease владельцу (термин тикета #5, см. ADR 0012).
+_Avoid_: блокировка; не путать операцию `claim` (получение Lease) с самим Lease
 
 **Idempotency key**:
-Бизнес-ключ побочного эффекта `sha256(canonical_json({task_id, tool_name, args}))`, где `task_id` — бизнес-ключ задачи, а `run_id` в ключ не входит; канонический JSON сортирует ключи, использует компактные разделители, UTF-8, запрещает `NaN`/`Infinity` и экранирует NUL.
+Бизнес-ключ побочного эффекта `sha256(canonical_json({task_id, tool_name, args}))` (тип `LedgerKey` в `domain/ledger.py`, не путать с бизнес-ключом задачи `IdempotencyKey`/`runs.task_id`), где `task_id` — бизнес-ключ задачи, а `run_id` в ключ не входит; канонический JSON сортирует ключи, использует компактные разделители, UTF-8, запрещает `NaN`/`Infinity` и экранирует NUL.
 _Avoid_: run key
 
 **Audit event**:

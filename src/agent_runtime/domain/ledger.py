@@ -6,9 +6,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import NewType
 
 from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunId
+
+# LedgerKey is the SHA-256 Ledger idempotency key, distinct from the business task key typed as
+# IdempotencyKey in domain/runs.py (persisted as runs.task_id).
+LedgerKey = NewType("LedgerKey", str)
+ArgsHash = NewType("ArgsHash", str)
+LeaseOwnerId = NewType("LeaseOwnerId", str)
 
 
 class LedgerStatus(StrEnum):
@@ -36,27 +43,29 @@ def canonical_json(value: object) -> str:
     )
 
 
-def compute_args_hash(args: Mapping[str, object]) -> str:
+def compute_args_hash(args: Mapping[str, object]) -> ArgsHash:
     """Return lowercase SHA-256 hex of the canonical JSON representation of Tool args."""
-    return hashlib.sha256(canonical_json(dict(args)).encode("utf-8")).hexdigest()
+    return ArgsHash(hashlib.sha256(canonical_json(dict(args)).encode("utf-8")).hexdigest())
 
 
-def compute_idempotency_key(*, task_id: str, tool_name: str, args: Mapping[str, object]) -> str:
+def compute_idempotency_key(
+    *, task_id: str, tool_name: str, args: Mapping[str, object]
+) -> LedgerKey:
     """Return sha256(canonical_json({task_id, tool_name, args})) without any run_id input."""
     payload = {"task_id": task_id, "tool_name": tool_name, "args": dict(args)}
-    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    return LedgerKey(hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest())
 
 
 @dataclass(frozen=True, slots=True)
 class LedgerDraft:
     """Fields needed to atomically claim a new Ledger key with a Lease."""
 
-    idempotency_key: str
+    idempotency_key: LedgerKey
     run_id: RunId
     task_id: str
     tool_name: str
-    args_hash: str
-    owner_id: str
+    args_hash: ArgsHash
+    owner_id: LeaseOwnerId
     lease_expires_at: datetime
     claimed_at: datetime
 
@@ -65,13 +74,13 @@ class LedgerDraft:
 class LedgerEntry:
     """Persisted `tool_ledger` row as seen by the application layer."""
 
-    idempotency_key: str
+    idempotency_key: LedgerKey
     run_id: RunId
     task_id: str
     tool_name: str
-    args_hash: str
+    args_hash: ArgsHash
     status: LedgerStatus
-    owner_id: str | None
+    owner_id: LeaseOwnerId | None
     attempt: int
     lease_expires_at: datetime | None
     result: JsonValue

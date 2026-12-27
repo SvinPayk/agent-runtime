@@ -3,6 +3,7 @@
 from typing import cast
 
 from pydantic_ai import ModelResponse, RunContext, ToolCallPart
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -38,7 +39,7 @@ from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
 from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_with_gate
 
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000f1")
-TASK_ID = IdempotencyKey("task-adapter-1")
+TASK_ID = "task-adapter-1"
 
 
 class ScriptedModel:
@@ -91,6 +92,13 @@ class AdapterHarness:
                     verifier="memory.open_nodes",
                 ),
                 ToolSpec(
+                    name="failing_write_tool",
+                    server_id="memory",
+                    risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
+                    policy=PolicyDecision.ALLOW,
+                    verifier="memory.open_nodes",
+                ),
+                ToolSpec(
                     name="read_tool",
                     server_id="memory",
                     risk_tier=RiskTier.READ_ONLY,
@@ -119,6 +127,11 @@ class AdapterHarness:
             calls.append(("write_tool", {"name": name}))
             return {"ok": True, "written": name, "secret": "tool-result-secret"}
 
+        async def failing_write_tool(ctx: RunContext[AgentRunDeps], name: str) -> str:
+            del ctx
+            calls.append(("failing_write_tool", {"name": name}))
+            raise ToolFailed(message=f"confirmed MCP failure for {name}")
+
         async def read_tool(ctx: RunContext[AgentRunDeps], path: str) -> str:
             del ctx
             calls.append(("read_tool", {"path": path}))
@@ -130,7 +143,7 @@ class AdapterHarness:
             return f"approved write {name}"
 
         self.inner: FunctionToolset[AgentRunDeps] = FunctionToolset(
-            tools=[write_tool, read_tool, approval_tool], id="fake-memory"
+            tools=[write_tool, failing_write_tool, read_tool, approval_tool], id="fake-memory"
         )
 
         def toolset_factory(
@@ -151,7 +164,7 @@ class AdapterHarness:
         return await self.runner.run(
             AgentTask(
                 run_id=RUN_ID,
-                idempotency_key=TASK_ID,
+                idempotency_key=IdempotencyKey(TASK_ID),
                 input="adapter task",
                 budget=RunBudget(),
                 agent_id=AgentId("default"),
@@ -195,8 +208,8 @@ async def test_two_identical_write_calls_in_one_run_invoke_tool_once_and_replay_
     assert rows[0].attempt == 1
     assert [event.event_type for event in harness.audit_repository.events] == [
         AuditEventType.LEDGER_CLAIMED,
-        AuditEventType.TOOL_CALLED,
         AuditEventType.LEDGER_COMPLETED,
+        AuditEventType.TOOL_CALLED,
         AuditEventType.LEDGER_REPLAYED,
     ]
 
@@ -212,6 +225,25 @@ async def test_read_tool_stays_on_plain_toolgate_path_without_ledger_rows() -> N
     assert harness.ledger_repository.entries == {}
     assert [event.event_type for event in harness.audit_repository.events] == [
         AuditEventType.TOOL_CALLED
+    ]
+
+
+async def test_confirmed_mcp_tool_failure_marks_ledger_failed_without_tool_called() -> None:
+    script = ScriptedModel([[("call_failing", "failing_write_tool", {"name": "Dune"})]])
+    harness = AdapterHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentOutcome)
+    assert harness.calls == [("failing_write_tool", {"name": "Dune"})]
+    rows = list(harness.ledger_repository.entries.values())
+    assert len(rows) == 1
+    assert rows[0].status is LedgerStatus.FAILED
+    assert rows[0].error == {"code": "tool_execution_failed", "error_type": "ToolFailed"}
+    assert rows[0].result is None
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_FAILED,
     ]
 
 

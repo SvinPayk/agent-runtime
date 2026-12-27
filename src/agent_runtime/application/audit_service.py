@@ -16,6 +16,7 @@ from agent_runtime.domain.audit import (
 )
 from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
+from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
 from agent_runtime.domain.runs import Run, RunId
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
@@ -177,21 +178,18 @@ class AuditService:
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         attempt: int,
     ) -> AuditEvent:
         """Record that a write Tool call atomically claimed a Ledger key with a Lease."""
-        return await self.record_event(
+        return await self._record_ledger_event(
             event_type=AuditEventType.LEDGER_CLAIMED,
-            actor=ACTOR_RUNTIME,
+            status=LedgerStatus.CLAIMED,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload={
-                "idempotency_key": idempotency_key,
-                "attempt": attempt,
-                "status": "claimed",
-            },
+            idempotency_key=idempotency_key,
+            attempt=attempt,
         )
 
     async def record_ledger_completed(
@@ -200,21 +198,18 @@ class AuditService:
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         attempt: int,
     ) -> AuditEvent:
         """Record that a claimed write Tool call completed and stored its result."""
-        return await self.record_event(
+        return await self._record_ledger_event(
             event_type=AuditEventType.LEDGER_COMPLETED,
-            actor=ACTOR_RUNTIME,
+            status=LedgerStatus.COMPLETED,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload={
-                "idempotency_key": idempotency_key,
-                "attempt": attempt,
-                "status": "completed",
-            },
+            idempotency_key=idempotency_key,
+            attempt=attempt,
         )
 
     async def record_ledger_failed(
@@ -223,25 +218,42 @@ class AuditService:
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         attempt: int,
         error_code: str | None,
     ) -> AuditEvent:
         """Record that a claimed write Tool call failed with a confirmed error."""
-        payload: dict[str, JsonValue] = {
-            "idempotency_key": idempotency_key,
-            "attempt": attempt,
-            "status": "failed",
-        }
-        if error_code is not None:
-            payload["error_code"] = error_code
-        return await self.record_event(
+        return await self._record_ledger_event(
             event_type=AuditEventType.LEDGER_FAILED,
-            actor=ACTOR_RUNTIME,
+            status=LedgerStatus.FAILED,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload=payload,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+            error_code=error_code,
+        )
+
+    async def record_ledger_uncertain(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+        error_code: str | None,
+    ) -> AuditEvent:
+        """Record that a claimed write Tool call has an ambiguous, non-retryable outcome."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_UNCERTAIN,
+            status=LedgerStatus.UNCERTAIN,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+            error_code=error_code,
         )
 
     async def record_ledger_replayed(
@@ -250,21 +262,46 @@ class AuditService:
         run_id: RunId,
         task_id: str,
         tool_name: str,
-        idempotency_key: str,
+        idempotency_key: LedgerKey,
         attempt: int,
     ) -> AuditEvent:
         """Record that a repeated write Tool call returned a completed stored result."""
-        return await self.record_event(
+        return await self._record_ledger_event(
             event_type=AuditEventType.LEDGER_REPLAYED,
+            status=LedgerStatus.COMPLETED,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+        )
+
+    async def _record_ledger_event(
+        self,
+        *,
+        event_type: AuditEventType,
+        status: LedgerStatus,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+        error_code: str | None = None,
+    ) -> AuditEvent:
+        payload: dict[str, JsonValue] = {
+            "idempotency_key": idempotency_key,
+            "attempt": attempt,
+            "status": status.value,
+        }
+        if error_code is not None:
+            payload["error_code"] = error_code
+        return await self.record_event(
+            event_type=event_type,
             actor=ACTOR_RUNTIME,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload={
-                "idempotency_key": idempotency_key,
-                "attempt": attempt,
-                "status": "completed",
-            },
+            payload=payload,
         )
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:

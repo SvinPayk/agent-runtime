@@ -7,6 +7,7 @@ recorded in memory; an optional delay widens the parallel-call race window.
 
 import argparse
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ type JsonObject = dict[str, object]
 
 STUB_TOOL_NAME = "stub_write"
 SESSION_ID = "s3-mcp-stub-session"
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -272,8 +274,9 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=18091)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
     stub = start_mcp_stub(host=str(args.host), port=int(args.port))
-    print(f"MCP stub listening on http://{args.host}:{stub.port}/mcp", flush=True)
+    logger.info("MCP stub listening on http://%s:%s/mcp", args.host, stub.port)
     try:
         stub.thread.join()
     except KeyboardInterrupt:

@@ -17,6 +17,7 @@ from agent_runtime.application.errors import LedgerLeaseConflictError
 from agent_runtime.application.ledger_service import LedgerClaimKind, LedgerService
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.ledger import (
+    LeaseOwnerId,
     LedgerStatus,
     compute_args_hash,
     compute_idempotency_key,
@@ -29,6 +30,7 @@ TASK_ID = "task-ledger-1"
 TOOL_NAME = "write_tool"
 ARGS: dict[str, object] = {"entity": "Dune", "note": "secret-note-content"}
 LEASE_TTL = timedelta(seconds=30)
+OTHER_OWNER = LeaseOwnerId("other-owner")
 
 
 class LedgerHarness:
@@ -120,7 +122,7 @@ async def test_complete_is_owner_only_and_stores_sanitized_result_without_audit_
     with pytest.raises(LedgerLeaseConflictError):
         await h.service.complete(
             idempotency_key=h.key,
-            owner_id="other-owner",
+            owner_id=OTHER_OWNER,
             result={"entities": ["Dune"]},
         )
     still_claimed = await h.ledger_repository.get(h.key)
@@ -181,7 +183,7 @@ async def test_fail_is_owner_only_stores_confirmed_error_and_is_terminal() -> No
     }
 
     with pytest.raises(LedgerLeaseConflictError):
-        await h.service.fail(idempotency_key=h.key, owner_id="other-owner", error={"code": "nope"})
+        await h.service.fail(idempotency_key=h.key, owner_id=OTHER_OWNER, error={"code": "nope"})
     unchanged = await h.ledger_repository.get(h.key)
     assert unchanged is not None
     assert unchanged.status is LedgerStatus.CLAIMED
@@ -224,7 +226,7 @@ async def test_heartbeat_extends_lease_only_for_the_current_owner() -> None:
     h.clock.advance(timedelta(seconds=10))
 
     with pytest.raises(LedgerLeaseConflictError):
-        await h.service.heartbeat(idempotency_key=h.key, owner_id="other-owner")
+        await h.service.heartbeat(idempotency_key=h.key, owner_id=OTHER_OWNER)
     unchanged = await h.ledger_repository.get(h.key)
     assert unchanged is not None
     assert unchanged.lease_expires_at == initial_expiry
@@ -369,9 +371,71 @@ async def test_args_with_nul_still_claim_under_deterministic_key() -> None:
     )
 
 
-def test_lease_ttl_must_be_positive() -> None:
+async def test_mark_uncertain_is_owner_only_sanitized_and_terminal() -> None:
+    h = LedgerHarness()
+    claim = await h.service.claim(run_id=RUN_A, task_id=TASK_ID, tool_name=TOOL_NAME, args=ARGS)
+    assert claim.owner_id is not None
+
+    with pytest.raises(LedgerLeaseConflictError):
+        await h.service.mark_uncertain(
+            idempotency_key=h.key,
+            owner_id=OTHER_OWNER,
+            error={"code": "tool_outcome_uncertain"},
+        )
+    unchanged = await h.ledger_repository.get(h.key)
+    assert unchanged is not None
+    assert unchanged.status is LedgerStatus.CLAIMED
+
+    uncertain = await h.service.mark_uncertain(
+        idempotency_key=h.key,
+        owner_id=claim.owner_id,
+        error={
+            "code": "tool_outcome_uncertain",
+            "error_type": "TimeoutError",
+            "secret": "error-secret-content\x00",
+        },
+    )
+
+    assert uncertain.status is LedgerStatus.UNCERTAIN
+    assert uncertain.result is None
+    assert uncertain.error == {
+        "code": "tool_outcome_uncertain",
+        "error_type": "TimeoutError",
+        "secret": "error-secret-content",
+    }
+    assert uncertain.lease_expires_at is None
+    events = await h.audit.list_for_run(RUN_A)
+    assert [event.event_type for event in events] == [
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_UNCERTAIN,
+    ]
+    assert events[1].payload == {
+        "idempotency_key": h.key,
+        "attempt": 1,
+        "status": "uncertain",
+        "error_code": "tool_outcome_uncertain",
+    }
+    assert "error-secret-content" not in json.dumps(events[1].payload)
+
+    replay = await h.service.claim(run_id=RUN_B, task_id=TASK_ID, tool_name=TOOL_NAME, args=ARGS)
+    assert replay.kind is LedgerClaimKind.UNCERTAIN
+    assert replay.owner_id is None
+    assert len(h.audit_repository.events) == 2
+
+
+def test_lease_ttl_must_be_positive_and_heartbeat_interval_is_safely_below_ttl() -> None:
     clock = FakeClock(tick_s=0)
     audit = AuditService(InMemoryAuditRepository(), clock)
+    service = LedgerService(
+        repository=InMemoryLedgerRepository(),
+        audit=audit,
+        clock=clock,
+        ids=SequentialIdGenerator(),
+        lease_ttl=timedelta(seconds=60),
+    )
+    assert service.lease_ttl == timedelta(seconds=60)
+    assert service.heartbeat_interval == timedelta(seconds=20)
+    assert service.heartbeat_interval < service.lease_ttl
 
     with pytest.raises(ValueError, match="lease_ttl must be positive"):
         LedgerService(

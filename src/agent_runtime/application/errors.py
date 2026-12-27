@@ -23,6 +23,18 @@ class HitlStateConflictError(RuntimeError):
     """Raised when a HITL repository update does not match the expected request state."""
 
 
+class ConfirmedToolFailure(RuntimeError):
+    """Confirmed Tool failure reported by an adapter (the side effect did not apply).
+
+    Ambiguous failures (for example transport timeouts) must escape as their original exception
+    type instead, so the Ledger never records them as terminal ``failed``.
+    """
+
+    def __init__(self, *, error_type: str) -> None:
+        super().__init__("Tool execution failed")
+        self.error_type = error_type
+
+
 class LedgerLeaseConflictError(RuntimeError):
     """Raised when a Ledger mutation is attempted without the current Lease."""
 

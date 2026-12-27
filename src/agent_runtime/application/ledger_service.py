@@ -18,8 +18,10 @@ from agent_runtime.domain.json import (
     to_json_value,
 )
 from agent_runtime.domain.ledger import (
+    LeaseOwnerId,
     LedgerDraft,
     LedgerEntry,
+    LedgerKey,
     LedgerStatus,
     compute_args_hash,
     compute_idempotency_key,
@@ -27,6 +29,7 @@ from agent_runtime.domain.ledger import (
 from agent_runtime.domain.runs import RunId
 
 DEFAULT_LEASE_TTL = timedelta(seconds=60)
+HEARTBEAT_INTERVAL_DIVISOR = 3
 
 
 class LedgerClaimKind(StrEnum):
@@ -45,7 +48,7 @@ class LedgerClaimResult:
 
     kind: LedgerClaimKind
     entry: LedgerEntry
-    owner_id: str | None = None
+    owner_id: LeaseOwnerId | None = None
 
 
 class LedgerService:
@@ -68,6 +71,16 @@ class LedgerService:
         self._ids = ids
         self._lease_ttl = lease_ttl
 
+    @property
+    def lease_ttl(self) -> timedelta:
+        """Configured Lease TTL for one claimed Ledger key."""
+        return self._lease_ttl
+
+    @property
+    def heartbeat_interval(self) -> timedelta:
+        """Safe heartbeat interval well below the Lease TTL."""
+        return self._lease_ttl / HEARTBEAT_INTERVAL_DIVISOR
+
     async def claim(
         self,
         *,
@@ -86,7 +99,7 @@ class LedgerService:
         args_hash = compute_args_hash(args)
         now = self._clock.now()
         lease_expires_at = now + self._lease_ttl
-        owner_id = self._ids.new_id()
+        owner_id = LeaseOwnerId(self._ids.new_id())
         draft = LedgerDraft(
             idempotency_key=key,
             run_id=run_id,
@@ -99,12 +112,11 @@ class LedgerService:
         )
         inserted = await self._repository.insert_claim(draft)
         if inserted is not None:
-            await self._audit.record_ledger_claimed(
+            await self._record_claimed(
                 run_id=run_id,
                 task_id=task_id,
                 tool_name=tool_name,
-                idempotency_key=key,
-                attempt=inserted.attempt,
+                entry=inserted,
             )
             return LedgerClaimResult(
                 kind=LedgerClaimKind.CLAIMED, entry=inserted, owner_id=owner_id
@@ -113,20 +125,16 @@ class LedgerService:
         existing = await self._repository.get(key)
         if existing is None:
             raise LedgerStateConflictError(f"Ledger key {key} disappeared after conflict")
-        if existing.status is LedgerStatus.COMPLETED:
-            await self._record_replayed(
-                run_id=run_id,
-                task_id=task_id,
-                tool_name=tool_name,
-                entry=existing,
-            )
-            return LedgerClaimResult(kind=LedgerClaimKind.REPLAYED, entry=existing)
-        if existing.status is LedgerStatus.FAILED:
-            return LedgerClaimResult(kind=LedgerClaimKind.FAILED, entry=existing)
-        if existing.status is LedgerStatus.UNCERTAIN:
-            return LedgerClaimResult(kind=LedgerClaimKind.UNCERTAIN, entry=existing)
+        classified = await self._classify_existing(
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            entry=existing,
+        )
+        if classified is not None:
+            return classified
 
-        takeover_owner = self._ids.new_id()
+        takeover_owner = LeaseOwnerId(self._ids.new_id())
         taken = await self._repository.takeover(
             idempotency_key=key,
             run_id=run_id,
@@ -138,33 +146,28 @@ class LedgerService:
             lease_expires_at=lease_expires_at,
         )
         if taken is not None:
-            await self._audit.record_ledger_claimed(
+            await self._record_claimed(
                 run_id=run_id,
                 task_id=task_id,
                 tool_name=tool_name,
-                idempotency_key=key,
-                attempt=taken.attempt,
+                entry=taken,
             )
             return LedgerClaimResult(
                 kind=LedgerClaimKind.CLAIMED, entry=taken, owner_id=takeover_owner
             )
 
         latest = await self._repository.get(key) or existing
-        if latest.status is LedgerStatus.COMPLETED:
-            await self._record_replayed(
-                run_id=run_id,
-                task_id=task_id,
-                tool_name=tool_name,
-                entry=latest,
-            )
-            return LedgerClaimResult(kind=LedgerClaimKind.REPLAYED, entry=latest)
-        if latest.status is LedgerStatus.FAILED:
-            return LedgerClaimResult(kind=LedgerClaimKind.FAILED, entry=latest)
-        if latest.status is LedgerStatus.UNCERTAIN:
-            return LedgerClaimResult(kind=LedgerClaimKind.UNCERTAIN, entry=latest)
+        classified_latest = await self._classify_existing(
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            entry=latest,
+        )
+        if classified_latest is not None:
+            return classified_latest
         return LedgerClaimResult(kind=LedgerClaimKind.IN_PROGRESS, entry=latest)
 
-    async def heartbeat(self, *, idempotency_key: str, owner_id: str) -> LedgerEntry:
+    async def heartbeat(self, *, idempotency_key: LedgerKey, owner_id: LeaseOwnerId) -> LedgerEntry:
         """Extend the Lease for the current owner; reject an owner/status mismatch."""
         now = self._clock.now()
         renewed = await self._repository.heartbeat(
@@ -181,8 +184,8 @@ class LedgerService:
     async def complete(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         result: JsonValue,
     ) -> LedgerEntry:
         """Store the JSON-safe result and mark the row completed only for its Lease owner."""
@@ -210,8 +213,8 @@ class LedgerService:
     async def fail(
         self,
         *,
-        idempotency_key: str,
-        owner_id: str,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
         error: Mapping[str, object],
     ) -> LedgerEntry:
         """Store a safe confirmed error and mark the row failed only for its Lease owner."""
@@ -227,19 +230,51 @@ class LedgerService:
             raise LedgerLeaseConflictError(
                 f"Ledger key {idempotency_key} cannot be failed by this owner"
             )
-        error_code_raw = cleaned.get("code")
-        error_code = error_code_raw if isinstance(error_code_raw, str) else None
         await self._audit.record_ledger_failed(
             run_id=entry.run_id,
             task_id=entry.task_id,
             tool_name=entry.tool_name,
             idempotency_key=entry.idempotency_key,
             attempt=entry.attempt,
-            error_code=error_code,
+            error_code=_error_code(cleaned),
         )
         return entry
 
-    async def _record_replayed(
+    async def mark_uncertain(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: Mapping[str, object],
+    ) -> LedgerEntry:
+        """Store an ambiguous post-effect error as ``uncertain`` only for its Lease owner.
+
+        ``uncertain`` is terminal for automatic retry (human escalation is ticket #6) and is
+        never mixed with the confirmed-error status ``failed``.
+        """
+        cleaned = sanitize_json_object(error)
+        completed_at = self._clock.now()
+        entry = await self._repository.mark_uncertain(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            error=cleaned,
+            completed_at=completed_at,
+        )
+        if entry is None:
+            raise LedgerLeaseConflictError(
+                f"Ledger key {idempotency_key} cannot be marked uncertain by this owner"
+            )
+        await self._audit.record_ledger_uncertain(
+            run_id=entry.run_id,
+            task_id=entry.task_id,
+            tool_name=entry.tool_name,
+            idempotency_key=entry.idempotency_key,
+            attempt=entry.attempt,
+            error_code=_error_code(cleaned),
+        )
+        return entry
+
+    async def _record_claimed(
         self,
         *,
         run_id: RunId,
@@ -247,10 +282,38 @@ class LedgerService:
         tool_name: str,
         entry: LedgerEntry,
     ) -> None:
-        await self._audit.record_ledger_replayed(
+        await self._audit.record_ledger_claimed(
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
             idempotency_key=entry.idempotency_key,
             attempt=entry.attempt,
         )
+
+    async def _classify_existing(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        entry: LedgerEntry,
+    ) -> LedgerClaimResult | None:
+        if entry.status is LedgerStatus.COMPLETED:
+            await self._audit.record_ledger_replayed(
+                run_id=run_id,
+                task_id=task_id,
+                tool_name=tool_name,
+                idempotency_key=entry.idempotency_key,
+                attempt=entry.attempt,
+            )
+            return LedgerClaimResult(kind=LedgerClaimKind.REPLAYED, entry=entry)
+        if entry.status is LedgerStatus.FAILED:
+            return LedgerClaimResult(kind=LedgerClaimKind.FAILED, entry=entry)
+        if entry.status is LedgerStatus.UNCERTAIN:
+            return LedgerClaimResult(kind=LedgerClaimKind.UNCERTAIN, entry=entry)
+        return None
+
+
+def _error_code(error: Mapping[str, JsonValue]) -> str | None:
+    raw = error.get("code")
+    return raw if isinstance(raw, str) else None
