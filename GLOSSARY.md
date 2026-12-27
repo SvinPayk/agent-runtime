@@ -25,8 +25,16 @@ _Avoid_: шаг, модуль, фаза
 ### Конфигурация агента
 
 **Agent Profile**:
-Декларативное описание агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), модель и выбранные Tool. Секреты, включая ключи LLM, в профиль не входят.
+Декларативное описание агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией.
 _Avoid_: конфиг агента в коде, манифест агента
+
+**Tool selection**:
+Выбор Agent Profile в виде списка MCP-серверов и/или отдельных Tool. Эффективные Tool агента — пересечение Tool selection с git Policy из `config/tools.yaml`: профиль не ослабляет `deny`/`human_only`/`require_approval`, неизвестный или невыбранный Tool не показывается модели и не исполняется, а попытка вызова получает структурированный отказ и `policy.denied` в аудите.
+_Avoid_: права агента, allowlist профиля, фильтр инструментов
+
+**Model settings**:
+Несекретные настройки модели в Agent Profile (`model.name`, `thinking`, `temperature`) с глобальными дефолтами из env (`LLM_MODEL`, `LLM_THINKING`, `LLM_TEMPERATURE`). Провайдер, `LLM_BASE_URL` и `LLM_API_KEY` задаются только в env и в профиль/снимок не попадают.
+_Avoid_: ключ модели в профиле, модель в коде
 
 **Prompt**:
 Версионируемый шаблон базовых инструкций агента в Nacos Prompt Registry: версии, labels (например, `latest`), переменные `{{name}}`. Управляется вне кода; правки в Nacos влияют только на новые Runs.
@@ -41,7 +49,7 @@ _Avoid_: плагин, инструмент, промпт-файл в коде
 _Avoid_: NotesReport, Pydantic-класс результата в коде, схема заметок в ядре
 
 **Profile snapshot**:
-Зафиксированный при создании Run снимок Agent Profile, Prompt, Skills и Output schema: версии, хэши (включая полную `output_schema` и её `output_schema_sha256`), итоговые инструкции. Используется воркером и будущим resume; правки Nacos его не меняют, а audit-сводка содержит только хэши без текстов Prompt/Skills и полной схемы.
+Зафиксированный при создании Run снимок Agent Profile, Prompt, Skills, Output schema, Model settings и Tool selection: версии, хэши (включая полную `output_schema` и её `output_schema_sha256`), итоговые инструкции, выбранная модель, требуемые MCP-серверы и эффективные решения Policy по каждому Tool. Используется воркером и будущим resume; правки Nacos его не меняют, а audit-сводка содержит только хэши, модель и решения Policy без текстов Prompt/Skills, полной схемы и секретов.
 _Avoid_: кэш конфигурации
 
 ### Инструменты и доверие
