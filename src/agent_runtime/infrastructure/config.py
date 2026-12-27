@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     mcp_memory_url: str = ""
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
+    agent_id: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
     nacos_url: str = "http://nacos:8848"
     nacos_namespace: str = "public"

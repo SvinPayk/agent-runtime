@@ -30,6 +30,15 @@ class ConfigurationUnavailableError(RuntimeError):
         super().__init__(self.message)
 
 
+class AgentConfigurationError(RuntimeError):
+    """Structured error for a missing or invalid external agent configuration."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class AgentExecutionError(RuntimeError):
     """Confirmed failure of the agent run, safe to expose through the API."""
 

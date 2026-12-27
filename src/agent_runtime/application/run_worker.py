@@ -47,6 +47,11 @@ class RunWorker:
 
         started_at = self._clock.now()
         try:
+            if run.profile_snapshot is None:
+                raise AgentExecutionError(
+                    "run_snapshot_missing",
+                    "Run has no Agent Profile snapshot; it cannot be executed without fallback",
+                )
             if not await self._config_source.check_available():
                 raise ConfigurationUnavailableError()
             outcome = await self._runner.run(
@@ -55,6 +60,8 @@ class RunWorker:
                     idempotency_key=run.idempotency_key,
                     input=run.input,
                     budget=run.budget,
+                    agent_id=run.agent_id,
+                    instructions=run.profile_snapshot.instructions,
                 )
             )
         except asyncio.CancelledError:

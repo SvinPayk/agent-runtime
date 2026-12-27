@@ -21,10 +21,15 @@ from agent_runtime.api.schemas import (
     SubmitRunResponse,
 )
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
+from agent_runtime.application.errors import (
+    AgentConfigurationError,
+    ConfigurationUnavailableError,
+    RunNotFoundError,
+)
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ReadinessProbe
 from agent_runtime.application.run_service import RunService
+from agent_runtime.domain.agent_config import InvalidAgentIdError
 from agent_runtime.domain.hitl import HitlStatus
 from agent_runtime.domain.runs import InvalidTaskError, RunId
 
@@ -82,7 +87,7 @@ def build_app(
             200: {"model": SubmitRunResponse},
             503: {
                 "model": ApiErrorResponse,
-                "description": "Nacos configuration source unavailable",
+                "description": "Nacos unavailable or agent configuration missing/invalid",
             },
         },
         tags=["runs"],
@@ -93,11 +98,13 @@ def build_app(
         """Submit a Task; 202 creates a queued Run, 200 replays the existing Run."""
         try:
             result = await run_service.submit(
-                task=payload.task, idempotency_key=payload.idempotency_key
+                task=payload.task,
+                idempotency_key=payload.idempotency_key,
+                agent_id=payload.agent_id,
             )
-        except InvalidTaskError as exc:
+        except (InvalidTaskError, InvalidAgentIdError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except ConfigurationUnavailableError as exc:
+        except (ConfigurationUnavailableError, AgentConfigurationError) as exc:
             body = ApiErrorResponse(error=ApiErrorDetail(code=exc.code, message=exc.message))
             return JSONResponse(status_code=503, content=body.model_dump())
         if not result.created:

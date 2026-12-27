@@ -1,26 +1,34 @@
 """Nacos v3 adapter: login/accessToken auth, config reads, AI Prompt/Skill registry, readiness."""
 
 import asyncio
+import io
 import time
+import zipfile
 from typing import Literal, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from agent_runtime.application.errors import ConfigurationUnavailableError
 from agent_runtime.application.ports import (
     ConfigDocument,
     ConfigurationSource,
     PromptDocument,
     SkillDocument,
 )
+from agent_runtime.domain.agent_config import PromptVariable
 
 _CODE_SUCCESS = 0
 _CODE_NOT_FOUND = 20004
 _READINESS_PROBE_DATA_ID = "agent-runtime.readiness-probe"
+_SKILL_FILE_NAME = "SKILL.md"
 
 
-class NacosError(RuntimeError):
+class NacosError(ConfigurationUnavailableError):
     """Nacos request failed or returned an unusable response."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
 
 
 class _Envelope(BaseModel):
@@ -49,6 +57,14 @@ class _ConfigData(BaseModel):
     config_type: str | None = Field(default=None, alias="type")
 
 
+class _PromptVariableData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: str
+    default_value: str | None = Field(default=None, alias="defaultValue")
+    description: str | None = None
+
+
 class _PromptData(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
@@ -56,14 +72,7 @@ class _PromptData(BaseModel):
     version: str | None = None
     template: str = ""
     md5: str | None = None
-
-
-class _SkillData(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
-
-    name: str | None = None
-    version: str | None = None
-    skill_md: str = Field(default="", alias="skillMd")
+    variables: list[_PromptVariableData] = Field(default_factory=list[_PromptVariableData])
 
 
 def _normalize_url(url: str) -> str:
@@ -150,22 +159,13 @@ class NacosConfigClient:
     async def get_prompt(
         self, prompt_key: str, *, version: str | None = None, label: str | None = None
     ) -> PromptDocument | None:
-        """Read a Prompt version from the AI Prompt registry, or None when absent."""
+        """Read a published Prompt version from the AI Prompt Client API, or None when absent."""
+        params: dict[str, str] = {"promptKey": prompt_key, "namespaceId": self._namespace}
         if version is not None:
-            envelope = await self._request(
-                "GET",
-                "/nacos/v3/admin/ai/prompt/version",
-                params={
-                    "promptKey": prompt_key,
-                    "version": version,
-                    "namespaceId": self._namespace,
-                },
-            )
-        else:
-            params = {"promptKey": prompt_key, "namespaceId": self._namespace}
-            if label is not None:
-                params["label"] = label
-            envelope = await self._request("GET", "/nacos/v3/admin/ai/prompt/detail", params=params)
+            params["version"] = version
+        elif label is not None:
+            params["label"] = label
+        envelope = await self._request("GET", "/nacos/v3/client/ai/prompt", params=params)
         if envelope.code == _CODE_NOT_FOUND:
             return None
         data = self._require_data(envelope, expected=_PromptData)
@@ -177,23 +177,45 @@ class NacosConfigClient:
             version=resolved_version,
             template=data.template,
             md5=data.md5,
+            variables=tuple(
+                PromptVariable(
+                    name=variable.name,
+                    default_value=variable.default_value,
+                    description=variable.description,
+                )
+                for variable in data.variables
+            ),
         )
 
     async def get_skill(
-        self, skill_name: str, *, version: str | None = None
+        self, skill_name: str, *, version: str | None = None, label: str | None = None
     ) -> SkillDocument | None:
-        """Read a Skill from the AI Skill registry, or None when absent."""
-        params: dict[str, str] = {"skillName": skill_name, "namespaceId": self._namespace}
+        """Read a published Skill ZIP from the AI Skill Client API, or None when absent."""
+        params: dict[str, str] = {"name": skill_name, "namespaceId": self._namespace}
         if version is not None:
             params["version"] = version
-        envelope = await self._request("GET", "/nacos/v3/admin/ai/skills/version", params=params)
-        if envelope.code == _CODE_NOT_FOUND:
+        elif label is not None:
+            params["label"] = label
+        response = await self._send_authorized("GET", "/nacos/v3/client/ai/skills", params=params)
+        if response.status_code == 404:
             return None
-        data = self._require_data(envelope, expected=_SkillData)
+        content_type = response.headers.get("content-type", "")
+        if "json" in content_type:
+            envelope = self._parse_envelope(response)
+            if envelope.code == _CODE_NOT_FOUND:
+                return None
+            raise NacosError(
+                f"Nacos Skill request failed with code {envelope.code}: "
+                f"{envelope.message or 'unknown'}"
+            )
+        resolved_version = response.headers.get("X-Nacos-Skill-Resolved-Version") or version
+        if resolved_version is None or not resolved_version.strip():
+            raise NacosError("Nacos Skill response is missing a resolved version")
         return SkillDocument(
-            name=data.name or skill_name,
-            content=data.skill_md,
-            version=data.version or version,
+            name=skill_name,
+            content=_extract_skill_md(response.content),
+            version=resolved_version,
+            md5=response.headers.get("X-Nacos-Skill-Md5"),
         )
 
     def _require_data[T: BaseModel](self, envelope: _Envelope, *, expected: type[T]) -> T:
@@ -212,6 +234,29 @@ class NacosConfigClient:
         data: dict[str, str] | None = None,
         authenticated: bool = True,
     ) -> _Envelope:
+        response = await self._send_authorized(
+            method, path, params=params, data=data, authenticated=authenticated
+        )
+        return self._parse_envelope(response)
+
+    def _parse_envelope(self, response: httpx.Response) -> _Envelope:
+        try:
+            payload: object = response.json()
+        except ValueError as exc:
+            raise NacosError("Nacos returned a non-JSON response") from exc
+        if not isinstance(payload, dict):
+            raise NacosError("Nacos returned an unexpected response body")
+        return _Envelope.model_validate(cast(dict[str, object], payload))
+
+    async def _send_authorized(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        authenticated: bool = True,
+    ) -> httpx.Response:
         token = await self._ensure_token() if authenticated else None
         response = await self._send(method, path, params=params, data=data, token=token)
         if authenticated and response.status_code in (401, 403):
@@ -220,13 +265,7 @@ class NacosConfigClient:
         # Nacos v3 returns HTTP 404 with a JSON envelope for missing resources.
         if response.status_code >= 400 and response.status_code != 404:
             raise NacosError(f"Nacos request failed with HTTP {response.status_code}")
-        try:
-            payload: object = response.json()
-        except ValueError as exc:
-            raise NacosError("Nacos returned a non-JSON response") from exc
-        if not isinstance(payload, dict):
-            raise NacosError("Nacos returned an unexpected response body")
-        return _Envelope.model_validate(cast(dict[str, object], payload))
+        return response
 
     async def _send(
         self,
@@ -282,6 +321,20 @@ class NacosConfigClient:
         self._token = login.access_token
         self._token_expires_at = time.monotonic() + max(0.0, login.token_ttl - margin)
         return self._token
+
+
+def _extract_skill_md(package: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(package)) as archive:
+            candidates = [
+                name for name in archive.namelist() if name.rsplit("/", 1)[-1] == _SKILL_FILE_NAME
+            ]
+            if not candidates:
+                raise NacosError("Nacos Skill package does not contain SKILL.md")
+            entry = min(candidates, key=lambda name: (name.count("/"), len(name)))
+            return archive.read(entry).decode("utf-8-sig")
+    except (zipfile.BadZipFile, UnicodeDecodeError, KeyError) as exc:
+        raise NacosError("Nacos returned an invalid Skill package") from exc
 
 
 class NacosReadinessProbe:

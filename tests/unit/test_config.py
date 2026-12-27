@@ -34,6 +34,7 @@ _ALL_ENV_NAMES = (
     "MCP_MEMORY_URL",
     "TOOLS_CONFIG_PATH",
     "WORKER_POLL_INTERVAL_S",
+    "AGENT_ID",
     "LANGFUSE_TRACING_ENABLED",
     "LANGFUSE_HOST",
     "LANGFUSE_PUBLIC_KEY",
@@ -88,6 +89,7 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.mcp_memory_url == ""
     assert settings.tools_config_path == Path("config/tools.yaml")
     assert settings.worker_poll_interval_s == 0.25
+    assert settings.agent_id == "default"
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
     assert settings.nacos_url == "http://nacos:8848"
@@ -147,6 +149,7 @@ def test_settings_reads_s1_runtime_overrides(
     monkeypatch.setenv("POSTGRES_APP_PASSWORD", "custom-app-secret")
     monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
+    monkeypatch.setenv("AGENT_ID", "second-agent")
     monkeypatch.setenv("NACOS_URL", "http://127.0.0.1:38848")
     monkeypatch.setenv("NACOS_NAMESPACE", "agent-runtime-ns")
     monkeypatch.setenv("NACOS_GROUP", "AGENT_RUNTIME_GROUP")
@@ -163,6 +166,7 @@ def test_settings_reads_s1_runtime_overrides(
     assert settings.postgres_app_password.get_secret_value() == "custom-app-secret"
     assert settings.tools_config_path == Path("custom/tools.yaml")
     assert settings.worker_poll_interval_s == 0.1
+    assert settings.agent_id == "second-agent"
     assert settings.nacos_url == "http://127.0.0.1:38848"
     assert settings.nacos_namespace == "agent-runtime-ns"
     assert settings.nacos_group == "AGENT_RUNTIME_GROUP"
@@ -171,6 +175,17 @@ def test_settings_reads_s1_runtime_overrides(
     assert "sk-test" not in repr(settings)
     assert "custom-app-secret" not in repr(settings)
     assert "custom-nacos-secret" not in repr(settings)
+
+
+def test_settings_rejects_invalid_agent_id(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AGENT_ID", "Bad/Id")
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
 
 
 def test_settings_rejects_non_positive_worker_poll_interval(
@@ -207,3 +222,4 @@ def test_env_example_lists_every_supported_variable() -> None:
     assert "NACOS_AUTH_TOKEN=" in example
     assert "NACOS_AUTH_IDENTITY_KEY=" in example
     assert "NACOS_AUTH_IDENTITY_VALUE=" in example
+    assert "AGENT_ID=default" in example

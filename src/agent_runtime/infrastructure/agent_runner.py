@@ -1,4 +1,4 @@
-"""Pydantic AI + DeepSeek adapter that runs the notes agent over gated MCP tools."""
+"""Pydantic AI + DeepSeek adapter executing a Run with snapshotted instructions and gated tools."""
 
 from collections.abc import Sequence
 
@@ -44,20 +44,6 @@ from agent_runtime.infrastructure.tool_gate_toolset import (
     build_policy_refusal_toolset,
 )
 
-NOTES_AGENT_INSTRUCTIONS = (
-    "You are the Agent Runtime notes assistant. "
-    "The personal notes are mounted read-only in /data. "
-    "Use the read-only filesystem tools to list, search and read the note files; "
-    "do not rely on memory instead of reading them. "
-    "When the knowledge-graph (memory) tools are available, use the read-only memory tools "
-    "to look up existing entities; write tools (create_entities, add_observations) require "
-    "human approval before they execute. Never try to call unregistered or human-only tools. "
-    "Then return a NotesReport through the final_result tool: a concise summary, "
-    "the key entities and observations found in the notes, and sources where every item "
-    "has the note file path and an exact quote taken from that file. "
-    "Never invent facts, files or quotes that are not present in the notes."
-)
-
 
 def build_deepseek_model(settings: Settings) -> Model | None:
     """Build the DeepSeek chat model, or None when no API key is configured."""
@@ -69,7 +55,7 @@ def build_deepseek_model(settings: Settings) -> Model | None:
 
 
 class PydanticAIAgentRunner:
-    """AgentRunner adapter: typed NotesReport output, gated MCP tools, usage and HITL pauses."""
+    """AgentRunner adapter: typed output, gated MCP tools, usage and HITL pauses."""
 
     def __init__(
         self,
@@ -77,34 +63,32 @@ class PydanticAIAgentRunner:
         model: Model | None,
         toolsets: Sequence[AbstractToolset[AgentRunDeps]],
         gate: ToolGate,
-        instructions: str = NOTES_AGENT_INSTRUCTIONS,
     ) -> None:
+        self._model = model
         self._gate = gate
-        self._agent: Agent[AgentRunDeps, NotesReport | DeferredToolRequests] | None = None
-        if model is not None:
-            agent: Agent[AgentRunDeps, NotesReport | DeferredToolRequests] = Agent(
-                model,
-                output_type=[NotesReport, DeferredToolRequests],
-                instructions=instructions,
-                toolsets=[*toolsets, build_policy_refusal_toolset(gate)],
-                capabilities=[build_policy_hooks()],
-                name="notes_agent",
-                deps_type=AgentRunDeps,
-                model_settings=ModelSettings(thinking=False),
-            )
-            self._agent = agent
+        self._toolsets = list(toolsets)
+        self._refusal_toolset = build_policy_refusal_toolset(gate)
 
     async def run(self, task: AgentTask) -> AgentResult:
-        """Execute one Run and return a typed report or a paused approval outcome."""
-        if self._agent is None:
+        """Execute one Run with its snapshotted instructions and return report or pause."""
+        if self._model is None:
             raise AgentExecutionError(
                 "llm_not_configured",
                 "LLM_API_KEY is not configured; live DeepSeek runs are unavailable",
             )
+        agent: Agent[AgentRunDeps, NotesReport | DeferredToolRequests] = Agent(
+            self._model,
+            output_type=[NotesReport, DeferredToolRequests],
+            instructions=task.instructions,
+            toolsets=[*self._toolsets, self._refusal_toolset],
+            capabilities=[build_policy_hooks()],
+            deps_type=AgentRunDeps,
+            model_settings=ModelSettings(thinking=False),
+        )
         task_id = str(task.idempotency_key)
         try:
-            async with self._agent:
-                result = await self._agent.run(
+            async with agent:
+                result = await agent.run(
                     task.input,
                     deps=AgentRunDeps(run_id=task.run_id, task_id=task_id),
                     usage_limits=UsageLimits(request_limit=task.budget.max_steps),

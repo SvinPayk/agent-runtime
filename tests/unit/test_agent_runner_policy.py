@@ -19,6 +19,7 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
 from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.reports import NotesReport
@@ -35,6 +36,7 @@ from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_wi
 
 RUN_ID = RunId("00000000-0000-4000-8000-000000000001")
 TASK_ID = IdempotencyKey("runner-task-1")
+TEST_INSTRUCTIONS = "UNIT_AGENT_INSTRUCTIONS_MARKER: follow the snapshotted config."
 REPORT_ARGS: dict[str, object] = {
     "summary": "Notes cover Dune.",
     "entities": ["Dune"],
@@ -50,10 +52,12 @@ class ScriptedModel:
         self._turns = turns
         self._index = 0
         self.seen_tools: list[set[str]] = []
+        self.seen_instructions: list[str] = []
         self.tool_returns: list[list[ToolReturnPart]] = []
 
     def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         self.seen_tools.append({tool.name for tool in info.function_tools})
+        self.seen_instructions.append(info.instructions or "")
         last = messages[-1]
         self.tool_returns.append([part for part in last.parts if isinstance(part, ToolReturnPart)])
         if self._index >= len(self._turns):
@@ -144,13 +148,15 @@ class RunnerHarness:
             gate=self.gate,
         )
 
-    async def run(self) -> object:
+    async def run(self, instructions: str = TEST_INSTRUCTIONS) -> object:
         return await self.runner.run(
             AgentTask(
                 run_id=RUN_ID,
                 idempotency_key=TASK_ID,
                 input="test task",
                 budget=RunBudget(),
+                agent_id=AgentId("default"),
+                instructions=instructions,
             )
         )
 
@@ -274,3 +280,17 @@ async def test_first_model_request_hides_denied_human_only_and_refusal_tools() -
     assert isinstance(result, AgentOutcome)
     assert isinstance(result.output, NotesReport)
     assert script.seen_tools == [{"read_tool", "write_tool"}]
+    assert TEST_INSTRUCTIONS in script.seen_instructions[0]
+
+
+async def test_runner_uses_task_snapshotted_instructions_for_each_run() -> None:
+    script = ScriptedModel([])
+    harness = RunnerHarness(script)
+
+    await harness.run(instructions="FIRST_SNAPSHOT_INSTRUCTIONS")
+    await harness.run(instructions="SECOND_SNAPSHOT_INSTRUCTIONS")
+
+    assert len(script.seen_instructions) == 2
+    assert "FIRST_SNAPSHOT_INSTRUCTIONS" in script.seen_instructions[0]
+    assert "SECOND_SNAPSHOT_INSTRUCTIONS" not in script.seen_instructions[0]
+    assert "SECOND_SNAPSHOT_INSTRUCTIONS" in script.seen_instructions[1]

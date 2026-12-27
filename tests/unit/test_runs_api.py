@@ -1,21 +1,35 @@
 """HTTP contract tests for /runs and /ready using application-layer fakes."""
 
+import json
 from datetime import UTC, datetime
+from typing import cast
 
 import httpx
 from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
-    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_test_config_source,
+)
+from tests.support.fixtures import (
+    TEST_AGENT_ID,
+    TEST_COMPOSED_INSTRUCTIONS,
+    TEST_PROMPT_KEY,
+    TEST_PROMPT_TEMPLATE,
+    TEST_SKILL_A_CONTENT,
+    TEST_SKILL_A_NAME,
+    TEST_SKILL_B_CONTENT,
+    TEST_SKILL_B_NAME,
 )
 
 from agent_runtime.api.app import build_app
+from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.reports import NotesReport
@@ -52,9 +66,15 @@ class ApiHarness:
         self.hitl_repository = InMemoryHitlRepository()
         self.audit_service = AuditService(self.audit_repository, self.clock)
         self.hitl_service = HitlService(self.hitl_repository, self.clock, self.ids)
-        self.config_source = FakeConfigSource()
+        self.config_source = make_test_config_source()
         self.run_service = RunService(
-            self.repository, self.clock, self.ids, self.audit_service, self.config_source
+            self.repository,
+            self.clock,
+            self.ids,
+            self.audit_service,
+            self.config_source,
+            AgentConfigResolver(self.config_source),
+            TEST_AGENT_ID,
         )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
         self.app: FastAPI = build_app(
@@ -92,6 +112,23 @@ async def test_submit_creates_queued_run_and_returns_202() -> None:
     assert created_event.actor == "user"
     assert created_event.run_id == stored.id
     assert created_event.task_id == "notes-run-1"
+    assert created_event.payload["agent_id"] == "default"
+    assert stored.profile_snapshot is not None
+    assert stored.profile_snapshot.instructions == TEST_COMPOSED_INSTRUCTIONS
+    snapshot_summary = cast(dict[str, object], created_event.payload["profile_snapshot"])
+    assert snapshot_summary["hash"] == stored.profile_snapshot.digest
+    prompt_summary = cast(dict[str, object], snapshot_summary["prompt"])
+    assert prompt_summary["key"] == TEST_PROMPT_KEY
+    assert prompt_summary["version"] == "1.0.0"
+    skills_summary = cast(list[object], snapshot_summary["skills"])
+    assert [cast(dict[str, object], item)["name"] for item in skills_summary] == [
+        TEST_SKILL_A_NAME,
+        TEST_SKILL_B_NAME,
+    ]
+    audit_text = json.dumps(created_event.payload, ensure_ascii=False)
+    assert TEST_PROMPT_TEMPLATE not in audit_text
+    assert TEST_SKILL_A_CONTENT not in audit_text
+    assert TEST_SKILL_B_CONTENT not in audit_text
 
 
 async def test_duplicate_idempotency_key_returns_200_same_run_without_duplicate() -> None:
@@ -218,6 +255,7 @@ async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:
 
     assert queued.status_code == 200
     assert queued.json()["status"] == "queued"
+    assert queued.json()["agent_id"] == "default"
     assert queued.json()["output"] is None
     assert queued.json()["error"] is None
     assert set(queued.json()["usage"]) == {"steps", "input_tokens", "output_tokens", "started_at"}
@@ -225,6 +263,7 @@ async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:
     assert completed.status_code == 200
     body = completed.json()
     assert body["run_id"] == run_id
+    assert body["agent_id"] == "default"
     assert body["status"] == "completed"
     assert body["output"] == VALID_REPORT
     assert body["error"] is None
@@ -345,6 +384,145 @@ async def test_audit_endpoint_returns_ordered_chain_and_404_for_unknown_run() ->
     }
     assert unknown.status_code == 404
     assert malformed.status_code == 422
+
+
+def _add_agent_config(harness: ApiHarness, agent_id: str) -> None:
+    harness.config_source.configs[f"agent.profile.{agent_id}"] = ConfigDocument(
+        data_id=f"agent.profile.{agent_id}",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=(
+            f"id: {agent_id}\n"
+            "name: Second agent\n"
+            "prompt:\n"
+            "  key: unit-prompt\n"
+            "  label: latest\n"
+            "skills:\n"
+            "  - name: unit-skill-a\n"
+            "    label: latest\n"
+        ),
+        md5=f"md5-profile-{agent_id}",
+        config_type="yaml",
+    )
+
+
+async def test_agent_id_is_optional_and_idempotency_key_is_scoped_by_agent() -> None:
+    harness = ApiHarness()
+    _add_agent_config(harness, "second-agent")
+
+    async with harness.client() as client:
+        default_created = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "shared-key"},
+        )
+        second_created = await client.post(
+            "/runs",
+            json={
+                "task": "Read notes",
+                "idempotency_key": "shared-key",
+                "agent_id": "second-agent",
+            },
+        )
+        default_replay = await client.post(
+            "/runs",
+            json={
+                "task": "Other text",
+                "idempotency_key": "shared-key",
+                "agent_id": "default",
+            },
+        )
+        second_replay = await client.post(
+            "/runs",
+            json={
+                "task": "Other text",
+                "idempotency_key": "shared-key",
+                "agent_id": "second-agent",
+            },
+        )
+        default_run = await client.get(f"/runs/{default_created.json()['run_id']}")
+        second_run = await client.get(f"/runs/{second_created.json()['run_id']}")
+
+    assert default_created.status_code == 202
+    assert second_created.status_code == 202
+    assert default_replay.status_code == 200
+    assert second_replay.status_code == 200
+    assert default_replay.json()["run_id"] == default_created.json()["run_id"]
+    assert second_replay.json()["run_id"] == second_created.json()["run_id"]
+    assert default_created.json()["run_id"] != second_created.json()["run_id"]
+    assert len(harness.repository.runs_by_id) == 2
+    assert default_run.json()["agent_id"] == "default"
+    assert second_run.json()["agent_id"] == "second-agent"
+    assert [event.payload["agent_id"] for event in harness.audit_repository.events] == [
+        "default",
+        "second-agent",
+    ]
+
+
+async def test_invalid_agent_id_returns_422_without_creating_a_run() -> None:
+    harness = ApiHarness()
+
+    async with harness.client() as client:
+        response = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "bad-agent", "agent_id": "Bad/Id"},
+        )
+
+    assert response.status_code == 422
+    assert harness.config_source.availability_checks == 0
+    assert harness.repository.runs_by_id == {}
+
+
+async def test_missing_or_invalid_agent_profile_returns_structured_503() -> None:
+    harness = ApiHarness()
+
+    async with harness.client() as client:
+        missing_profile = await client.post(
+            "/runs",
+            json={
+                "task": "Read notes",
+                "idempotency_key": "missing-profile",
+                "agent_id": "missing-agent",
+            },
+        )
+        harness.config_source.configs["agent.profile.default"] = ConfigDocument(
+            data_id="agent.profile.default",
+            group="DEFAULT_GROUP",
+            namespace="public",
+            content="id: default\nprompt: [\n",
+            md5="bad",
+            config_type="yaml",
+        )
+        invalid_profile = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "invalid-profile"},
+        )
+        del harness.config_source.prompts[(TEST_PROMPT_KEY, "1.0.0")]
+        harness.config_source.configs["agent.profile.default"] = ConfigDocument(
+            data_id="agent.profile.default",
+            group="DEFAULT_GROUP",
+            namespace="public",
+            content=(
+                "id: default\nname: Notes\nprompt:\n  key: unit-prompt\n  label: latest\n"
+                "skills: []\n"
+            ),
+            md5="ok",
+            config_type="yaml",
+        )
+        missing_prompt = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "missing-prompt"},
+        )
+
+    assert missing_profile.status_code == 503
+    assert missing_profile.json()["error"]["code"] == "agent_profile_not_found"
+    assert "agent.profile.missing-agent" in missing_profile.json()["error"]["message"]
+    assert invalid_profile.status_code == 503
+    assert invalid_profile.json()["error"]["code"] == "agent_profile_invalid"
+    assert missing_prompt.status_code == 503
+    assert missing_prompt.json()["error"]["code"] == "prompt_not_found"
+    assert TEST_PROMPT_KEY in missing_prompt.json()["error"]["message"]
+    assert harness.repository.runs_by_id == {}
+    assert harness.audit_repository.events == []
 
 
 async def test_hitl_endpoint_returns_pending_queue_and_rejects_unknown_status() -> None:

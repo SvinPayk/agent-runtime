@@ -11,6 +11,12 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from agent_runtime.application.errors import RunStateConflictError
+from agent_runtime.domain.agent_config import (
+    AgentId,
+    ProfileSnapshot,
+    profile_snapshot_from_json,
+    profile_snapshot_to_json,
+)
 from agent_runtime.domain.json import sanitize_json_value
 from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import (
@@ -126,12 +132,19 @@ def _require_run_id(value: object) -> RunId:
     return RunId(_require_str(value, "id"))
 
 
+def _parse_snapshot(value: object) -> ProfileSnapshot | None:
+    if value is None:
+        return None
+    return profile_snapshot_from_json(value)
+
+
 def _row_to_run(values: RowMapping) -> Run:
     output_raw = values["output"]
     output = NotesReport.model_validate(output_raw) if output_raw is not None else None
     conversation_raw = values["conversation"]
     return Run(
         id=_require_run_id(values["id"]),
+        agent_id=AgentId(_require_str(values["agent_id"], "agent_id")),
         idempotency_key=IdempotencyKey(_require_str(values["task_id"], "task_id")),
         input=_require_str(values["input"], "input"),
         status=RunStatus(_require_str(values["status"], "status")),
@@ -143,6 +156,7 @@ def _row_to_run(values: RowMapping) -> Run:
         created_at=_require_datetime(values["created_at"], "created_at"),
         updated_at=_require_datetime(values["updated_at"], "updated_at"),
         finished_at=_optional_datetime(values["finished_at"], "finished_at"),
+        profile_snapshot=_parse_snapshot(values["profile_snapshot"]),
         conversation=as_json_value(conversation_raw) if conversation_raw is not None else None,
     )
 
@@ -163,9 +177,13 @@ class PostgresRunRepository:
             pg_insert(runs_table)
             .values(
                 id=_uuid(draft.id),
+                agent_id=str(draft.agent_id),
                 task_id=str(draft.idempotency_key),
                 input=draft.input,
                 status=RunStatus.QUEUED.value,
+                profile_snapshot=sanitize_json_value(
+                    profile_snapshot_to_json(draft.profile_snapshot)
+                ),
                 output=None,
                 error=None,
                 message_history=[],
@@ -176,7 +194,7 @@ class PostgresRunRepository:
                 updated_at=draft.created_at,
                 finished_at=None,
             )
-            .on_conflict_do_nothing(index_elements=[runs_table.c.task_id])
+            .on_conflict_do_nothing(index_elements=[runs_table.c.agent_id, runs_table.c.task_id])
             .returning(runs_table)
         )
         async with self._engine.begin() as connection:
@@ -184,7 +202,8 @@ class PostgresRunRepository:
             if inserted is not None:
                 return _row_to_run(inserted), True
             existing_stmt = select(runs_table).where(
-                runs_table.c.task_id == str(draft.idempotency_key)
+                runs_table.c.agent_id == str(draft.agent_id),
+                runs_table.c.task_id == str(draft.idempotency_key),
             )
             existing = (await connection.execute(existing_stmt)).mappings().one_or_none()
             if existing is None:

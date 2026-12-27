@@ -1,10 +1,12 @@
-"""RunService: submit Tasks idempotently and read Runs."""
+"""RunService: submit Tasks idempotently per agent and read Runs."""
 
 from dataclasses import dataclass
 
+from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
+from agent_runtime.domain.agent_config import AgentId, parse_agent_id
 from agent_runtime.domain.runs import (
     Run,
     RunBudget,
@@ -32,22 +34,34 @@ class RunService:
         ids: IdGenerator,
         audit: AuditService,
         config_source: ConfigurationSource,
+        agent_config: AgentConfigResolver,
+        default_agent_id: AgentId,
     ) -> None:
         self._repository = repository
         self._clock = clock
         self._ids = ids
         self._audit = audit
         self._config_source = config_source
+        self._agent_config = agent_config
+        self._default_agent_id = default_agent_id
 
-    async def submit(self, *, task: str, idempotency_key: str) -> SubmitResult:
-        """Validate a Task and create a queued Run, or return the existing Run for the key."""
+    async def submit(
+        self, *, task: str, idempotency_key: str, agent_id: str | None = None
+    ) -> SubmitResult:
+        """Validate a Task, snapshot the agent config and create a queued Run if absent."""
         spec = parse_task(task=task, idempotency_key=idempotency_key)
+        resolved_agent = (
+            parse_agent_id(agent_id) if agent_id is not None else self._default_agent_id
+        )
         if not await self._config_source.check_available():
             raise ConfigurationUnavailableError()
+        snapshot = await self._agent_config.resolve(resolved_agent)
         draft = RunDraft(
             id=RunId(self._ids.new_id()),
+            agent_id=resolved_agent,
             idempotency_key=spec.idempotency_key,
             input=spec.task,
+            profile_snapshot=snapshot,
             budget=RunBudget(),
             created_at=self._clock.now(),
         )
