@@ -58,6 +58,32 @@ class AgentExecutionError(RuntimeError):
         self.usage = usage
 
 
+class DelegationHitlPendingError(RuntimeError):
+    """Raised when a delegated child Run paused in waiting_hitl/input-required.
+
+    The parent Run must not finalize as successful and must not bypass the child's
+    human Approval; the runtime catches this to pause the parent Run instead of
+    returning a Tool result to the model.
+    """
+
+    code = "child_waiting_hitl"
+
+    def __init__(
+        self,
+        *,
+        agent_id: str,
+        task_id: str | None,
+        status: str = "waiting_hitl",
+        message: str | None = None,
+    ) -> None:
+        self.agent_id = agent_id
+        self.task_id = task_id
+        self.child_run_id = task_id
+        self.status = status
+        self.message = message or "Delegated Run is waiting for human input (approval required)."
+        super().__init__(self.message)
+
+
 class A2ADelegationTransportError(RuntimeError):
     """Raised when the target A2A endpoint or Agent Card cannot be reached."""
 

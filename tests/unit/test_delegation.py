@@ -455,6 +455,48 @@ async def test_delegate_returns_structured_errors_for_non_completed_child_states
         assert error[extra_error] == error_code
 
 
+async def test_repeated_input_required_delegation_with_same_key_reports_same_waiting_child() -> (
+    None
+):
+    client = RecordingA2AClient(
+        result=A2ADelegationResult(
+            task_id="child-waiting-1", state=A2ATaskState.INPUT_REQUIRED, output=None
+        )
+    )
+    service = _service(client=client)
+
+    first = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Write something",
+        idempotency_key="call-1",
+    )
+    replay = await service.delegate(
+        parent_run_id=PARENT_RUN_ID,
+        agent_id="minimal",
+        task="Write something",
+        idempotency_key="call-1",
+    )
+
+    expected = {
+        "ok": False,
+        "agent_id": "minimal",
+        "task_id": "child-waiting-1",
+        "child_run_id": "child-waiting-1",
+        "status": "waiting_hitl",
+        "error": {
+            "code": "child_waiting_hitl",
+            "message": "Delegated Run is waiting for human input (approval required).",
+        },
+    }
+    assert first == replay == expected
+    assert len(client.calls) == 2
+    assert client.calls[0]["message_id"] == client.calls[1]["message_id"]
+    metadata = client.calls[0]["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["idempotency_key"] == client.calls[0]["message_id"]
+
+
 async def test_delegate_rejects_completed_child_without_output() -> None:
     service = _service(
         client=RecordingA2AClient(
