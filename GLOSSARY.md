@@ -45,7 +45,7 @@ _Avoid_: манифест в git, карточка на публичном по�
 _Avoid_: Skill из Nacos как A2A AgentSkill, синтез A2A AgentSkill из Agent Profile, смешение терминов
 
 **Coordinator Agent**:
-Agent Profile/контейнер (`AGENT_ID=coordinator`), которому рантайм даёт служебный runtime-Tool `delegate_to_agent(agent_id, task, idempotency_key=None)`, включаемый только явным выбором в профиле (`tools: [delegate_to_agent]`); прямой доступ к чужим MCP-инструментам у него отсутствует. Целевой агент и его Agent Card URL определяются из Agent Profiles в Nacos (`agent_card_url` для внешнего или локальный URL по шаблону env `A2A_LOCAL_CARD_URL_TEMPLATE`), вызов всегда идёт по A2A (`SendMessage`) с детерминированным `messageId`/idempotency key из parent Run, `agent_id` и idempotency key вызывающей стороны (явного `idempotency_key` или `ctx.tool_call_id` инструмента) и с metadata `parent_run_id`; текст задачи не хэшируется и передаётся без переписывания (только trim). Результат/структурированная ошибка возвращается модели Tool-result'ом; Policy/Audit/HITL дочернего агента применяются как для обычного Run, а цепочка parent → child видна в `GET /runs/{id}` (`parent_run_id`) и аудите. Неизвестный агент/недоступный A2A-эндпоинт не роняют родительский Run (S2.5b-7, ADR 0010).
+Agent Profile/контейнер (`AGENT_ID=coordinator`), которому рантайм даёт служебный runtime-Tool `delegate_to_agent(agent_id, task, idempotency_key=None)`, включаемый только явным выбором в профиле (`tools: [delegate_to_agent]`); прямой доступ к чужим MCP-инструментам у него отсутствует. Целевой агент и его Agent Card URL определяются из Agent Profiles в Nacos (`agent_card_url` для внешнего или локальный URL по шаблону env `A2A_LOCAL_CARD_URL_TEMPLATE`), вызов всегда идёт по A2A (`SendMessage`) с детерминированным `messageId`/idempotency key из parent Run, `agent_id` и idempotency key вызывающей стороны (явного `idempotency_key` или `ctx.tool_call_id` инструмента) и с metadata `parent_run_id`; текст задачи не хэшируется и передаётся без переписывания (только trim). Результат/структурированная ошибка возвращается модели Tool-result'ом; Policy/Audit/HITL дочернего агента применяются как для обычного Run, а цепочка parent → child видна в `GET /runs/{id}` (`parent_run_id`) и аудите. Исключение — `child_waiting_hitl`: Tool не возвращает результат модели, а переводит родительский Run в `waiting_hitl` (см. **HITL-делегирование**). Неизвестный агент/недоступный A2A-эндпоинт не роняют родительский Run (S2.5b-7, ADR 0010).
 _Avoid_: in-process вызов агента, обход A2A, захардкоженные адреса агентов
 
 **Parent/child Run (`parent_run_id`)**:
@@ -113,6 +113,10 @@ _Avoid_: постпроверка, подтверждение результат
 **HITL**:
 Остановка Run в ожидании человека: Approval вызова, ответ на уточняющий вопрос или проверка после вызова. Ожидание хранится в Postgres и переживает рестарт процесса.
 _Avoid_: пауза, interrupt
+
+**HITL-делегирование**:
+Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval остаётся человеческим, решение и resume — S4; повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
+_Avoid_: авто-одобрение родителем, обход Approval, успешный Run родителя при waiting_hitl ребёнка
 
 **Ledger**:
 Журнал идемпотентности побочных эффектов: для каждого write-вызова хранит ключ, статус, Lease и результат; повторный вызов с тем же ключом не выполняется повторно.
