@@ -30,7 +30,10 @@ Idempotency key, даже если модель повторит вызов, д�
 Ledger, в `domain/ledger.py` введены отдельные `NewType`: `LedgerKey` (Idempotency key Ledger),
 `ArgsHash` (SHA-256 канонических аргументов) и `LeaseOwnerId` (владелец Lease). Они
 используются в порту, сервисе, Postgres/fake-репозиториях и тестах; бизнес-ключ задачи
-передаётся как `task_id: str` и не притворяется `IdempotencyKey`.
+передаётся как `task_id: str` и не притворяется `IdempotencyKey`. Эскалация `uncertain` также
+типизирована: `HitlService.request_verification`, `ToolGate.request_verification` и
+`UncertainHitlMarker.idempotency_key` принимают `LedgerKey`, а `UncertainHitlMarker.hitl_request_id`
+— `HitlRequestId | None`; в строку ключи переводятся только при сериализации в JSON.
 
 ## Решение
 
@@ -83,11 +86,15 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   `complete` → `tool.called`. Завершение Ledger записывается до audit `tool.called`: конфликт
   Lease не оставляет цепочку `tool.called` без исхода Ledger, а сбой audit после `complete` не
   приводит к повторному вызову MCP (повтор вернёт сохранённый результат).
-- **Heartbeat во время вызова MCP.** Пока выполняется `invoke`, `ToolGate` периодически
-  (`heartbeat_interval`, треть TTL) вызывает `LedgerService.heartbeat` для текущего `owner_id`;
-  задача heartbeat отменяется и дожидается в `finally` (без утечки задач). Конфликт Lease
-  останавливает heartbeat; временная ошибка логируется без проглатывания. Медленный MCP-вызов
-  дольше TTL не перехватывается другим воркером, пока процесс жив.
+- **Heartbeat во время recovery и вызова MCP.** Задача heartbeat запускается сразу после claim и
+  до recovery-верификации (`_verify_recovery`) и периодически (`heartbeat_interval`, треть TTL)
+  вызывает `LedgerService.heartbeat` для текущего `owner_id`; она всегда отменяется и дожидается
+  в `finally` на всех путях (applied, not_applied/invoke, unknown-эскалация, подтверждённая и
+  неоднозначная ошибка, ошибка сериализации, конфликт Lease). Конфликт Lease останавливает
+  heartbeat; временная ошибка логируется без проглатывания. Медленные read-back и MCP-вызов
+  дольше TTL не перехватываются другим воркером, пока процесс жив. Ошибка верификатора
+  логируется структурированным warning/exception с `run_id`/`tool_name`/`verifier` без аргументов
+  и секретов.
 - **Классификация ошибок.** `failed` — только подтверждённая ошибка: инфраструктурный адаптер
   мапит `pydantic_ai.exceptions.ToolFailed` (MCP `tool_error_behavior="failed"`) в
   application-level `ConfirmedToolFailure`; `ToolGate` пишет `failed`
@@ -108,11 +115,12 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   `VerificationOutcome` (`applied | not_applied | unknown`), `VerificationResult`
   (`outcome`, опциональный JSON `result`/read-back) и чистый helper `classify_presence`
   (все ожидаемые элементы → `applied`, ни одного → `not_applied`, частичное/пустое → `unknown`).
-  Application-порт `WriteVerifier` (`application/ports.py`) принимает `tool_name`, имя
+  Application-порт `WriteVerifier` (`application/ports.py`) принимает `run_id`, `tool_name`, имя
   верификатора из реестра (`verify`, вида `server.tool`) и аргументы записи. `LedgerService.claim`
   при takeover просроченного `claimed` Lease возвращает `LedgerClaimKind.CLAIMED` с
   `recovering=True` (новый `attempt`, `owner_id` и Lease, существующее поведение сохранено).
-  `ToolGate.execute_write` после такого takeover и **до** вызова MCP запускает верификатор:
+  `ToolGate.execute_write` после такого takeover и **до** вызова MCP запускает верификатор
+  (heartbeat уже работает):
   `applied` → `complete` под новым владельцем с read-back результатом без повторного MCP
   (`ToolExecution(invoked=False)`, audit `ledger.claimed` → `ledger.completed` с `attempt+1`);
   `not_applied` → обычный вызов MCP под тем же ключом с новым `attempt`/Lease и `complete`;
@@ -122,7 +130,9 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   неоднозначным read-back всегда трактуется как `unknown` (никогда не `not_applied`).
   Конкретный `McpWriteVerifier` (`infrastructure/write_verifier.py`) через инжектируемый
   `McpReadCaller` (production — `PydanticAIMcpReadCaller` поверх `MCPToolset.direct_call_tool`
-  и `MCP_SERVERS`) читает граф: для `add_observations`/`create_entities` вызывает
+  и `MCP_SERVERS`, с ограниченным таймаутом чтения по умолчанию 10 с) читает граф; при
+  исключении логирует структурированный warning с `run_id`/`tool_name`/`verifier` (без аргументов
+  и секретов) и возвращает `unknown`. Для `add_observations`/`create_entities` вызывает
   `open_nodes` с `{"names": [...]}` и сравнивает наблюдения/сущности (все присутствуют →
   `applied` с read-back, ни одного → `not_applied`, частично/несовпадение → `unknown`);
   для остальных Tool поддерживает общий контракт `{"found": bool}` и JSON-текст ответа.
@@ -131,7 +141,10 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   детерминированный fallback `tool_call_id = ledger:<idempotency_key>`, если модель не дала
   id), TTL 24 ч, payload `{tool, args, reason, error_code, idempotency_key}` после NUL-санитизации.
   `ToolGateToolset.call_tool` передаёт `ctx.tool_call_id` в `execute_write`; `ToolGate`
-  пишет audit `hitl.requested` только при создании запроса. Неоднозначное исключение вызова
+  пишет audit `hitl.requested` только при создании запроса. `ledger.mark_uncertain` вызывается
+  без подавления `LedgerLeaseConflictError`: HITL-эскалация создаётся только после того, как
+  текущий владелец действительно перевёл ключ в `uncertain`, иначе конфликт Lease
+  пробрасывается, а ключ не остаётся `claimed` с ложно созданным HITL. Неоднозначное исключение вызова
   MCP (`tool_outcome_uncertain`) и несериализуемый успешный результат
   (`tool_result_not_serializable`), как и `verification_unknown` при takeover, переводят ключ
   в `uncertain`, создают verification HITL и поднимают `LedgerUncertainError`; `ToolGate` не
@@ -143,22 +156,27 @@ Ledger, в `domain/ledger.py` введены отдельные `NewType`: `Ledg
   `ledger_failed`/`ledger_uncertain` без вызова MCP и без автоматического повтора.
 - **E2E-инъекция.** Для проверки через HTTP API добавлены `config/tools.s3-test.yaml`
   (копия production-реестра + `ledgerstub` с `stub_write: allow` и `verify: ledgerstub.read_back`)
-  и управляемый Streamable HTTP MCP stub `tests/support/mcp_stub.py` (`stub_write` + `read_back`);
+  и управляемый Streamable HTTP MCP stub `tests/support/mcp_stub.py` (`stub_write` + `read_back`,
+  включая режим `set_read_back_unknown(True)` с ответом без `found`);
   `tests/e2e/test_s3_ledger.py` поднимает LLM/MCP stub, временно публикует профиль `default`
   с `stub_write`, проверяет повтор (replay без второго MCP-вызова), параллельный вызов (один
   side effect, отказ `ledger_in_progress`), NUL-аргументы, строку `tool_ledger` и audit/CLI,
   запрет `DELETE` для роли приложения, реальные SQL-инварианты репозитория, replay одного
   бизнес-ключа в другом Run/агенте (второй контейнер `AGENT_ID=s3second`, один MCP side effect)
-  и read-after-crash: crash-after-effect (`read_back` → `applied` без повторного `stub_write`) и
-  crash-before-effect (`read_back` → `not_applied` → один повтор с `attempt+1`).
+  и read-after-crash: crash-after-effect (`read_back` → `applied` без повторного `stub_write`),
+  crash-before-effect (`read_back` → `not_applied` → один повтор с `attempt+1`) и ambiguous
+  read-back (`unknown` → `uncertain` + Run `waiting_hitl` + pending HITL `verification` +
+  audit `run.created/ledger.claimed/ledger.uncertain/hitl.requested` без вызова `stub_write` и
+  без повтора при повторном `POST /runs`).
 
 ## Последствия
 
 - Read-after-crash закрывает crash-after-effect: после takeover просроченного Lease эффект
-  проверяется через read-инструмент до повтора записи. `applied` не вызывает MCP повторно,
-  `not_applied` повторяет вызов под тем же ключом с новым `attempt`/Lease, `unknown` оставляет
-  ключ `uncertain` и эскалирует человеку через HITL `verification`; автоматического повтора
-  `uncertain`/`failed` нет.
+  проверяется через read-инструмент до повтора записи, пока heartbeat удерживает новый Lease.
+  `applied` не вызывает MCP повторно, `not_applied` повторяет вызов под тем же ключом с новым
+  `attempt`/Lease, `unknown` оставляет ключ `uncertain` и эскалирует человеку через HITL
+  `verification`; автоматического повтора `uncertain`/`failed` нет. Конфликт Lease при
+  `mark_uncertain` не создаёт HITL и не оставляет ключ `claimed`.
 - Переходы Ledger отражены в Audit events: takeover/первый claim → `ledger.claimed`,
   recovery `applied` → `ledger.completed`, `not_applied` → `ledger.completed`/`ledger.failed`/
   `ledger.uncertain`, `unknown`/неоднозначный invoke/несериализуемый результат →

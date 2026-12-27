@@ -135,5 +135,5 @@ _Avoid_: run key
 _Avoid_: лог, трейс
 
 **Read-after-crash**:
-Проверка фактического состояния внешней системы после падения воркера с истёкшим Lease — до повтора write-вызова; результат `applied | not_applied | unknown`: `applied` завершает ключ с read-back без повтора, `not_applied` повторяет под тем же ключом с новым `attempt`/Lease, `unknown` оставляет ключ `uncertain` и эскалирует человеку.
-_Avoid_: верификация, reconciliation
+Recovery-шаг Ledger после падения воркера с истёкшим Lease — до повтора write-вызова: application-порт `WriteVerifier` (реализация `McpWriteVerifier` читает состояние через read-инструмент) возвращает `applied | not_applied | unknown`. `applied` завершает ключ с read-back без повтора, `not_applied` повторяет под тем же ключом с новым `attempt`/Lease, `unknown` переводит ключ в `uncertain` и эскалирует человеку через pending HITL `verification` и паузу Run в `waiting_hitl`; автоматического повтора при `unknown` нет. Это не `Post-action verification` после `NON_IDEMPOTENT_WRITE`.
+_Avoid_: reconciliation, слепой повтор

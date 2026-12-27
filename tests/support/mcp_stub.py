@@ -31,6 +31,7 @@ class McpStubState:
     read_calls: list[JsonObject] = field(default_factory=list[JsonObject])
     side_effects: list[JsonObject] = field(default_factory=list[JsonObject])
     delay_s: float = 0.0
+    read_back_unknown: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def record_call(self, arguments: JsonObject) -> JsonObject:
@@ -83,12 +84,22 @@ class McpStubState:
         with self.lock:
             self.delay_s = delay_s
 
+    def set_read_back_unknown(self, enabled: bool) -> None:
+        """Make read_back return an ambiguous shape without ``found`` while still recording it."""
+        with self.lock:
+            self.read_back_unknown = enabled
+
+    def is_read_back_unknown(self) -> bool:
+        with self.lock:
+            return self.read_back_unknown
+
     def reset(self) -> None:
         with self.lock:
             self.calls.clear()
             self.read_calls.clear()
             self.side_effects.clear()
             self.delay_s = 0.0
+            self.read_back_unknown = False
 
 
 @dataclass
@@ -195,6 +206,14 @@ def _handle_tool_call(state: McpStubState, params: JsonObject, request_id: objec
         found, effect_id = state.read_back(arguments)
         key = arguments.get("key")
         value = arguments.get("value")
+        if state.is_read_back_unknown():
+            ambiguous: JsonObject = {
+                "ambiguous": True,
+                "key": key if isinstance(key, str) else "",
+                "value": value if isinstance(value, str) else "",
+                "effect_id": effect_id,
+            }
+            return _structured_result(request_id, ambiguous)
         structured: JsonObject = {
             "found": found,
             "key": key if isinstance(key, str) else "",

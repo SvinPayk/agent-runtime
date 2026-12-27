@@ -69,11 +69,14 @@ class FakeVerifier:
     async def verify(
         self,
         *,
+        run_id: RunId,
         tool_name: str,
         verifier: str | None,
         args: Mapping[str, object],
     ) -> VerificationResult:
-        self.calls.append({"tool_name": tool_name, "verifier": verifier, "args": dict(args)})
+        self.calls.append(
+            {"run_id": run_id, "tool_name": tool_name, "verifier": verifier, "args": dict(args)}
+        )
         return VerificationResult(outcome=self.outcome)
 
 
