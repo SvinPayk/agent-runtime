@@ -16,12 +16,13 @@ def test_health_returns_200() -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_ready_returns_200_with_database_and_mcp_checks() -> None:
+def test_ready_returns_200_with_database_mcp_and_nacos_checks() -> None:
     response = httpx.get(f"{BASE_URL}/ready", timeout=5.0)
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ready"
     assert body["checks"]["database"] == "ok"
     assert body["checks"]["mcp"] == "ok"
+    assert body["checks"]["nacos"] == "ok"
     assert all(value == "ok" for value in body["checks"].values())
-    assert set(body["checks"]) <= {"database", "mcp", "mcp_memory"}
+    assert set(body["checks"]) <= {"database", "mcp", "mcp_memory", "nacos"}

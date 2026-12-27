@@ -4,6 +4,7 @@ import httpx
 from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryRunRepository,
@@ -33,7 +34,9 @@ def _app(probe: RecordingProbe) -> FastAPI:
     ids = SequentialIdGenerator()
     audit_service = AuditService(InMemoryAuditRepository(), clock)
     hitl_service = HitlService(InMemoryHitlRepository(), clock, ids)
-    service = RunService(InMemoryRunRepository(clock), clock, ids, audit_service)
+    service = RunService(
+        InMemoryRunRepository(clock), clock, ids, audit_service, FakeConfigSource()
+    )
     return build_app(
         probe=probe,
         run_service=service,
@@ -102,3 +105,29 @@ async def test_ready_returns_503_when_mcp_is_unavailable() -> None:
         "checks": {"database": "ok", "mcp": "unavailable"},
     }
     assert probe.calls == 1
+
+
+async def test_ready_includes_nacos_ok_and_returns_503_when_nacos_is_unavailable() -> None:
+    ready_probe = RecordingProbe({"database": True, "mcp": True, "nacos": True})
+    async with _client(_app(ready_probe)) as client:
+        ready = await client.get("/ready")
+
+    assert ready.status_code == 200
+    assert ready.json() == {
+        "status": "ready",
+        "checks": {"database": "ok", "mcp": "ok", "nacos": "ok"},
+    }
+
+    down_probe = RecordingProbe({"database": True, "mcp": True, "nacos": False})
+    app = _app(down_probe)
+    async with _client(app) as client:
+        not_ready = await client.get("/ready")
+        health = await client.get("/health")
+
+    assert not_ready.status_code == 503
+    assert not_ready.json() == {
+        "status": "not_ready",
+        "checks": {"database": "ok", "mcp": "ok", "nacos": "unavailable"},
+    }
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}

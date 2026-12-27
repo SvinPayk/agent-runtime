@@ -15,6 +15,7 @@ _REQUIRED_ENV = {
     "POSTGRES_APP_USER": "agent_runtime_app",
     "POSTGRES_APP_PASSWORD": "test-app-password",
     "POSTGRES_DB": "agent_runtime",
+    "NACOS_PASSWORD": "test-nacos-password",
 }
 _ALL_ENV_NAMES = (
     "AGENT_RUNTIME_PORT",
@@ -38,7 +39,23 @@ _ALL_ENV_NAMES = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_CAPTURE_CONTENT",
+    "NACOS_URL",
+    "NACOS_NAMESPACE",
+    "NACOS_GROUP",
+    "NACOS_USERNAME",
+    "NACOS_PASSWORD",
+    "NACOS_CONSOLE_PORT",
+    "NACOS_AUTH_TOKEN",
+    "NACOS_AUTH_IDENTITY_KEY",
+    "NACOS_AUTH_IDENTITY_VALUE",
 )
+_COMPOSE_ONLY_ENV = {
+    "AGENT_RUNTIME_PORT",
+    "NACOS_CONSOLE_PORT",
+    "NACOS_AUTH_TOKEN",
+    "NACOS_AUTH_IDENTITY_KEY",
+    "NACOS_AUTH_IDENTITY_VALUE",
+}
 
 
 @pytest.fixture
@@ -73,6 +90,11 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.worker_poll_interval_s == 0.25
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
+    assert settings.nacos_url == "http://nacos:8848"
+    assert settings.nacos_namespace == "public"
+    assert settings.nacos_group == "DEFAULT_GROUP"
+    assert settings.nacos_username == "nacos"
+    assert settings.nacos_password.get_secret_value() == "test-nacos-password"
 
 
 def test_settings_repr_hides_secrets(monkeypatch: pytest.MonkeyPatch, clean_env: None) -> None:
@@ -83,6 +105,7 @@ def test_settings_repr_hides_secrets(monkeypatch: pytest.MonkeyPatch, clean_env:
 
     assert "test-password" not in repr(settings)
     assert "test-app-password" not in repr(settings)
+    assert "test-nacos-password" not in repr(settings)
 
 
 def test_settings_requires_postgres_credentials(clean_env: None) -> None:
@@ -95,6 +118,7 @@ def test_settings_requires_postgres_credentials(clean_env: None) -> None:
         "postgres_password",
         "postgres_app_password",
         "postgres_db",
+        "nacos_password",
     } <= missing
 
 
@@ -123,6 +147,11 @@ def test_settings_reads_s1_runtime_overrides(
     monkeypatch.setenv("POSTGRES_APP_PASSWORD", "custom-app-secret")
     monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
+    monkeypatch.setenv("NACOS_URL", "http://127.0.0.1:38848")
+    monkeypatch.setenv("NACOS_NAMESPACE", "agent-runtime-ns")
+    monkeypatch.setenv("NACOS_GROUP", "AGENT_RUNTIME_GROUP")
+    monkeypatch.setenv("NACOS_USERNAME", "runtime-user")
+    monkeypatch.setenv("NACOS_PASSWORD", "custom-nacos-secret")
 
     settings = load_settings(env_file=None)
 
@@ -134,8 +163,14 @@ def test_settings_reads_s1_runtime_overrides(
     assert settings.postgres_app_password.get_secret_value() == "custom-app-secret"
     assert settings.tools_config_path == Path("custom/tools.yaml")
     assert settings.worker_poll_interval_s == 0.1
+    assert settings.nacos_url == "http://127.0.0.1:38848"
+    assert settings.nacos_namespace == "agent-runtime-ns"
+    assert settings.nacos_group == "AGENT_RUNTIME_GROUP"
+    assert settings.nacos_username == "runtime-user"
+    assert settings.nacos_password.get_secret_value() == "custom-nacos-secret"
     assert "sk-test" not in repr(settings)
     assert "custom-app-secret" not in repr(settings)
+    assert "custom-nacos-secret" not in repr(settings)
 
 
 def test_settings_rejects_non_positive_worker_poll_interval(
@@ -158,9 +193,17 @@ def test_env_example_lists_every_supported_variable() -> None:
     }
     settings_vars = {name.upper() for name in Settings.model_fields}
 
-    assert keys == settings_vars | {"AGENT_RUNTIME_PORT"}
+    assert keys == settings_vars | _COMPOSE_ONLY_ENV
     assert "POSTGRES_PASSWORD=change-me" in example
     assert "POSTGRES_APP_PASSWORD=" in example
     assert "LLM_API_KEY=\n" in example + "\n"
     assert "LANGFUSE_SECRET_KEY=\n" in example + "\n"
     assert "MCP_MEMORY_URL=\n" in example + "\n"
+    assert "NACOS_URL=http://nacos:8848" in example
+    assert "NACOS_NAMESPACE=public" in example
+    assert "NACOS_GROUP=DEFAULT_GROUP" in example
+    assert "NACOS_USERNAME=nacos" in example
+    assert "NACOS_PASSWORD=change-me-nacos" in example
+    assert "NACOS_AUTH_TOKEN=" in example
+    assert "NACOS_AUTH_IDENTITY_KEY=" in example
+    assert "NACOS_AUTH_IDENTITY_VALUE=" in example

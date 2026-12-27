@@ -24,6 +24,19 @@ class ReadinessResponse(BaseModel):
     checks: dict[str, Literal["ok", "unavailable"]]
 
 
+class ApiErrorDetail(BaseModel):
+    """Structured error code and human-readable message."""
+
+    code: str
+    message: str
+
+
+class ApiErrorResponse(BaseModel):
+    """Body of a structured API error response."""
+
+    error: ApiErrorDetail
+
+
 class SubmitRunRequest(BaseModel):
     """Request body for POST /runs."""
 

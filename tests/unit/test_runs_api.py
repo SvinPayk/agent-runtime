@@ -6,6 +6,7 @@ import httpx
 from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryRunRepository,
@@ -51,7 +52,10 @@ class ApiHarness:
         self.hitl_repository = InMemoryHitlRepository()
         self.audit_service = AuditService(self.audit_repository, self.clock)
         self.hitl_service = HitlService(self.hitl_repository, self.clock, self.ids)
-        self.run_service = RunService(self.repository, self.clock, self.ids, self.audit_service)
+        self.config_source = FakeConfigSource()
+        self.run_service = RunService(
+            self.repository, self.clock, self.ids, self.audit_service, self.config_source
+        )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
         self.app: FastAPI = build_app(
             probe=self.probe,
@@ -156,6 +160,40 @@ async def test_submit_rejects_invalid_bodies_and_creates_nothing() -> None:
 
     assert [response.status_code for response in responses] == [422] * len(invalid_bodies)
     assert harness.repository.runs_by_id == {}
+
+
+async def test_submit_fails_explicitly_when_nacos_is_unavailable_and_creates_nothing() -> None:
+    harness = ApiHarness()
+    harness.config_source.available = False
+
+    async with harness.client() as client:
+        response = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "nacos-down-key"}
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "nacos_unavailable",
+            "message": "Nacos configuration source is unavailable",
+        }
+    }
+    assert harness.config_source.availability_checks == 1
+    assert harness.repository.runs_by_id == {}
+    assert harness.audit_repository.events == []
+
+
+async def test_submit_still_rejects_invalid_task_before_nacos_check() -> None:
+    harness = ApiHarness()
+    harness.config_source.available = False
+
+    async with harness.client() as client:
+        response = await client.post(
+            "/runs", json={"task": "   ", "idempotency_key": "invalid-task-key"}
+        )
+
+    assert response.status_code == 422
+    assert harness.config_source.availability_checks == 0
 
 
 async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:

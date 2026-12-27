@@ -5,6 +5,7 @@ import contextlib
 
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryRunRepository,
     make_keyed_draft,
 )
@@ -79,7 +80,7 @@ async def test_process_next_runs_queued_run_and_persists_typed_outcome() -> None
             usage=RunUsage(steps=3, input_tokens=300, output_tokens=60),
         )
     )
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     processed = await worker.process_next()
 
@@ -111,7 +112,7 @@ async def test_process_next_marks_run_failed_on_agent_execution_error() -> None:
     runner = ScriptedRunner(
         error=AgentExecutionError("llm_unavailable", "LLM endpoint is not reachable")
     )
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     processed = await worker.process_next()
 
@@ -132,7 +133,7 @@ async def test_unexpected_runner_exception_marks_failed_without_leaking_details(
     repository = InMemoryRunRepository(clock)
     run_id = await _enqueue(repository, clock, "crash-key")
     runner = ScriptedRunner(error=RuntimeError("token=super-secret-value"))
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     await worker.process_next()
 
@@ -161,7 +162,7 @@ async def test_paused_outcome_moves_run_to_waiting_hitl_and_persists_conversatio
         usage=RunUsage(steps=1, input_tokens=100, output_tokens=20),
     )
     runner = ScriptedRunner(outcome=paused)
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     processed = await worker.process_next()
 
@@ -180,11 +181,36 @@ async def test_paused_outcome_moves_run_to_waiting_hitl_and_persists_conversatio
     assert waiting.finished_at is None
 
 
+async def test_process_next_fails_queued_run_when_nacos_is_unavailable_without_running_agent() -> (
+    None
+):
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "nacos-down-key")
+    runner = ScriptedRunner(error=AssertionError("must not be called"))
+    config = FakeConfigSource(available=False)
+    worker = RunWorker(repository, runner, clock, config)
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.output is None
+    assert failed.error is not None
+    assert failed.error.code == "nacos_unavailable"
+    assert failed.error.message == "Nacos configuration source is unavailable"
+    assert failed.usage.started_at is not None
+    assert failed.finished_at is not None
+    assert runner.tasks == []
+    assert config.availability_checks == 1
+
+
 async def test_process_next_returns_false_when_queue_is_empty() -> None:
     clock = FakeClock()
     repository = InMemoryRunRepository(clock)
     runner = ScriptedRunner(error=AssertionError("must not be called"))
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     assert await worker.process_next() is False
     assert runner.tasks == []
@@ -196,7 +222,7 @@ async def test_cancelled_run_is_requeued_for_graceful_shutdown() -> None:
     run_id = await _enqueue(repository, clock, "cancel-key")
     block = asyncio.Event()
     runner = ScriptedRunner(block=block)
-    worker = RunWorker(repository, runner, clock)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
 
     processing = asyncio.create_task(worker.process_next())
     await runner.started.wait()
@@ -220,7 +246,7 @@ async def test_run_forever_polls_queue_and_stops_on_event() -> None:
             usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
         )
     )
-    worker = RunWorker(repository, runner, clock, poll_interval_s=0.01)
+    worker = RunWorker(repository, runner, clock, FakeConfigSource(), poll_interval_s=0.01)
     stop = asyncio.Event()
     loop_task = asyncio.create_task(worker.run_forever(stop))
 
