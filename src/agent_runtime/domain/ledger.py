@@ -27,6 +27,33 @@ class LedgerStatus(StrEnum):
     UNCERTAIN = "uncertain"
 
 
+class VerificationOutcome(StrEnum):
+    """Result of checking external state after an expired Lease takeover."""
+
+    APPLIED = "applied"
+    NOT_APPLIED = "not_applied"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationResult:
+    """Read-back verification outcome with an optional JSON read-back result."""
+
+    outcome: VerificationOutcome
+    result: JsonValue = None
+
+
+def classify_presence(*, expected: int, present: int) -> VerificationOutcome:
+    """Classify presence counts: all present -> applied, none -> not_applied, else unknown."""
+    if expected <= 0 or present < 0:
+        return VerificationOutcome.UNKNOWN
+    if present == 0:
+        return VerificationOutcome.NOT_APPLIED
+    if present >= expected:
+        return VerificationOutcome.APPLIED
+    return VerificationOutcome.UNKNOWN
+
+
 def canonical_json(value: object) -> str:
     """Serialize a JSON value canonically.
 

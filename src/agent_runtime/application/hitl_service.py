@@ -45,6 +45,44 @@ class HitlService:
         )
         return await self._repository.create_if_absent(draft)
 
+    async def request_verification(
+        self,
+        *,
+        run_id: RunId,
+        tool_name: str,
+        args: Mapping[str, object],
+        reason: str,
+        error_code: str,
+        idempotency_key: str,
+        tool_call_id: str | None = None,
+    ) -> tuple[HitlRequest, bool]:
+        """Create a pending verification request with the default 24h TTL (idempotent per call)."""
+        created_at = self._clock.now()
+        resolved_call_id = (
+            tool_call_id
+            if tool_call_id is not None and tool_call_id.strip()
+            else f"ledger:{idempotency_key}"
+        )
+        draft = HitlDraft(
+            id=HitlRequestId(self._ids.new_id()),
+            run_id=run_id,
+            kind=HitlKind.VERIFICATION,
+            tool_call_id=resolved_call_id,
+            tool_name=tool_name,
+            payload=sanitize_json_object(
+                {
+                    "tool": tool_name,
+                    "args": args,
+                    "reason": reason,
+                    "error_code": error_code,
+                    "idempotency_key": idempotency_key,
+                }
+            ),
+            expires_at=created_at + DEFAULT_APPROVAL_TTL,
+            created_at=created_at,
+        )
+        return await self._repository.create_if_absent(draft)
+
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         """Return the operator queue for one HITL status, oldest first."""
         return await self._repository.list_by_status(status)

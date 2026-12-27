@@ -3,7 +3,9 @@
 from enum import StrEnum
 
 from agent_runtime.domain.agent_config import AgentId
+from agent_runtime.domain.hitl import HitlRequestId
 from agent_runtime.domain.json import JsonValue
+from agent_runtime.domain.ledger import LedgerKey
 from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
 
 
@@ -41,6 +43,33 @@ class LedgerLeaseConflictError(RuntimeError):
 
 class LedgerStateConflictError(RuntimeError):
     """Raised when an atomic Ledger operation resolves to an inconsistent state."""
+
+
+class LedgerUncertainError(RuntimeError):
+    """Raised when a write Tool outcome is uncertain and escalated to human verification.
+
+    The Runner turns this into a paused Run in ``waiting_hitl``; it must never be treated as
+    a confirmed Tool error (``failed``) or an internal Run failure.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        error_code: str,
+        hitl_request_id: HitlRequestId | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.tool_name = tool_name
+        self.idempotency_key = idempotency_key
+        self.error_code = error_code
+        self.hitl_request_id = hitl_request_id
+        self.message = message or (
+            f"Tool {tool_name!r} outcome is uncertain ({error_code}); "
+            "human verification is required before any retry."
+        )
+        super().__init__(self.message)
 
 
 class ConfigurationUnavailableError(RuntimeError):

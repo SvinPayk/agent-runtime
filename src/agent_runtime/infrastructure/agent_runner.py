@@ -28,7 +28,11 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.application.delegation import DelegationHitlMarker, DelegationService
-from agent_runtime.application.errors import AgentExecutionError, DelegationHitlPendingError
+from agent_runtime.application.errors import (
+    AgentExecutionError,
+    DelegationHitlPendingError,
+    LedgerUncertainError,
+)
 from agent_runtime.application.ports import (
     AgentOutcome,
     AgentPausedOutcome,
@@ -36,7 +40,7 @@ from agent_runtime.application.ports import (
     AgentTask,
     DeferredApproval,
 )
-from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
 from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunUsage
@@ -219,6 +223,13 @@ class PydanticAIAgentRunner:
             return AgentPausedOutcome(
                 approvals=(),
                 conversation=DelegationHitlMarker.from_error(exc).to_json(),
+                message_history=[],
+                usage=RunUsage(),
+            )
+        except LedgerUncertainError as exc:
+            return AgentPausedOutcome(
+                approvals=(),
+                conversation=UncertainHitlMarker.from_error(exc).to_json(),
                 message_history=[],
                 usage=RunUsage(),
             )

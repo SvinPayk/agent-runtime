@@ -47,6 +47,10 @@ from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
 from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
+from agent_runtime.infrastructure.write_verifier import (
+    McpWriteVerifier,
+    PydanticAIMcpReadCaller,
+)
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
 A2A_RPC_PATH = "/a2a"
@@ -172,11 +176,13 @@ def build_runtime(resolved: Settings) -> Runtime:
     )
     mcp_server_urls = resolved.mcp_server_urls()
     policy_engine = PolicyEngine(registry)
+    write_verifier = McpWriteVerifier(PydanticAIMcpReadCaller(mcp_server_urls))
     tool_gate = ToolGate(
         policy=policy_engine,
         audit=audit_service,
         hitl=hitl_service,
         ledger=ledger_service,
+        verifier=write_verifier,
     )
     agent_config = AgentConfigResolver(
         nacos_source,

@@ -1,6 +1,9 @@
 """ToolGateToolset + Ledger integration through a real Pydantic AI runner harness."""
 
-from typing import cast
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any, cast
 
 from pydantic_ai import ModelResponse, RunContext, ToolCallPart
 from pydantic_ai.exceptions import ToolFailed
@@ -10,23 +13,37 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryLedgerRepository,
+    InMemoryRunRepository,
     SequentialIdGenerator,
+    make_keyed_draft,
 )
-from tests.support.fixtures import MINIMAL_OUTPUT_SCHEMA, assert_valid_output
+from tests.support.fixtures import (
+    MINIMAL_OUTPUT_SCHEMA,
+    TEST_AGENT_ID,
+    assert_valid_output,
+    make_test_snapshot,
+)
 from tests.support.llm_stub import MINIMAL_ARGS
 
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import LedgerService
 from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
+from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.ledger import LedgerStatus
-from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
+from agent_runtime.domain.ledger import (
+    LedgerStatus,
+    VerificationOutcome,
+    VerificationResult,
+)
+from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId, RunStatus
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
@@ -39,7 +56,25 @@ from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
 from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_with_gate
 
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000f1")
+SEED_RUN_ID = RunId("00000000-0000-4000-8000-0000000000f0")
 TASK_ID = "task-adapter-1"
+CALL_ARGS: dict[str, object] = {"name": "Dune"}
+
+
+class FakeVerifier:
+    def __init__(self, outcome: VerificationOutcome = VerificationOutcome.UNKNOWN) -> None:
+        self.outcome = outcome
+        self.calls: list[dict[str, object]] = []
+
+    async def verify(
+        self,
+        *,
+        tool_name: str,
+        verifier: str | None,
+        args: Mapping[str, object],
+    ) -> VerificationResult:
+        self.calls.append({"tool_name": tool_name, "verifier": verifier, "args": dict(args)})
+        return VerificationResult(outcome=self.outcome)
 
 
 class ScriptedModel:
@@ -68,13 +103,14 @@ class ScriptedModel:
 
 
 class AdapterHarness:
-    def __init__(self, script: ScriptedModel) -> None:
+    def __init__(self, script: ScriptedModel, *, verifier: Any = None) -> None:
         self.clock = FakeClock(tick_s=0)
         ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
         self.hitl_repository = InMemoryHitlRepository()
         self.ledger_repository = InMemoryLedgerRepository()
-        audit = AuditService(self.audit_repository, self.clock)
+        self.audit = AuditService(self.audit_repository, self.clock)
+        audit = self.audit
         hitl = HitlService(self.hitl_repository, self.clock, ids)
         self.ledger = LedgerService(
             repository=self.ledger_repository,
@@ -93,6 +129,20 @@ class AdapterHarness:
                 ),
                 ToolSpec(
                     name="failing_write_tool",
+                    server_id="memory",
+                    risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
+                    policy=PolicyDecision.ALLOW,
+                    verifier="memory.open_nodes",
+                ),
+                ToolSpec(
+                    name="ambiguous_write_tool",
+                    server_id="memory",
+                    risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
+                    policy=PolicyDecision.ALLOW,
+                    verifier="memory.open_nodes",
+                ),
+                ToolSpec(
+                    name="non_json_write_tool",
                     server_id="memory",
                     risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
                     policy=PolicyDecision.ALLOW,
@@ -118,6 +168,7 @@ class AdapterHarness:
             audit=audit,
             hitl=hitl,
             ledger=self.ledger,
+            verifier=verifier,
         )
         self.calls: list[tuple[str, dict[str, object]]] = []
         calls = self.calls
@@ -132,6 +183,16 @@ class AdapterHarness:
             calls.append(("failing_write_tool", {"name": name}))
             raise ToolFailed(message=f"confirmed MCP failure for {name}")
 
+        async def ambiguous_write_tool(ctx: RunContext[AgentRunDeps], name: str) -> str:
+            del ctx
+            calls.append(("ambiguous_write_tool", {"name": name}))
+            raise TimeoutError("secret ambiguous transport timeout")
+
+        async def non_json_write_tool(ctx: RunContext[AgentRunDeps], name: str) -> Any:
+            del ctx
+            calls.append(("non_json_write_tool", {"name": name}))
+            return object()
+
         async def read_tool(ctx: RunContext[AgentRunDeps], path: str) -> str:
             del ctx
             calls.append(("read_tool", {"path": path}))
@@ -143,7 +204,15 @@ class AdapterHarness:
             return f"approved write {name}"
 
         self.inner: FunctionToolset[AgentRunDeps] = FunctionToolset(
-            tools=[write_tool, failing_write_tool, read_tool, approval_tool], id="fake-memory"
+            tools=[
+                write_tool,
+                failing_write_tool,
+                ambiguous_write_tool,
+                non_json_write_tool,
+                read_tool,
+                approval_tool,
+            ],
+            id="fake-memory",
         )
 
         def toolset_factory(
@@ -262,3 +331,125 @@ async def test_unapproved_write_still_pauses_before_ledger_claim() -> None:
         AuditEventType.HITL_REQUESTED,
     ]
     assert cast(dict[str, object], result.approvals[0].args) == {"name": "Dune"}
+
+
+async def test_ambiguous_invoke_exception_pauses_run_with_verification_hitl() -> None:
+    script = ScriptedModel([[("call_ambiguous", "ambiguous_write_tool", CALL_ARGS)]])
+    harness = AdapterHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentPausedOutcome)
+    assert result.approvals == ()
+    conversation = cast(dict[str, object], result.conversation)
+    marker = cast(dict[str, object], conversation["ledger_uncertain"])
+    assert marker["tool_name"] == "ambiguous_write_tool"
+    assert marker["error_code"] == "tool_outcome_uncertain"
+    assert marker["hitl_request_id"] is not None
+    assert result.usage.steps == 0
+    assert harness.calls == [("ambiguous_write_tool", CALL_ARGS)]
+    rows = list(harness.ledger_repository.entries.values())
+    assert len(rows) == 1
+    assert rows[0].status is LedgerStatus.UNCERTAIN
+    assert rows[0].error == {
+        "code": "tool_outcome_uncertain",
+        "error_type": "TimeoutError",
+    }
+    pending = await harness.hitl_repository.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    request = pending[0]
+    assert request.kind is HitlKind.VERIFICATION
+    assert request.tool_call_id == "call_ambiguous"
+    assert request.payload["error_code"] == "tool_outcome_uncertain"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_UNCERTAIN,
+        AuditEventType.HITL_REQUESTED,
+    ]
+
+
+async def test_non_serializable_successful_result_pauses_run_with_verification_hitl() -> None:
+    script = ScriptedModel([[("call_non_json", "non_json_write_tool", CALL_ARGS)]])
+    harness = AdapterHarness(script)
+
+    result = await harness.run()
+
+    assert isinstance(result, AgentPausedOutcome)
+    conversation = cast(dict[str, object], result.conversation)
+    marker = cast(dict[str, object], conversation["ledger_uncertain"])
+    assert marker["tool_name"] == "non_json_write_tool"
+    assert marker["error_code"] == "tool_result_not_serializable"
+    assert harness.calls == [("non_json_write_tool", CALL_ARGS)]
+    rows = list(harness.ledger_repository.entries.values())
+    assert rows[0].status is LedgerStatus.UNCERTAIN
+    pending = await harness.hitl_repository.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    assert pending[0].payload["error_code"] == "tool_result_not_serializable"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_UNCERTAIN,
+        AuditEventType.HITL_REQUESTED,
+    ]
+
+
+async def test_unknown_recovery_pauses_run_through_runner_and_worker() -> None:
+    script = ScriptedModel([[("call_unknown", "write_tool", CALL_ARGS)]])
+    verifier = FakeVerifier(VerificationOutcome.UNKNOWN)
+    harness = AdapterHarness(script, verifier=verifier)
+    seed = await harness.ledger.claim(
+        run_id=SEED_RUN_ID,
+        task_id=TASK_ID,
+        tool_name="write_tool",
+        args=CALL_ARGS,
+    )
+    harness.clock.advance(timedelta(seconds=61))
+    repository = InMemoryRunRepository(harness.clock)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-0000000000f1",
+            TASK_ID,
+            "recover an unknown write",
+            harness.clock,
+        ),
+        profile_snapshot=make_test_snapshot(mcp_servers=("memory",)),
+    )
+    run, _created = await repository.create_if_absent(draft)
+    worker = RunWorker(
+        repository,
+        harness.runner,
+        harness.clock,
+        FakeConfigSource(),
+        agent_id=TEST_AGENT_ID,
+    )
+
+    assert await worker.process_next() is True
+
+    waiting = repository.runs_by_id[run.id]
+    assert waiting.status is RunStatus.WAITING_HITL
+    assert waiting.output is None
+    assert waiting.error is None
+    conversation = cast(dict[str, object], waiting.conversation)
+    marker = cast(dict[str, object], conversation["ledger_uncertain"])
+    assert marker["tool_name"] == "write_tool"
+    assert marker["error_code"] == "verification_unknown"
+    assert harness.calls == []
+    assert verifier.calls
+    row = harness.ledger_repository.entries[seed.entry.idempotency_key]
+    assert row.status is LedgerStatus.UNCERTAIN
+    assert row.attempt == 2
+    assert row.error == {"code": "verification_unknown"}
+    pending = await harness.hitl_repository.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    request = pending[0]
+    assert request.kind is HitlKind.VERIFICATION
+    assert request.tool_call_id == "call_unknown"
+    assert request.payload["error_code"] == "verification_unknown"
+    assert request.payload["idempotency_key"] == seed.entry.idempotency_key
+    assert request.payload["args"] == CALL_ARGS
+    events = await harness.audit.list_for_run(run.id)
+    assert [event.event_type for event in events] == [
+        AuditEventType.LEDGER_CLAIMED,
+        AuditEventType.LEDGER_UNCERTAIN,
+        AuditEventType.HITL_REQUESTED,
+    ]
+    assert [event.payload.get("attempt") for event in events[:2]] == [2, 2]

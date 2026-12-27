@@ -4,7 +4,10 @@ import pytest
 
 from agent_runtime.domain.ledger import (
     LedgerStatus,
+    VerificationOutcome,
+    VerificationResult,
     canonical_json,
+    classify_presence,
     compute_args_hash,
     compute_idempotency_key,
 )
@@ -115,3 +118,23 @@ def test_compute_args_hash_is_sha256_of_canonical_args() -> None:
     assert compute_args_hash({"b": 2, "a": 1}) == compute_args_hash({"a": 1, "b": 2})
     assert len(compute_args_hash({"a": 1})) == 64
     assert compute_args_hash({"a": 1}) != compute_args_hash({"a": 2})
+
+
+def test_verification_outcomes_are_stable_and_result_carries_optional_read_back() -> None:
+    assert [outcome.value for outcome in VerificationOutcome] == [
+        "applied",
+        "not_applied",
+        "unknown",
+    ]
+    applied = VerificationResult(outcome=VerificationOutcome.APPLIED, result={"entities": []})
+    assert applied.outcome is VerificationOutcome.APPLIED
+    assert applied.result == {"entities": []}
+    assert VerificationResult(outcome=VerificationOutcome.UNKNOWN).result is None
+
+
+def test_classify_presence_distinguishes_applied_not_applied_and_ambiguous() -> None:
+    assert classify_presence(expected=2, present=2) is VerificationOutcome.APPLIED
+    assert classify_presence(expected=2, present=0) is VerificationOutcome.NOT_APPLIED
+    assert classify_presence(expected=2, present=1) is VerificationOutcome.UNKNOWN
+    assert classify_presence(expected=0, present=0) is VerificationOutcome.UNKNOWN
+    assert classify_presence(expected=2, present=-1) is VerificationOutcome.UNKNOWN

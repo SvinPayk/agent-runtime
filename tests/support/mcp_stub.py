@@ -1,8 +1,9 @@
 """Controlled Streamable HTTP MCP stub used by S3 Ledger e2e tests.
 
 Serves just enough JSON-RPC for Pydantic AI's MCPToolset: initialize, notifications,
-tools/list and tools/call for one write Tool (`stub_write`). Every call and side effect is
-recorded in memory; an optional delay widens the parallel-call race window.
+tools/list and tools/call for one write Tool (`stub_write`) and its read-back verifier Tool
+(`read_back`). Every write call and side effect is recorded in memory; an optional delay
+widens the parallel-call race window.
 """
 
 import argparse
@@ -17,6 +18,7 @@ from typing import cast
 type JsonObject = dict[str, object]
 
 STUB_TOOL_NAME = "stub_write"
+STUB_READ_TOOL_NAME = "read_back"
 SESSION_ID = "s3-mcp-stub-session"
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,7 @@ class McpStubState:
     """Thread-safe record of MCP requests, tool calls and successful side effects."""
 
     calls: list[JsonObject] = field(default_factory=list[JsonObject])
+    read_calls: list[JsonObject] = field(default_factory=list[JsonObject])
     side_effects: list[JsonObject] = field(default_factory=list[JsonObject])
     delay_s: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -53,9 +56,28 @@ class McpStubState:
         with self.lock:
             return list(self.calls)
 
+    def snapshot_read_calls(self) -> list[JsonObject]:
+        with self.lock:
+            return list(self.read_calls)
+
     def snapshot_side_effects(self) -> list[JsonObject]:
         with self.lock:
             return list(self.side_effects)
+
+    def read_back(self, arguments: JsonObject) -> tuple[bool, int | None]:
+        """Check whether a recorded side effect matches the read-back arguments."""
+        key = arguments.get("key")
+        value = arguments.get("value")
+        with self.lock:
+            self.read_calls.append(arguments)
+            matches = [
+                index
+                for index, effect in enumerate(self.side_effects, start=1)
+                if effect.get("key") == key and effect.get("value") == value
+            ]
+        if not matches:
+            return False, None
+        return True, matches[-1]
 
     def set_delay(self, delay_s: float) -> None:
         with self.lock:
@@ -64,6 +86,7 @@ class McpStubState:
     def reset(self) -> None:
         with self.lock:
             self.calls.clear()
+            self.read_calls.clear()
             self.side_effects.clear()
             self.delay_s = 0.0
 
@@ -114,21 +137,27 @@ def _response(request_id: object, result: JsonObject) -> JsonObject:
 
 
 def _tool_list() -> JsonObject:
+    arguments_schema: JsonObject = {
+        "type": "object",
+        "properties": {
+            "key": {"type": "string"},
+            "value": {"type": "string"},
+        },
+        "required": ["key", "value"],
+        "additionalProperties": True,
+    }
     return {
         "tools": [
             {
                 "name": STUB_TOOL_NAME,
                 "description": "Controlled write tool that records one side effect per call.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "key": {"type": "string"},
-                        "value": {"type": "string"},
-                    },
-                    "required": ["key", "value"],
-                    "additionalProperties": True,
-                },
-            }
+                "inputSchema": arguments_schema,
+            },
+            {
+                "name": STUB_READ_TOOL_NAME,
+                "description": "Read-back tool reporting whether a matching side effect exists.",
+                "inputSchema": arguments_schema,
+            },
         ]
     }
 
@@ -139,21 +168,7 @@ def _parse_arguments(value: object) -> JsonObject:
     return {}
 
 
-def _handle_tool_call(state: McpStubState, params: JsonObject, request_id: object) -> JsonObject:
-    name = params.get("name")
-    if name != STUB_TOOL_NAME:
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {"code": -32602, "message": f"unknown tool {name!r}"},
-        }
-    arguments = _parse_arguments(params.get("arguments"))
-    recorded = state.record_call(arguments)
-    delay_s = recorded["delay_s"]
-    if isinstance(delay_s, (int, float)) and delay_s > 0:
-        time.sleep(float(delay_s))
-    effect_id, structured = state.record_side_effect(arguments)
-    del effect_id
+def _structured_result(request_id: object, structured: JsonObject) -> JsonObject:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -162,6 +177,35 @@ def _handle_tool_call(state: McpStubState, params: JsonObject, request_id: objec
             "structuredContent": structured,
             "isError": False,
         },
+    }
+
+
+def _handle_tool_call(state: McpStubState, params: JsonObject, request_id: object) -> JsonObject:
+    name = params.get("name")
+    arguments = _parse_arguments(params.get("arguments"))
+    if name == STUB_TOOL_NAME:
+        recorded = state.record_call(arguments)
+        delay_s = recorded["delay_s"]
+        if isinstance(delay_s, (int, float)) and delay_s > 0:
+            time.sleep(float(delay_s))
+        effect_id, structured = state.record_side_effect(arguments)
+        del effect_id
+        return _structured_result(request_id, structured)
+    if name == STUB_READ_TOOL_NAME:
+        found, effect_id = state.read_back(arguments)
+        key = arguments.get("key")
+        value = arguments.get("value")
+        structured: JsonObject = {
+            "found": found,
+            "key": key if isinstance(key, str) else "",
+            "value": value if isinstance(value, str) else "",
+            "effect_id": effect_id,
+        }
+        return _structured_result(request_id, structured)
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": -32602, "message": f"unknown tool {name!r}"},
     }
 
 

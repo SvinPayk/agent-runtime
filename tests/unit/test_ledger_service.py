@@ -254,7 +254,9 @@ async def test_expired_lease_is_taken_over_with_new_owner_and_next_attempt() -> 
 
     second = await h.service.claim(run_id=RUN_B, task_id=TASK_ID, tool_name=TOOL_NAME, args=ARGS)
 
+    assert first.recovering is False
     assert second.kind is LedgerClaimKind.CLAIMED
+    assert second.recovering is True
     assert second.owner_id is not None
     assert second.owner_id != first.owner_id
     assert second.entry.idempotency_key == h.key
