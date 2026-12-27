@@ -6,6 +6,7 @@ import pytest
 
 from agent_runtime.domain.agent_config import (
     AgentId,
+    ModelConfig,
     ProfileSnapshot,
     PromptSnapshot,
     SkillSnapshot,
@@ -111,6 +112,7 @@ def _snapshot(
         instructions="Base prompt.\n\nSkill one.",
         output_schema=schema,
         output_schema_sha256=output_schema_sha256(schema),
+        model=ModelConfig(name="deepseek-flash"),
     )
 
 
@@ -137,6 +139,11 @@ def test_profile_snapshot_digest_changes_when_instructions_change() -> None:
         instructions="Different instructions.",
         output_schema=base.output_schema,
         output_schema_sha256=base.output_schema_sha256,
+        model=base.model,
+        mcp_servers=base.mcp_servers,
+        tools=base.tools,
+        required_servers=base.required_servers,
+        tool_decisions=base.tool_decisions,
     )
 
     assert base.digest != changed.digest

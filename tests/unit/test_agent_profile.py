@@ -3,7 +3,12 @@
 from collections.abc import Mapping
 
 import pytest
-from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, build_profile_yaml
+from tests.support.fixtures import (
+    NOTES_OUTPUT_SCHEMA,
+    TEST_DEFAULT_MODEL,
+    TEST_REGISTRY,
+    build_profile_yaml,
+)
 
 from agent_runtime.application.agent_config import parse_agent_profile
 from agent_runtime.application.errors import AgentConfigurationError
@@ -83,7 +88,11 @@ def test_parse_agent_profile_builds_typed_profile_with_ordered_skills_and_variab
     )
 
     profile = parse_agent_profile(
-        content, requested_agent_id=AgentId("default"), data_id="agent.profile.default"
+        content,
+        requested_agent_id=AgentId("default"),
+        data_id="agent.profile.default",
+        registry=TEST_REGISTRY,
+        default_model=TEST_DEFAULT_MODEL,
     )
 
     assert profile.id == "default"
@@ -109,6 +118,8 @@ def test_parse_agent_profile_keeps_validated_output_schema() -> None:
         _profile_with_schema(NOTES_OUTPUT_SCHEMA),
         requested_agent_id=AgentId("default"),
         data_id="agent.profile.default",
+        registry=TEST_REGISTRY,
+        default_model=TEST_DEFAULT_MODEL,
     )
 
     assert profile.output_schema == NOTES_OUTPUT_SCHEMA
@@ -118,7 +129,11 @@ def test_parse_agent_profile_allows_empty_skills_and_defaults_name_to_id() -> No
     content = "id: default\nprompt:\n  key: notes-base\nskills: []\n" + _DEFAULT_OUTPUT_SCHEMA
 
     profile = parse_agent_profile(
-        content, requested_agent_id=AgentId("default"), data_id="agent.profile.default"
+        content,
+        requested_agent_id=AgentId("default"),
+        data_id="agent.profile.default",
+        registry=TEST_REGISTRY,
+        default_model=TEST_DEFAULT_MODEL,
     )
 
     assert profile.name == "default"
@@ -175,7 +190,11 @@ def test_parse_agent_profile_rejects_invalid_format_with_structured_error(
 ) -> None:
     with pytest.raises(AgentConfigurationError) as exc_info:
         parse_agent_profile(
-            content, requested_agent_id=AgentId("default"), data_id="agent.profile.default"
+            content,
+            requested_agent_id=AgentId("default"),
+            data_id="agent.profile.default",
+            registry=TEST_REGISTRY,
+            default_model=TEST_DEFAULT_MODEL,
         )
 
     error = exc_info.value
@@ -226,6 +245,8 @@ def test_parse_agent_profile_maps_output_schema_errors_to_output_schema_invalid(
             _profile_with_schema(output_schema),
             requested_agent_id=AgentId("default"),
             data_id="agent.profile.default",
+            registry=TEST_REGISTRY,
+            default_model=TEST_DEFAULT_MODEL,
         )
 
     error = exc_info.value

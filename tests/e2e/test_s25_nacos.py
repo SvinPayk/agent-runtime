@@ -202,7 +202,7 @@ def test_nacos_unavailable_makes_ready_503_refuses_new_run_and_recovers() -> Non
         checks = cast(dict[str, object], not_ready["checks"])
         assert checks["nacos"] == "unavailable"
         assert checks["database"] == "ok"
-        assert checks["mcp"] == "ok"
+        assert checks["mcp_filesystem"] == "ok"
 
         health = httpx.get(f"{BASE_URL}/health", timeout=5.0)
         assert health.status_code == 200

@@ -22,7 +22,8 @@ def test_ready_returns_200_with_database_mcp_and_nacos_checks() -> None:
     body = response.json()
     assert body["status"] == "ready"
     assert body["checks"]["database"] == "ok"
-    assert body["checks"]["mcp"] == "ok"
     assert body["checks"]["nacos"] == "ok"
+    assert body["checks"]["mcp_filesystem"] == "ok"
     assert all(value == "ok" for value in body["checks"].values())
-    assert set(body["checks"]) <= {"database", "mcp", "mcp_memory", "nacos"}
+    mcp_names = {name for name in body["checks"] if name.startswith("mcp_")}
+    assert mcp_names >= {"mcp_filesystem"}

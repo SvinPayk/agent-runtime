@@ -25,7 +25,7 @@ def _settings(postgres_port: int, mcp_port: int) -> Settings:
         postgres_app_password=SecretStr("test-app-password"),
         postgres_db="agent_runtime",
         readiness_timeout_s=0.5,
-        mcp_filesystem_url=f"http://127.0.0.1:{mcp_port}/mcp",
+        mcp_servers=f"filesystem=http://127.0.0.1:{mcp_port}/mcp",
         worker_poll_interval_s=0.05,
         nacos_url=f"http://127.0.0.1:{_unused_local_port()}",
         nacos_password=SecretStr("test-nacos-password"),
@@ -46,7 +46,11 @@ async def test_ready_returns_503_when_postgres_and_mcp_are_unreachable() -> None
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "checks": {"database": "unavailable", "mcp": "unavailable", "nacos": "unavailable"},
+        "checks": {
+            "database": "unavailable",
+            "mcp_filesystem": "unavailable",
+            "nacos": "unavailable",
+        },
     }
 
 
@@ -68,7 +72,12 @@ async def test_health_stays_200_when_dependencies_are_unreachable() -> None:
 async def test_ready_checks_memory_when_memory_url_is_configured() -> None:
     settings = _settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port())
     settings = settings.model_copy(
-        update={"mcp_memory_url": f"http://127.0.0.1:{_unused_local_port()}/mcp"}
+        update={
+            "mcp_servers": (
+                f"filesystem={settings.mcp_server_urls()['filesystem']},"
+                f"memory=http://127.0.0.1:{_unused_local_port()}/mcp"
+            )
+        }
     )
     app = create_app(settings)
 
@@ -85,7 +94,7 @@ async def test_ready_checks_memory_when_memory_url_is_configured() -> None:
         "status": "not_ready",
         "checks": {
             "database": "unavailable",
-            "mcp": "unavailable",
+            "mcp_filesystem": "unavailable",
             "mcp_memory": "unavailable",
             "nacos": "unavailable",
         },

@@ -140,6 +140,7 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
         prompt={"key": prompt_key, "label": "latest"},
         skills=[{"name": "notes-reading", "label": "latest"}],
         output_schema=NOTES_OUTPUT_SCHEMA,
+        mcp_servers=["filesystem"],
     )
     profile_pinned = build_profile_yaml(
         agent_id=pinned_agent_id,
@@ -147,6 +148,7 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
         prompt={"key": prompt_key, "version": "1.0.0"},
         skills=[],
         output_schema=NOTES_OUTPUT_SCHEMA,
+        mcp_servers=["filesystem"],
     )
     try:
         nacos_api.create_and_publish_prompt(
@@ -292,6 +294,7 @@ def test_idempotency_key_is_scoped_by_agent_and_get_exposes_agent_id(
         prompt={"key": DEMO_PROMPT_KEY, "label": "latest"},
         skills=[],
         output_schema=NOTES_OUTPUT_SCHEMA,
+        mcp_servers=["filesystem"],
     )
     key = f"e2e-shared-{suffix}"
     try:

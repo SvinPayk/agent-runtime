@@ -13,6 +13,7 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_test_config_source,
+    make_test_resolver,
 )
 from tests.support.fixtures import (
     TEST_AGENT_ID,
@@ -28,7 +29,6 @@ from tests.support.fixtures import (
 )
 
 from agent_runtime.api.app import build_app
-from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
@@ -72,7 +72,7 @@ class ApiHarness:
             self.ids,
             self.audit_service,
             self.config_source,
-            AgentConfigResolver(self.config_source),
+            make_test_resolver(self.config_source),
             TEST_AGENT_ID,
         )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})

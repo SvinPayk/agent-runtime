@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
 from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
@@ -331,6 +332,18 @@ class FakeConfigSource:
         return self.skills.get((skill_name, resolved))
 
 
+def make_test_resolver(source: FakeConfigSource) -> AgentConfigResolver:
+    """Build an AgentConfigResolver wired with the standard unit-test registry/endpoints."""
+    from tests.support.fixtures import TEST_DEFAULT_MODEL, TEST_MCP_SERVERS, TEST_REGISTRY
+
+    return AgentConfigResolver(
+        source,
+        registry=TEST_REGISTRY,
+        default_model=TEST_DEFAULT_MODEL,
+        mcp_servers=TEST_MCP_SERVERS,
+    )
+
+
 def make_test_config_source(*, available: bool = True) -> FakeConfigSource:
     """Build a FakeConfigSource seeded with the standard unit-test profile/prompt/skills."""
     from tests.support.fixtures import (
@@ -415,4 +428,5 @@ __all__ = [
     "SequentialIdGenerator",
     "make_keyed_draft",
     "make_test_config_source",
+    "make_test_resolver",
 ]

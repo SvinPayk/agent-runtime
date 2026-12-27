@@ -8,7 +8,7 @@ import pytest
 from pydantic_ai import ModelResponse, RunContext, ToolCallPart
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.support.fakes import (
     FakeClock,
@@ -29,7 +29,7 @@ from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import AgentOutcome, AgentPausedOutcome, AgentTask
 from agent_runtime.application.tool_gate import ToolGate
-from agent_runtime.domain.agent_config import AgentId
+from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import JsonValue
@@ -76,6 +76,7 @@ class ScriptedModel:
         self.seen_tools: list[set[str]] = []
         self.seen_output_parameters: list[list[dict[str, object]]] = []
         self.seen_instructions: list[str] = []
+        self.seen_model_settings: list[dict[str, object]] = []
         self.tool_returns: list[list[ToolReturnPart]] = []
 
     def _response(self, parts: list[ToolCallPart]) -> ModelResponse:
@@ -90,6 +91,7 @@ class ScriptedModel:
             [dict(tool.parameters_json_schema) for tool in info.output_tools]
         )
         self.seen_instructions.append(info.instructions or "")
+        self.seen_model_settings.append(dict(info.model_settings or {}))
         last = messages[-1]
         self.tool_returns.append([part for part in last.parts if isinstance(part, ToolReturnPart)])
         if self._index < len(self._turns):
@@ -169,21 +171,33 @@ class RunnerHarness:
             calls.append(("human_tool", {"value": value}))
             return "must never execute"
 
-        inner: FunctionToolset[AgentRunDeps] = FunctionToolset(
+        self.inner: FunctionToolset[AgentRunDeps] = FunctionToolset(
             tools=[read_tool, write_tool, denied_tool, human_tool], id="fake-server"
         )
-        wrapped = wrap_with_gate(inner, server_id="filesystem", gate=self.gate)
+
+        def toolset_factory(
+            server_id: str, url: str, gate: ToolGate
+        ) -> AbstractToolset[AgentRunDeps]:
+            assert server_id == "filesystem"
+            assert url == "fake://filesystem"
+            return wrap_with_gate(self.inner, server_id=server_id, gate=gate)
+
         self.runner = PydanticAIAgentRunner(
-            model=FunctionModel(script),
-            toolsets=[wrapped],
             gate=self.gate,
+            model=FunctionModel(script),
+            mcp_servers={"filesystem": "fake://filesystem"},
+            toolset_factory=toolset_factory,
         )
 
     async def run(
         self,
         instructions: str = TEST_INSTRUCTIONS,
         output_schema: dict[str, JsonValue] | None = None,
+        model: ModelConfig | None = None,
+        mcp_servers: tuple[str, ...] = ("filesystem",),
+        tools: tuple[str, ...] = (),
     ) -> object:
+        required_servers = ("filesystem",) if mcp_servers or tools else ()
         return await self.runner.run(
             AgentTask(
                 run_id=RUN_ID,
@@ -193,6 +207,10 @@ class RunnerHarness:
                 agent_id=AgentId("default"),
                 instructions=instructions,
                 output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
+                model=model if model is not None else ModelConfig(name="deepseek-flash"),
+                mcp_servers=mcp_servers,
+                tools=tools,
+                required_servers=required_servers,
             )
         )
 
@@ -403,3 +421,103 @@ async def test_exhausted_retries_raise_invalid_output_with_history_and_usage() -
     assert error.usage.steps >= 1
     assert error.usage.input_tokens > 0
     assert error.usage.output_tokens > 0
+
+
+async def test_tool_selection_hides_unselected_registered_tools_and_refuses_attempts() -> None:
+    script = ScriptedModel(
+        [
+            [
+                ("call_read", "read_tool", {"path": "/data/books.md"}),
+                ("call_write", "write_tool", {"name": "Dune"}),
+            ]
+        ]
+    )
+    harness = RunnerHarness(script)
+
+    result = await harness.run(mcp_servers=(), tools=("read_tool",))
+
+    assert isinstance(result, AgentOutcome)
+    assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
+    assert script.seen_tools == [{"read_tool"}, {"read_tool"}]
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [
+        AuditEventType.TOOL_CALLED,
+        AuditEventType.POLICY_DENIED,
+    ]
+    denied = events[1]
+    assert denied.tool_name == "write_tool"
+    assert denied.payload["reason"] == "not_selected_by_profile"
+    assert denied.payload["decision"] == "deny"
+    refusal = script.tool_returns[1][1].content
+    assert isinstance(refusal, dict)
+    assert cast(dict[str, object], refusal)["code"] == "tool_unavailable"
+
+
+async def test_runner_passes_snapshot_model_to_factory_and_applies_settings() -> None:
+    script = ScriptedModel([])
+    clock = FakeClock()
+    audit_repository = InMemoryAuditRepository()
+    ids = SequentialIdGenerator()
+    policy = PolicyEngine(ToolRegistry([]))
+    audit = AuditService(audit_repository, clock)
+    gate = ToolGate(
+        policy=policy, audit=audit, hitl=HitlService(InMemoryHitlRepository(), clock, ids)
+    )
+    seen_models: list[ModelConfig] = []
+
+    def model_factory(config: ModelConfig) -> FunctionModel:
+        seen_models.append(config)
+        return FunctionModel(script)
+
+    runner = PydanticAIAgentRunner(gate=gate, model_factory=model_factory)
+    model_config = ModelConfig(name="alt-model", thinking=True, temperature=0.35)
+
+    result = await runner.run(
+        AgentTask(
+            run_id=RUN_ID,
+            idempotency_key=TASK_ID,
+            input="test task",
+            budget=RunBudget(),
+            agent_id=AgentId("default"),
+            instructions=TEST_INSTRUCTIONS,
+            output_schema=TEST_OUTPUT_SCHEMA,
+            model=model_config,
+        )
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert seen_models == [model_config]
+    assert script.seen_model_settings[0]["temperature"] == 0.35
+
+
+async def test_runner_fails_with_structured_error_when_selected_mcp_server_has_no_endpoint() -> (
+    None
+):
+    script = ScriptedModel([])
+    clock = FakeClock()
+    audit = AuditService(InMemoryAuditRepository(), clock)
+    gate = ToolGate(
+        policy=PolicyEngine(ToolRegistry([])),
+        audit=audit,
+        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+    )
+    runner = PydanticAIAgentRunner(gate=gate, model=FunctionModel(script), mcp_servers={})
+
+    with pytest.raises(AgentExecutionError) as exc_info:
+        await runner.run(
+            AgentTask(
+                run_id=RUN_ID,
+                idempotency_key=TASK_ID,
+                input="test task",
+                budget=RunBudget(),
+                agent_id=AgentId("default"),
+                instructions=TEST_INSTRUCTIONS,
+                output_schema=TEST_OUTPUT_SCHEMA,
+                model=ModelConfig(name="deepseek-flash"),
+                required_servers=("filesystem",),
+            )
+        )
+
+    error = exc_info.value
+    assert error.code == "mcp_server_unavailable"
+    assert "filesystem" in error.message
