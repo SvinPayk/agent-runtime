@@ -13,9 +13,9 @@ from agent_runtime.application.errors import (
     AgentConfigurationError,
     ConfigurationUnavailableError,
 )
-from agent_runtime.application.ports import AgentCardProfile, AgentCardSource, Clock
+from agent_runtime.application.ports import AgentCardSource, Clock
 from agent_runtime.domain.agent_config import AgentId
-from agent_runtime.infrastructure.a2a.card import build_agent_card
+from agent_runtime.infrastructure.a2a.card import build_agent_card, build_placeholder_agent_card
 from agent_runtime.infrastructure.a2a.executor import RuntimeA2AAgentExecutor
 from agent_runtime.infrastructure.a2a.handler import RuntimeA2ARequestHandler
 
@@ -33,10 +33,7 @@ def create_a2a_app(
     poll_interval_s: float = 0.1,
 ) -> FastAPI:
     """Build the internal-only A2A server app for one agent container."""
-    placeholder_profile = AgentCardProfile(
-        agent_id=agent_id, name=str(agent_id), description=str(agent_id)
-    )
-    base_card = build_agent_card(placeholder_profile, rpc_url=rpc_url, version=version)
+    base_card = build_placeholder_agent_card(agent_id, rpc_url=rpc_url, version=version)
     executor = RuntimeA2AAgentExecutor(
         service=service,
         agent_id=agent_id,
@@ -59,9 +56,16 @@ def create_a2a_app(
 
     @app.get(AGENT_CARD_WELL_KNOWN_PATH, tags=["a2a"])
     async def agent_card() -> JSONResponse:
-        """Serve the A2A 1.0 Agent Card built from the Agent Profile in Nacos."""
+        """Serve the normalized A2A 1.0 Agent Card from the Nacos Agent Registry."""
         try:
-            profile = await card_source.get_agent_card_profile(agent_id)
+            record = await card_source.get_agent_card_record(agent_id)
+            if record is None:
+                raise AgentConfigurationError(
+                    "agent_card_not_found",
+                    f"A2A Agent Card for agent '{agent_id}' was not found "
+                    "in the Nacos Agent Registry",
+                )
+            card = build_agent_card(record, rpc_url=rpc_url, version=version)
         except (ConfigurationUnavailableError, AgentConfigurationError) as exc:
             code = getattr(exc, "code", "agent_card_unavailable")
             message = getattr(exc, "message", str(exc))
@@ -69,7 +73,6 @@ def create_a2a_app(
                 status_code=503,
                 content={"error": {"code": code, "message": message}},
             )
-        card = build_agent_card(profile, rpc_url=rpc_url, version=version)
         return JSONResponse(content=agent_card_to_dict(card))
 
     jsonrpc_routes = create_jsonrpc_routes(

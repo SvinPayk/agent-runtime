@@ -87,7 +87,7 @@ class Runtime:
         return create_a2a_app(
             service=self.a2a_service,
             task_store=self.task_store,
-            card_source=self.agent_config,
+            card_source=self.nacos_source,
             agent_id=self.agent_id,
             rpc_url=rpc_url,
             rpc_path=A2A_RPC_PATH,

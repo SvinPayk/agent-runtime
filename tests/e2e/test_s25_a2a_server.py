@@ -4,16 +4,25 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
 import httpx
 import pytest
-from tests.support.e2e import api_client, run_audit, wait_terminal
-from tests.support.fixtures import MINIMAL_OUTPUT_SCHEMA, assert_valid_output
+from tests.support.e2e import api_client, run_audit, submit_run, wait_terminal
+from tests.support.fixtures import (
+    DEMO_AGENT_CARDS,
+    MINIMAL_AGENT_ID,
+    MINIMAL_OUTPUT_SCHEMA,
+    DemoAgentCard,
+    assert_valid_output,
+)
 from tests.support.llm_stub import MINIMAL_ARGS, RunningStub, start_stub
+from tests.support.nacos_api import NacosConsoleApi, build_agent_call_interfaces
+
+from agent_runtime import __version__
 
 pytestmark = pytest.mark.e2e
 
@@ -115,6 +124,90 @@ def _wait_card(client_service: str, base_url: str, timeout_s: float = 60.0) -> d
             last = str(exc)
         time.sleep(0.5)
     raise AssertionError(f"Agent Card at {base_url} did not become ready: {last}")
+
+
+def _wait_card_until(
+    client_service: str,
+    base_url: str,
+    predicate: Callable[[dict[str, object]], bool],
+    timeout_s: float = 30.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last: object = None
+    while time.monotonic() < deadline:
+        result = _card_raw(client_service, base_url)
+        last = result
+        body = result.get("body")
+        if result.get("status") == 200 and isinstance(body, dict):
+            card = cast(dict[str, object], body)
+            if predicate(card):
+                return card
+        time.sleep(0.5)
+    raise AssertionError(f"Agent Card at {base_url} did not match in {timeout_s}s: {last}")
+
+
+def _wait_card_error(
+    client_service: str,
+    base_url: str,
+    expected_code: str,
+    timeout_s: float = 30.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    last: object = None
+    while time.monotonic() < deadline:
+        result = _card_raw(client_service, base_url)
+        last = result
+        body = result.get("body")
+        if result.get("status") == 503 and isinstance(body, dict):
+            error = cast(dict[str, object], body).get("error")
+            if isinstance(error, dict):
+                error_map = cast(dict[str, object], error)
+                if error_map.get("code") == expected_code:
+                    return cast(dict[str, object], body)
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Agent Card at {base_url} did not return 503 {expected_code} in {timeout_s}s: {last}"
+    )
+
+
+def _container_ready(client_service: str, timeout_s: float = 30.0) -> dict[str, object]:
+    script = """
+import json, urllib.request
+with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=5) as response:
+    print(json.dumps({"status": response.status, "body": json.loads(response.read().decode())}))
+"""
+    deadline = time.monotonic() + timeout_s
+    last: object = None
+    while time.monotonic() < deadline:
+        try:
+            result = _exec_python(client_service, script)
+            last = result
+            if result.get("status") == 200:
+                body = result.get("body")
+                assert isinstance(body, dict), body
+                return cast(dict[str, object], body)
+        except AssertionError as exc:
+            last = str(exc)
+        time.sleep(0.5)
+    raise AssertionError(f"{client_service} /ready did not reach 200: {last}")
+
+
+def _expected_card_fields_match(card: Mapping[str, object], demo: DemoAgentCard) -> bool:
+    raw_skills = card.get("skills")
+    if not isinstance(raw_skills, list):
+        return False
+    skills = cast(list[object], raw_skills)
+    if len(skills) != len(demo.skills):
+        return False
+    expected_skill = demo.skills[0]
+    first = cast(Mapping[str, object], skills[0])
+    return (
+        card.get("name") == demo.display_name
+        and card.get("description") == demo.description
+        and card.get("iconUrl") == demo.icon_url
+        and card.get("documentationUrl") == demo.documentation_url
+        and all(first.get(key) == expected_skill.get(key) for key in ("id", "name", "description"))
+    )
 
 
 def _a2a_steps(service: str, steps: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
@@ -266,11 +359,19 @@ def _runs_with_idempotency_key(key: str) -> int:
     return int(result.stdout.strip())
 
 
-def test_agent_card_is_profile_backed_and_a2a_is_internal_only() -> None:
+def test_agent_card_comes_from_nacos_agent_registry_and_a2a_is_internal_only() -> None:
     card = _wait_card("agent-operator", MINIMAL_A2A_URL)
+    demo = DEMO_AGENT_CARDS[MINIMAL_AGENT_ID]
 
-    assert card["name"] == "Minimal schema agent"
-    assert str(card["description"]).startswith("MINIMAL_AGENT_CARD_DESCRIPTION")
+    assert card["name"] == demo.display_name
+    assert card["description"] == demo.description
+    assert card["iconUrl"] == demo.icon_url
+    assert card["documentationUrl"] == demo.documentation_url
+    assert card["provider"] == {
+        "organization": demo.provider_name,
+        "url": demo.provider_url,
+    }
+    assert card["version"] == __version__
     supported = cast(list[object], card["supportedInterfaces"])
     assert supported == [
         {
@@ -285,7 +386,12 @@ def test_agent_card_is_profile_backed_and_a2a_is_internal_only() -> None:
     assert card["defaultInputModes"] == ["text/plain"]
     assert card["defaultOutputModes"] == ["application/json"]
     skills = cast(list[object], card["skills"])
-    assert cast(dict[str, object], skills[0])["id"] == "minimal"
+    assert len(skills) == len(demo.skills)
+    first_skill = cast(dict[str, object], skills[0])
+    for key in ("id", "name", "description", "tags", "examples"):
+        assert first_skill[key] == demo.skills[0][key]
+    assert first_skill["inputModes"] == ["text/plain"]
+    assert first_skill["outputModes"] == ["application/json"]
 
     # The published loopback API port does not serve A2A routes/card.
     with httpx.Client(base_url=BASE_URL, timeout=10.0) as client:
@@ -309,6 +415,325 @@ def test_agent_card_is_profile_backed_and_a2a_is_internal_only() -> None:
         else:
             assert A2A_PORT not in published_ports, row
             assert published_ports == set(), row
+
+
+def test_agent_card_metadata_edit_and_new_online_version_apply_without_restart(
+    nacos_api: NacosConsoleApi,
+) -> None:
+    demo = DEMO_AGENT_CARDS[MINIMAL_AGENT_ID]
+    nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+    _wait_card_until(
+        "agent-operator",
+        MINIMAL_A2A_URL,
+        lambda card: _expected_card_fields_match(card, demo),
+    )
+    edited_name = "Edited minimal agent"
+    edited_description = "Edited metadata description applied without restart."
+    edited_icon = "https://agent-runtime.example/icons/edited-minimal.svg"
+    edited_provider = {"name": "Edited Org", "url": "https://edited.example"}
+    try:
+        nacos_api.update_agent_metadata(
+            MINIMAL_AGENT_ID,
+            display_name=edited_name,
+            description=edited_description,
+            icon_url=edited_icon,
+            provider=edited_provider,
+            tags=["edited"],
+            status="enable",
+        )
+        metadata_card = _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: (
+                card.get("name") == edited_name
+                and card.get("description") == edited_description
+                and card.get("iconUrl") == edited_icon
+                and card.get("provider")
+                == {"organization": "Edited Org", "url": "https://edited.example"}
+            ),
+        )
+        metadata_skills = cast(list[object], metadata_card["skills"])
+        assert cast(dict[str, object], metadata_skills[0])["id"] == "minimal"
+
+        new_version = nacos_api.next_agent_version(MINIMAL_AGENT_ID, base_version="1.1.0")
+        new_skill = {
+            "id": "minimal-v2",
+            "name": "Minimal v2 answers",
+            "description": "Answer with the updated minimal skill from version 2.",
+            "tags": ["minimal", "v2"],
+            "examples": ["MINIMAL_OUTPUT: answer from version 2."],
+        }
+        nacos_api.create_and_publish_agent_card(
+            MINIMAL_AGENT_ID,
+            version=new_version,
+            native_descriptor=demo.native_descriptor(
+                MINIMAL_AGENT_ID,
+                version=new_version,
+                description="Descriptor description on the new version (metadata wins).",
+                skills=(new_skill,),
+            ),
+            endpoint_url=MINIMAL_A2A_URL,
+        )
+
+        def _has_new_version(card: dict[str, object]) -> bool:
+            raw_skills = card.get("skills")
+            if not isinstance(raw_skills, list):
+                return False
+            skills = cast(list[object], raw_skills)
+            if not skills:
+                return False
+            first = cast(dict[str, object], skills[0])
+            return first.get("id") == "minimal-v2"
+
+        updated = _wait_card_until("agent-operator", MINIMAL_A2A_URL, _has_new_version)
+        assert updated["name"] == edited_name
+        assert updated["description"] == edited_description
+        assert updated["iconUrl"] == edited_icon
+        assert updated["provider"] == {
+            "organization": "Edited Org",
+            "url": "https://edited.example",
+        }
+        updated_skills = cast(list[object], updated["skills"])
+        first_updated = cast(dict[str, object], updated_skills[0])
+        for key in ("id", "name", "description", "tags", "examples"):
+            assert first_updated[key] == new_skill[key]
+        assert first_updated["inputModes"] == ["text/plain"]
+        assert first_updated["outputModes"] == ["application/json"]
+    finally:
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+
+def test_agent_card_overwrites_unsupported_structural_fields_from_nacos(
+    nacos_api: NacosConsoleApi,
+) -> None:
+    demo = DEMO_AGENT_CARDS[MINIMAL_AGENT_ID]
+    nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+    _wait_card_until(
+        "agent-operator",
+        MINIMAL_A2A_URL,
+        lambda card: _expected_card_fields_match(card, demo),
+    )
+    try:
+        version = nacos_api.next_agent_version(MINIMAL_AGENT_ID, base_version="1.2.0")
+        override_skill = {
+            "id": "override-skill",
+            "name": "Override skill",
+            "description": "Skill with forbidden transport and media modes.",
+            "tags": ["override"],
+            "examples": ["Example for the override skill."],
+            "inputModes": ["image/png"],
+            "outputModes": ["text/html"],
+        }
+        descriptor = demo.native_descriptor(
+            MINIMAL_AGENT_ID,
+            version=version,
+            skills=(override_skill,),
+            overrides={
+                "supportedInterfaces": [
+                    {
+                        "url": "http://evil.example/a2a",
+                        "protocolBinding": "GRPC",
+                        "protocolVersion": "0.3",
+                    }
+                ],
+                "capabilities": {"streaming": True, "pushNotifications": True},
+                "version": "9.9.9",
+                "defaultInputModes": ["image/png"],
+                "defaultOutputModes": ["text/html"],
+            },
+        )
+        nacos_api.create_and_publish_agent_card(
+            MINIMAL_AGENT_ID,
+            version=version,
+            native_descriptor=descriptor,
+            endpoint_url=MINIMAL_A2A_URL,
+        )
+
+        def _has_override_skill(card: dict[str, object]) -> bool:
+            raw_skills = card.get("skills")
+            if not isinstance(raw_skills, list):
+                return False
+            skills = cast(list[object], raw_skills)
+            if not skills:
+                return False
+            first = cast(dict[str, object], skills[0])
+            return first.get("id") == "override-skill"
+
+        card = _wait_card_until("agent-operator", MINIMAL_A2A_URL, _has_override_skill)
+        assert card["supportedInterfaces"] == [
+            {
+                "url": f"{MINIMAL_A2A_URL}/a2a",
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
+            }
+        ]
+        assert card["version"] == __version__
+        assert card["capabilities"] == {
+            "streaming": False,
+            "pushNotifications": False,
+        }
+        assert card["defaultInputModes"] == ["text/plain"]
+        assert card["defaultOutputModes"] == ["application/json"]
+        assert card["description"] == demo.description
+        skills = cast(list[object], card["skills"])
+        skill = cast(dict[str, object], skills[0])
+        assert skill["inputModes"] == ["text/plain"]
+        assert skill["outputModes"] == ["application/json"]
+    finally:
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+
+def test_agent_card_errors_are_structured_and_do_not_affect_ready_or_runs(
+    nacos_api: NacosConsoleApi, stub: RunningStub
+) -> None:
+    del stub
+    demo = DEMO_AGENT_CARDS[MINIMAL_AGENT_ID]
+    nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+    _wait_card_until(
+        "agent-operator",
+        MINIMAL_A2A_URL,
+        lambda card: _expected_card_fields_match(card, demo),
+    )
+    try:
+        # Missing agent record -> agent_card_not_found; /ready and Runs are unaffected.
+        nacos_api.delete_agent(MINIMAL_AGENT_ID)
+        error = _wait_card_error("agent-operator", MINIMAL_A2A_URL, "agent_card_not_found")
+        message = cast(dict[str, object], error["error"])["message"]
+        assert isinstance(message, str)
+        assert message
+        ready = _container_ready("agent-minimal")
+        assert ready["status"] == "ready", ready
+        assert ready["checks"] == {"database": "ok", "mcp_memory": "ok", "nacos": "ok"}
+        with api_client() as client:
+            submitted = submit_run(
+                client,
+                task="MINIMAL_OUTPUT: card errors must not affect Runs.",
+                agent_id=MINIMAL_AGENT_ID,
+                key_prefix="e2e-card-missing",
+            )
+            assert submitted.status_code == 202, submitted.text
+            run_id = str(cast(dict[str, object], submitted.json())["run_id"])
+            terminal = wait_terminal(client, run_id)
+        assert terminal["status"] == "completed", terminal
+        assert terminal["output"] == MINIMAL_ARGS
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+        # Disabled agent.
+        nacos_api.update_agent_metadata(
+            MINIMAL_AGENT_ID,
+            display_name=demo.display_name,
+            description=demo.description,
+            icon_url=demo.icon_url,
+            provider=demo.provider(),
+            tags=demo.tags,
+            status="disable",
+        )
+        _wait_card_error("agent-operator", MINIMAL_A2A_URL, "agent_card_not_found")
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+        # Offline latest version.
+        agent = nacos_api.get_agent(MINIMAL_AGENT_ID)
+        assert agent is not None
+        version_info = cast(dict[str, object], agent["versionInfo"])
+        labels = cast(dict[str, object], version_info["labels"])
+        latest = labels["latest"]
+        assert isinstance(latest, str)
+        nacos_api.offline_agent_version(MINIMAL_AGENT_ID, latest)
+        _wait_card_error("agent-operator", MINIMAL_A2A_URL, "agent_card_not_found")
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+        # Invalid nativeDescriptor (empty skills) accepted by Nacos, rejected by runtime.
+        invalid_version = nacos_api.next_agent_version(MINIMAL_AGENT_ID, base_version="1.3.0")
+        nacos_api.create_and_publish_agent_card(
+            MINIMAL_AGENT_ID,
+            version=invalid_version,
+            native_descriptor=demo.native_descriptor(
+                MINIMAL_AGENT_ID, version=invalid_version, skills=()
+            ),
+            endpoint_url=MINIMAL_A2A_URL,
+        )
+        _wait_card_error("agent-operator", MINIMAL_A2A_URL, "agent_card_invalid")
+        assert _container_ready("agent-minimal")["status"] == "ready"
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+        # Agent has no a2a call interface (only another protocol).
+        no_a2a_version = nacos_api.next_agent_version(MINIMAL_AGENT_ID, base_version="1.4.0")
+        call_interfaces = build_agent_call_interfaces(
+            demo.native_descriptor(MINIMAL_AGENT_ID, version=no_a2a_version),
+            protocol="http",
+            endpoint_url=MINIMAL_A2A_URL,
+        )
+        nacos_api.create_agent_draft(
+            MINIMAL_AGENT_ID,
+            version=no_a2a_version,
+            call_interfaces=call_interfaces,
+            change_description="version without a2a interface",
+        )
+        nacos_api.submit_agent_version(MINIMAL_AGENT_ID, no_a2a_version)
+        nacos_api.publish_agent_version(MINIMAL_AGENT_ID, no_a2a_version)
+        _wait_card_error("agent-operator", MINIMAL_A2A_URL, "agent_card_not_found")
+    finally:
+        nacos_api.restore_demo_agent(MINIMAL_AGENT_ID)
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+        )
+
+
+def test_agent_card_returns_nacos_unavailable_when_nacos_is_stopped() -> None:
+    demo = DEMO_AGENT_CARDS[MINIMAL_AGENT_ID]
+    _wait_card_until(
+        "agent-operator",
+        MINIMAL_A2A_URL,
+        lambda card: _expected_card_fields_match(card, demo),
+    )
+    stopped = False
+    try:
+        result = _compose("stop", "nacos", timeout=60)
+        assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+        stopped = True
+        _wait_card_error("agent-operator", MINIMAL_A2A_URL, "nacos_unavailable", timeout_s=60.0)
+    finally:
+        if stopped:
+            started = _compose("start", "nacos", timeout=60)
+            assert started.returncode == 0, f"{started.stdout}\n{started.stderr}"
+        _wait_card_until(
+            "agent-operator",
+            MINIMAL_A2A_URL,
+            lambda card: _expected_card_fields_match(card, demo),
+            timeout_s=120.0,
+        )
 
 
 def test_a2a_send_message_get_task_artifacts_and_idempotency(stub: RunningStub) -> None:

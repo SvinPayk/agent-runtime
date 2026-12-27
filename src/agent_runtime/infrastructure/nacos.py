@@ -11,12 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_runtime.application.errors import ConfigurationUnavailableError
 from agent_runtime.application.ports import (
+    AgentCardRecord,
+    AgentRegistryMetadata,
     ConfigDocument,
     ConfigurationSource,
     PromptDocument,
     SkillDocument,
 )
-from agent_runtime.domain.agent_config import PromptVariable
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
+from agent_runtime.domain.json import to_json_value
 
 _CODE_SUCCESS = 0
 _CODE_NOT_FOUND = 20004
@@ -73,6 +76,48 @@ class _PromptData(BaseModel):
     template: str = ""
     md5: str | None = None
     variables: list[_PromptVariableData] = Field(default_factory=list[_PromptVariableData])
+
+
+class _AgentProviderData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    url: str | None = None
+
+
+class _AgentSummaryData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    agent_name: str | None = Field(default=None, alias="agentName")
+    display_name: str | None = Field(default=None, alias="displayName")
+    description: str | None = None
+    icon_url: str | None = Field(default=None, alias="iconUrl")
+    provider: _AgentProviderData | None = None
+    status: str | None = None
+
+
+class _AgentOverviewData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    agent: _AgentSummaryData
+
+
+class _AgentCallInterfaceData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    protocol: str | None = None
+    native_descriptor: object | None = Field(default=None, alias="nativeDescriptor")
+
+
+class _AgentDiscoveryData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    agent_name: str | None = Field(default=None, alias="agentName")
+    description: str | None = None
+    version: str | None = None
+    call_interfaces: list[_AgentCallInterfaceData] = Field(
+        default_factory=list[_AgentCallInterfaceData], alias="callInterfaces"
+    )
 
 
 def _normalize_url(url: str) -> str:
@@ -224,12 +269,78 @@ class NacosConfigClient:
             md5=response.headers.get("X-Nacos-Skill-Md5"),
         )
 
+    async def get_agent_card_record(self, agent_id: AgentId) -> AgentCardRecord | None:
+        """Read the latest published a2a Agent Registry record fresh from Nacos."""
+        agent_name = str(agent_id)
+        discovery_envelope = await self._request(
+            "GET",
+            "/nacos/v3/client/ai/agents",
+            params={
+                "namespaceId": self._namespace,
+                "agentName": agent_name,
+                "label": "latest",
+                "protocol": "a2a",
+            },
+        )
+        if discovery_envelope.code == _CODE_NOT_FOUND:
+            return None
+        discovery = self._require_agent_data(discovery_envelope, expected=_AgentDiscoveryData)
+        interface = next(
+            (
+                item
+                for item in discovery.call_interfaces
+                if item.protocol is not None and item.protocol.strip().lower() == "a2a"
+            ),
+            None,
+        )
+        if interface is None:
+            return None
+        resolved_version = discovery.version
+        if resolved_version is None or not resolved_version.strip():
+            raise NacosError("Nacos Agent Registry discovery response is missing a version")
+
+        metadata_envelope = await self._request(
+            "GET",
+            "/nacos/v3/admin/ai/agents",
+            params={"namespaceId": self._namespace, "agentName": agent_name},
+        )
+        if metadata_envelope.code == _CODE_NOT_FOUND:
+            return None
+        overview = self._require_agent_data(metadata_envelope, expected=_AgentOverviewData)
+        summary = overview.agent
+        status = (summary.status or "").strip().lower()
+        if status in ("disable", "disabled"):
+            return None
+        provider = summary.provider
+        try:
+            native_descriptor = to_json_value(interface.native_descriptor)
+        except ValueError as exc:
+            raise NacosError("Nacos Agent Registry returned an invalid nativeDescriptor") from exc
+        return AgentCardRecord(
+            agent_name=summary.agent_name or discovery.agent_name or agent_name,
+            version=resolved_version,
+            metadata=AgentRegistryMetadata(
+                display_name=summary.display_name,
+                description=summary.description or discovery.description,
+                icon_url=summary.icon_url,
+                provider_name=provider.name if provider is not None else None,
+                provider_url=provider.url if provider is not None else None,
+            ),
+            native_descriptor=native_descriptor,
+        )
+
     def _require_data[T: BaseModel](self, envelope: _Envelope, *, expected: type[T]) -> T:
         if envelope.code != _CODE_SUCCESS:
             raise NacosError(
                 f"Nacos request failed with code {envelope.code}: {envelope.message or 'unknown'}"
             )
         return expected.model_validate(envelope.data)
+
+    def _require_agent_data[T: BaseModel](self, envelope: _Envelope, *, expected: type[T]) -> T:
+        try:
+            return self._require_data(envelope, expected=expected)
+        except ValidationError as exc:
+            raise NacosError("Nacos Agent Registry returned an unexpected response") from exc
 
     async def _request(
         self,
