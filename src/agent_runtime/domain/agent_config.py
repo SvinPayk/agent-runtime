@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from string import Formatter
 from typing import NewType, cast
 from urllib.parse import urlparse
 
@@ -56,6 +57,56 @@ def validate_agent_card_url(value: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("agent_card_url must be an absolute http(s) URL")
+    return value
+
+
+DEFAULT_LOCAL_AGENT_CARD_URL_TEMPLATE = (
+    "http://agent-{agent_id}:{a2a_port}/.well-known/agent-card.json"
+)
+_LOCAL_CARD_URL_TEMPLATE_FIELDS = frozenset({"agent_id", "a2a_port"})
+
+
+def format_local_agent_card_url(template: str, *, agent_id: AgentId, a2a_port: int) -> str:
+    """Render a local target Agent Card URL from the configured template."""
+    return template.format(agent_id=str(agent_id), a2a_port=a2a_port)
+
+
+def validate_agent_card_url_template(value: str) -> str:
+    """Validate a local Agent Card URL template and its http(s) URL format."""
+    if not value.strip():
+        raise ValueError("A2A local Agent Card URL template must not be blank")
+    if value != value.strip() or any(character.isspace() for character in value):
+        raise ValueError("A2A local Agent Card URL template must not contain whitespace")
+    fields: set[str] = set()
+    try:
+        parsed_fields = list(Formatter().parse(value))
+    except ValueError as exc:
+        raise ValueError(f"A2A local Agent Card URL template is invalid: {exc}") from exc
+    for _literal, field_name, format_spec, conversion in parsed_fields:
+        if field_name is None:
+            continue
+        if format_spec or conversion is not None:
+            raise ValueError(
+                "A2A local Agent Card URL template placeholders do not support"
+                " format specs or conversions"
+            )
+        if field_name not in _LOCAL_CARD_URL_TEMPLATE_FIELDS:
+            raise ValueError(
+                f"A2A local Agent Card URL template has unknown placeholder '{{{field_name}}}';"
+                " supported placeholders are {agent_id} and {a2a_port}"
+            )
+        fields.add(field_name)
+    if "agent_id" not in fields:
+        raise ValueError(
+            "A2A local Agent Card URL template must include the {agent_id} placeholder"
+        )
+    sample = format_local_agent_card_url(value, agent_id=AgentId("sample"), a2a_port=8001)
+    try:
+        validate_agent_card_url(sample)
+    except ValueError as exc:
+        raise ValueError(
+            f"A2A local Agent Card URL template must produce an absolute http(s) URL: {exc}"
+        ) from exc
     return value
 
 

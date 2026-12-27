@@ -71,17 +71,25 @@ def _transport(
     status: object | None = None,
     rpc_body: object | None = None,
     http_error: Exception | None = None,
+    card_error: Exception | None = None,
+    rpc_error: Exception | None = None,
 ) -> tuple[httpx.MockTransport, list[httpx.Request]]:
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        if http_error is not None:
-            raise http_error
         if request.method == "GET":
+            if card_error is not None:
+                raise card_error
+            if http_error is not None:
+                raise http_error
             if status is not None:
                 return httpx.Response(cast(int, status), json=card_response)
             return httpx.Response(200, json=_card() if card_response is None else card_response)
+        if rpc_error is not None:
+            raise rpc_error
+        if http_error is not None:
+            raise http_error
         body = cast(dict[str, object], json.loads(request.content.decode("utf-8")))
         response_id = body.get("id", 1)
         if rpc_body is not None:
@@ -164,6 +172,24 @@ async def test_send_message_maps_failed_and_input_required_task_states() -> None
     assert interrupted.output is None
 
 
+async def test_send_message_preserves_protocol_decoded_output_numbers() -> None:
+    transport, _ = _transport(
+        task=_task(
+            state="TASK_STATE_COMPLETED",
+            output={"whole": 1.0, "confidence": 0.9},
+        )
+    )
+
+    result = await SdkA2AClient(transport=transport).send_message(
+        agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
+    )
+
+    assert result.output is not None
+    assert type(result.output["whole"]) is float
+    assert result.output["whole"] == 1.0
+    assert result.output["confidence"] == 0.9
+
+
 async def test_send_message_reports_transport_failure_for_unreachable_endpoint() -> None:
     transport, _ = _transport(http_error=httpx.ConnectError("connection refused"))
 
@@ -173,10 +199,50 @@ async def test_send_message_reports_transport_failure_for_unreachable_endpoint()
         )
 
 
+async def test_send_message_reports_transport_error_for_card_fetch_timeout() -> None:
+    transport, _ = _transport(card_error=httpx.ReadTimeout("card timed out"))
+
+    with pytest.raises(A2ADelegationTransportError, match="timed out"):
+        await SdkA2AClient(transport=transport).send_message(
+            agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
+        )
+
+
+async def test_send_message_reports_transport_error_for_rpc_timeout() -> None:
+    transport, requests = _transport(rpc_error=httpx.ReadTimeout("rpc timed out"))
+
+    with pytest.raises(A2ADelegationTransportError, match="timed out"):
+        await SdkA2AClient(transport=transport).send_message(
+            agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
+        )
+
+    assert [request.method for request in requests] == ["GET", "POST"]
+
+
+async def test_send_message_reports_transport_error_for_rpc_network_failure() -> None:
+    transport, requests = _transport(rpc_error=httpx.ConnectError("connection refused"))
+
+    with pytest.raises(A2ADelegationTransportError, match="unreachable"):
+        await SdkA2AClient(transport=transport).send_message(
+            agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
+        )
+
+    assert [request.method for request in requests] == ["GET", "POST"]
+
+
 async def test_send_message_reports_protocol_error_for_invalid_agent_card() -> None:
     transport, _ = _transport(card_response={"not": "an agent card"})
 
     with pytest.raises(A2ADelegationProtocolError):
+        await SdkA2AClient(transport=transport).send_message(
+            agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
+        )
+
+
+async def test_send_message_reports_protocol_error_for_non_object_agent_card() -> None:
+    transport, _ = _transport(card_response=["not", "a", "card"])
+
+    with pytest.raises(A2ADelegationProtocolError, match="JSON object"):
         await SdkA2AClient(transport=transport).send_message(
             agent_card_url=CARD_URL, message_id="m1", text="task", metadata={}
         )

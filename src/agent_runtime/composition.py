@@ -172,7 +172,11 @@ def build_runtime(resolved: Settings) -> Runtime:
     )
     default_agent_id = parse_agent_id(resolved.agent_id)
     delegation = DelegationService(
-        resolver=DelegationTargetResolver(nacos_source, a2a_port=resolved.a2a_port),
+        resolver=DelegationTargetResolver(
+            nacos_source,
+            a2a_port=resolved.a2a_port,
+            card_url_template=resolved.a2a_local_card_url_template,
+        ),
         client=SdkA2AClient(timeout_s=resolved.a2a_client_timeout_s),
     )
     runner: AgentRunner = PydanticAIAgentRunner(

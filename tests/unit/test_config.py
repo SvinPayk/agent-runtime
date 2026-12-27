@@ -39,6 +39,7 @@ _ALL_ENV_NAMES = (
     "A2A_PORT",
     "A2A_PUBLIC_URL",
     "A2A_CLIENT_TIMEOUT_S",
+    "A2A_LOCAL_CARD_URL_TEMPLATE",
     "LANGFUSE_TRACING_ENABLED",
     "LANGFUSE_HOST",
     "LANGFUSE_PUBLIC_KEY",
@@ -98,6 +99,9 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.agent_id == "default"
     assert settings.a2a_port == 8001
     assert settings.a2a_client_timeout_s == 60.0
+    assert settings.a2a_local_card_url_template == (
+        "http://agent-{agent_id}:{a2a_port}/.well-known/agent-card.json"
+    )
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
     assert settings.nacos_url == "http://nacos:8848"
@@ -163,6 +167,10 @@ def test_settings_reads_s1_runtime_overrides(
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
     monkeypatch.setenv("AGENT_ID", "second-agent")
     monkeypatch.setenv("A2A_CLIENT_TIMEOUT_S", "12.5")
+    monkeypatch.setenv(
+        "A2A_LOCAL_CARD_URL_TEMPLATE",
+        "https://{agent_id}.agents.internal:{a2a_port}/.well-known/card.json",
+    )
     monkeypatch.setenv("NACOS_URL", "http://127.0.0.1:38848")
     monkeypatch.setenv("NACOS_NAMESPACE", "agent-runtime-ns")
     monkeypatch.setenv("NACOS_GROUP", "AGENT_RUNTIME_GROUP")
@@ -185,6 +193,9 @@ def test_settings_reads_s1_runtime_overrides(
     assert settings.worker_poll_interval_s == 0.1
     assert settings.agent_id == "second-agent"
     assert settings.a2a_client_timeout_s == 12.5
+    assert settings.a2a_local_card_url_template == (
+        "https://{agent_id}.agents.internal:{a2a_port}/.well-known/card.json"
+    )
     assert settings.nacos_url == "http://127.0.0.1:38848"
     assert settings.nacos_namespace == "agent-runtime-ns"
     assert settings.nacos_group == "AGENT_RUNTIME_GROUP"
@@ -201,6 +212,30 @@ def test_settings_rejects_invalid_agent_id(
     for name, value in _REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("AGENT_ID", "Bad/Id")
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "",
+        "   ",
+        "http://fixed-agent:8001/.well-known/agent-card.json",
+        "ftp://agent-{agent_id}:{a2a_port}/.well-known/agent-card.json",
+        "http://agent-{agent_id}:{a2a_port}/card with space",
+        "http://agent-{unknown}:{a2a_port}/.well-known/agent-card.json",
+        "http://agent-{agent_id}:{a2a_port!r}/.well-known/agent-card.json",
+        "http://agent-{agent_id}:{a2a_port:>4}/.well-known/agent-card.json",
+    ],
+)
+def test_settings_rejects_invalid_local_card_url_template(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None, template: str
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("A2A_LOCAL_CARD_URL_TEMPLATE", template)
 
     with pytest.raises(ValidationError):
         load_settings(env_file=None)

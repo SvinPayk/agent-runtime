@@ -11,6 +11,7 @@ from tests.support.fakes import (
     InMemoryAuditRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_profile_document,
     make_test_config_source,
     make_test_resolver,
 )
@@ -122,10 +123,30 @@ async def test_profile_parses_servers_tools_and_model_with_env_defaults() -> Non
     assert external.agent_card_url == "http://external-a2a:9000/.well-known/agent-card.json"
 
 
+def test_server_selection_never_exposes_a_runtime_owned_tool() -> None:
+    runtime_spec = TEST_REGISTRY.get("delegate_to_agent")
+    assert runtime_spec is not None
+    assert runtime_spec.runtime is True
+    assert TEST_REGISTRY.runtime_server_ids == frozenset({"runtime"})
+    selection = ToolSelection(servers=frozenset({"runtime"}))
+
+    assert selection.selects(runtime_spec) is False
+    engine = PolicyEngine(TEST_REGISTRY, selection)
+    evaluation = engine.evaluate("delegate_to_agent")
+    assert evaluation.selected is False
+    assert evaluation.decision is PolicyDecision.DENY
+    assert evaluation.reason == "not_selected_by_profile"
+    assert engine.exposed_tool_names("runtime") == frozenset()
+
+
 @pytest.mark.parametrize(
     ("content", "expected_fragment"),
     [
         (_valid_profile_mapping(mcp_servers=["ghost"]), "unknown MCP server 'ghost'"),
+        (
+            _valid_profile_mapping(mcp_servers=["runtime"]),
+            "runtime-owned server 'runtime'",
+        ),
         (_valid_profile_mapping(tools=["write_file"]), "unknown Tool 'write_file'"),
         (
             _valid_profile_mapping(mcp_servers=["filesystem", "filesystem"]),
@@ -330,22 +351,21 @@ async def test_resolver_snapshots_selected_tools_model_decisions_and_audit_summa
     assert "sk-secret" not in summary_text
 
 
+def _coordinator_profile_yaml() -> str:
+    return build_profile_yaml(
+        agent_id="coordinator",
+        name="Coordinator",
+        prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
+        tools=["delegate_to_agent"],
+    )
+
+
 async def test_resolver_treats_runtime_delegate_tool_as_selected_without_mcp_endpoint() -> None:
     source = make_test_config_source()
-    source.configs["agent.profile.coordinator"] = ConfigDocument(
-        data_id="agent.profile.coordinator",
-        group="DEFAULT_GROUP",
-        namespace="public",
-        content=build_profile_yaml(
-            agent_id="coordinator",
-            name="Coordinator",
-            prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
-            skills=[],
-            output_schema=NOTES_OUTPUT_SCHEMA,
-            tools=["delegate_to_agent"],
-        ),
-        md5="coordinator-md5",
-        config_type="yaml",
+    source.configs["agent.profile.coordinator"] = make_profile_document(
+        "coordinator", _coordinator_profile_yaml(), md5="coordinator-md5"
     )
     resolver = make_test_resolver(source)
 
@@ -363,19 +383,8 @@ async def test_resolver_treats_runtime_delegate_tool_as_selected_without_mcp_end
 
 async def test_readiness_skips_runtime_delegate_tool_that_has_no_mcp_endpoint() -> None:
     source = make_test_config_source()
-    source.configs["agent.profile.coordinator"] = ConfigDocument(
-        data_id="agent.profile.coordinator",
-        group="DEFAULT_GROUP",
-        namespace="public",
-        content=build_profile_yaml(
-            agent_id="coordinator",
-            name="Coordinator",
-            prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
-            skills=[],
-            output_schema=NOTES_OUTPUT_SCHEMA,
-            tools=["delegate_to_agent"],
-        ),
-        config_type="yaml",
+    source.configs["agent.profile.coordinator"] = make_profile_document(
+        "coordinator", _coordinator_profile_yaml()
     )
     probe = ProfileMcpReadinessProbe(
         resolver=make_test_resolver(source),

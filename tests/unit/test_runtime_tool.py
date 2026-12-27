@@ -1,6 +1,5 @@
 """Runtime Tool delegate_to_agent: selection, MCP-free execution, structured errors and audit."""
 
-from collections.abc import Mapping
 from typing import cast
 
 from pydantic_ai import ModelResponse, ToolCallPart
@@ -12,7 +11,9 @@ from tests.support.fakes import (
     FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    RecordingA2AClient,
     SequentialIdGenerator,
+    make_profile_document,
 )
 from tests.support.fixtures import (
     MINIMAL_OUTPUT_SCHEMA,
@@ -28,10 +29,9 @@ from agent_runtime.application.ports import (
     A2ADelegationResult,
     AgentOutcome,
     AgentTask,
-    ConfigDocument,
 )
 from agent_runtime.application.tool_gate import ToolGate
-from agent_runtime.domain.a2a import A2ATaskState
+from agent_runtime.domain.a2a import A2ATaskState, derive_delegation_key
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
@@ -77,39 +77,6 @@ class ScriptedModel:
         )
 
 
-class RecordingA2AClient:
-    def __init__(
-        self,
-        *,
-        result: A2ADelegationResult | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        self.result = result
-        self.error = error
-        self.calls: list[dict[str, object]] = []
-
-    async def send_message(
-        self,
-        *,
-        agent_card_url: str,
-        message_id: str,
-        text: str,
-        metadata: Mapping[str, str],
-    ) -> A2ADelegationResult:
-        self.calls.append(
-            {
-                "agent_card_url": agent_card_url,
-                "message_id": message_id,
-                "text": text,
-                "metadata": dict(metadata),
-            }
-        )
-        if self.error is not None:
-            raise self.error
-        assert self.result is not None
-        return self.result
-
-
 class CoordinatorHarness:
     def __init__(
         self,
@@ -131,6 +98,7 @@ class CoordinatorHarness:
                     risk_tier=RiskTier.IDEMPOTENT_WRITE,
                     policy=PolicyDecision.ALLOW,
                     verifier="delegate_to_agent",
+                    runtime=True,
                 ),
                 ToolSpec(
                     name="read_text_file",
@@ -142,16 +110,13 @@ class CoordinatorHarness:
         )
         self.gate = ToolGate(policy=PolicyEngine(registry), audit=audit, hitl=hitl)
         source = FakeConfigSource()
-        source.configs["agent.profile.minimal"] = ConfigDocument(
-            data_id="agent.profile.minimal",
-            group="DEFAULT_GROUP",
-            namespace="public",
-            content=build_profile_yaml(
+        source.configs["agent.profile.minimal"] = make_profile_document(
+            "minimal",
+            build_profile_yaml(
                 agent_id="minimal",
                 prompt={"key": TEST_PROMPT_KEY, "label": "latest"},
                 output_schema=MINIMAL_OUTPUT_SCHEMA,
             ),
-            config_type="yaml",
         )
         self.client = client or RecordingA2AClient(
             result=A2ADelegationResult(
@@ -209,6 +174,9 @@ async def test_selected_delegate_tool_executes_without_mcp_and_audits_child_link
         "idempotency_key": call["message_id"],
         "parent_run_id": str(RUN_ID),
     }
+    assert call["message_id"] == derive_delegation_key(
+        parent_run_id=RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call_delegate"
+    )
     tool_return = script.tool_returns[1][0]
     assert tool_return.tool_name == "delegate_to_agent"
     content = tool_return.content
@@ -279,3 +247,86 @@ async def test_unknown_agent_returns_structured_error_and_parent_run_does_not_cr
     assert events[0].payload["target_agent_id"] == "ghost"
     assert events[0].payload["delegation_ok"] is False
     assert events[0].payload["error_code"] == "agent_not_found"
+
+
+async def test_distinct_tool_call_ids_with_identical_task_create_distinct_a2a_messages() -> None:
+    script = ScriptedModel(
+        [
+            [("call_a", "delegate_to_agent", {"agent_id": "minimal", "task": "same task"})],
+            [("call_b", "delegate_to_agent", {"agent_id": "minimal", "task": "same task"})],
+        ]
+    )
+    harness = CoordinatorHarness(script)
+
+    await harness.run()
+
+    assert len(harness.client.calls) == 2
+    first, second = harness.client.calls
+    assert first["text"] == second["text"] == "same task"
+    assert first["message_id"] != second["message_id"]
+    assert first["message_id"] == derive_delegation_key(
+        parent_run_id=RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call_a"
+    )
+    assert second["message_id"] == derive_delegation_key(
+        parent_run_id=RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call_b"
+    )
+
+
+async def test_explicit_same_idempotency_key_reuses_the_same_a2a_message_id() -> None:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_a",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "same task", "idempotency_key": "shared"},
+                )
+            ],
+            [
+                (
+                    "call_b",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "same task", "idempotency_key": "shared"},
+                )
+            ],
+        ]
+    )
+    harness = CoordinatorHarness(script)
+
+    await harness.run()
+
+    assert len(harness.client.calls) == 2
+    first, second = harness.client.calls
+    expected = derive_delegation_key(
+        parent_run_id=RUN_ID, agent_id=AgentId("minimal"), idempotency_key="shared"
+    )
+    assert first["message_id"] == second["message_id"] == expected
+
+
+async def test_invalid_explicit_idempotency_key_returns_structured_error_without_a2a_call() -> None:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_bad_key",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "answer", "idempotency_key": "   "},
+                )
+            ]
+        ]
+    )
+    harness = CoordinatorHarness(script)
+
+    result = await harness.run()
+
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert harness.client.calls == []
+    content = script.tool_returns[1][0].content
+    assert isinstance(content, dict)
+    payload = cast(dict[str, object], content)
+    assert payload["ok"] is False
+    error = cast(dict[str, object], payload["error"])
+    assert error["code"] == "invalid_idempotency_key"
+    events = harness.audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
+    assert events[0].payload["error_code"] == "invalid_idempotency_key"

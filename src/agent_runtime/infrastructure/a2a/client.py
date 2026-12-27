@@ -1,11 +1,12 @@
 """Outbound A2A 1.0 client adapter over a2a-sdk (isolated in infrastructure)."""
 
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import cast
 
 import httpx
 from a2a.client import ClientConfig, ClientFactory
 from a2a.client.card_resolver import parse_agent_card
+from a2a.client.errors import A2AClientError, A2AClientTimeoutError
 from a2a.helpers.proto_helpers import get_data_parts, get_message_text
 from a2a.types.a2a_pb2 import (
     Message,
@@ -43,20 +44,6 @@ def _task_metadata(task: Task) -> dict[str, object]:
     return cast(dict[str, object], MessageToDict(task.metadata))
 
 
-def _normalize_numbers(value: object) -> object:
-    """Restore integral numbers that protobuf Value stores as doubles back to ints."""
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, list):
-        return [_normalize_numbers(item) for item in cast(list[object], value)]
-    if isinstance(value, dict):
-        return {
-            str(key): _normalize_numbers(item)
-            for key, item in cast(dict[object, object], value).items()
-        }
-    return value
-
-
 def _task_output(task: Task) -> dict[str, JsonValue] | None:
     artifact = next(
         (item for item in task.artifacts if item.artifact_id == "output"),
@@ -68,7 +55,7 @@ def _task_output(task: Task) -> dict[str, JsonValue] | None:
         if value is None:
             continue
         try:
-            return to_json_object(_normalize_numbers(value))
+            return to_json_object(value)
         except ValueError as exc:
             raise A2ADelegationProtocolError(
                 "A2A output artifact data is not a JSON object"
@@ -130,11 +117,15 @@ class SdkA2AClient:
                 card_response = await http.get(agent_card_url)
                 card_response.raise_for_status()
                 card_payload: object = card_response.json()
-                card = parse_agent_card(
-                    cast(dict[str, Any], card_payload)
-                    if isinstance(card_payload, dict)
-                    else card_payload  # type: ignore[arg-type]
-                )
+                if not isinstance(card_payload, dict):
+                    raise A2ADelegationProtocolError(
+                        f"A2A Agent Card at {agent_card_url} is invalid: expected a JSON object"
+                    )
+                card = parse_agent_card(cast(dict[str, object], card_payload))
+            except httpx.TimeoutException as exc:
+                raise A2ADelegationTransportError(
+                    f"A2A Agent Card endpoint timed out: {agent_card_url}"
+                ) from exc
             except httpx.HTTPError as exc:
                 raise A2ADelegationTransportError(
                     f"A2A Agent Card endpoint is unreachable: {agent_card_url}"
@@ -164,7 +155,9 @@ class SdkA2AClient:
             try:
                 async for item in client.send_message(request):
                     stream_response = item
-            except httpx.HTTPError as exc:
+            except (A2AClientTimeoutError, httpx.TimeoutException, TimeoutError) as exc:
+                raise A2ADelegationTransportError("A2A SendMessage timed out") from exc
+            except (A2AClientError, httpx.HTTPError) as exc:
                 raise A2ADelegationTransportError(
                     "A2A endpoint is unreachable during SendMessage"
                 ) from exc

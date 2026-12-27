@@ -47,7 +47,6 @@ class DecisionReason(StrEnum):
 
 WRITE_RISK_TIERS = frozenset({RiskTier.IDEMPOTENT_WRITE, RiskTier.NON_IDEMPOTENT_WRITE})
 RESERVED_TOOL_NAMES = frozenset({"final_result", "policy_refusal"})
-RUNTIME_SERVER_ID = "runtime"
 _EXPOSED_DECISIONS = frozenset({PolicyDecision.ALLOW, PolicyDecision.REQUIRE_APPROVAL})
 
 NEXT_ACTION_FOR_REFUSAL = (
@@ -88,7 +87,7 @@ class ToolRegistry:
         self._runtime_server_ids = frozenset(
             server
             for server, items in self._by_server.items()
-            if server == RUNTIME_SERVER_ID or any(item.runtime for item in items)
+            if any(item.runtime for item in items)
         )
 
     @property
@@ -123,7 +122,12 @@ class ToolSelection:
     tools: frozenset[str] = frozenset()
 
     def selects(self, spec: ToolSpec) -> bool:
-        """Whether this selection includes the given Tool (by server or by explicit name)."""
+        """Whether this selection includes the given Tool.
+
+        Runtime-owned Tools are selected only by explicit tool name, never by server id.
+        """
+        if spec.runtime:
+            return spec.name in self.tools
         return spec.server_id in self.servers or spec.name in self.tools
 
 

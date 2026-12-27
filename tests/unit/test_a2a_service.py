@@ -184,7 +184,7 @@ async def test_request_context_builder_extracts_parent_run_id_metadata() -> None
         "child-message-1", "Delegated task", {"parentRunId": str(parent.run.id)}
     )
 
-    context = await builder.build(ServerCallContext(), params=request)  # type: ignore[arg-type]
+    context = await builder.build(ServerCallContext(), params=request)
 
     child = harness.repository.runs_by_id[RunId(context.task_id or "")]
     assert child.parent_run_id == parent.run.id
@@ -197,7 +197,7 @@ async def test_request_context_builder_maps_invalid_parent_run_to_invalid_params
     request = _send_request("child-message-bad", "Delegated task", {"parent_run_id": "not-a-uuid"})
 
     with pytest.raises(InvalidParamsError, match="parent_run_id"):
-        await builder.build(ServerCallContext(), params=request)  # type: ignore[arg-type]
+        await builder.build(ServerCallContext(), params=request)
 
 
 async def test_wait_for_outcome_stops_on_waiting_hitl_run() -> None:
