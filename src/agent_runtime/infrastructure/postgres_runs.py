@@ -230,6 +230,18 @@ class PostgresRunRepository:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
 
+    async def get_by_idempotency_key(
+        self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
+    ) -> Run | None:
+        """Fetch a Run by its agent-scoped idempotency key."""
+        stmt = select(runs_table).where(
+            runs_table.c.agent_id == str(agent_id),
+            runs_table.c.task_id == str(idempotency_key),
+        )
+        async with self._engine.connect() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
     async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
         """Atomically claim the oldest queued Run of one agent and mark it running."""
         next_queued = (

@@ -5,4 +5,5 @@ set -eu
 if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
   alembic upgrade head
 fi
-exec uvicorn agent_runtime.composition:create_app --factory --host 0.0.0.0 --port 8000
+# Serve the loopback-published HTTP API (:8000) and internal-only A2A server (A2A_PORT).
+exec python -m agent_runtime.server

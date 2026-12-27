@@ -6,6 +6,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src" / "agent_runtime"
 CORE_PACKAGES = ("domain", "application")
 FORBIDDEN_TOP_LEVEL = {
+    "a2a",
     "alembic",
     "asyncpg",
     "fastapi",

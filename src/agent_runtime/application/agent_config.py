@@ -9,7 +9,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from agent_runtime.application.errors import AgentConfigurationError
-from agent_runtime.application.ports import ConfigDocument, ConfigurationSource, PromptDocument
+from agent_runtime.application.ports import (
+    AgentCardProfile,
+    ConfigDocument,
+    ConfigurationSource,
+    PromptDocument,
+)
 from agent_runtime.domain.agent_config import (
     AgentId,
     AgentProfile,
@@ -150,6 +155,7 @@ class _AgentProfileModel(BaseModel):
 
     id: str = Field(min_length=1)
     name: str | None = Field(default=None, min_length=1)
+    description: str | None = Field(default=None, min_length=1, max_length=1024)
     prompt: _PromptRefModel
     output_schema: dict[str, object]
     skills: list[_SkillRefModel] = Field(default_factory=list[_SkillRefModel])
@@ -157,7 +163,7 @@ class _AgentProfileModel(BaseModel):
     tools: list[str] = Field(default_factory=list[str])
     model: _ModelModel | None = None
 
-    @field_validator("id", "name")
+    @field_validator("id", "name", "description")
     @classmethod
     def _must_not_be_blank(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
@@ -296,6 +302,7 @@ def parse_agent_profile(
     return AgentProfile(
         id=requested_agent_id,
         name=model.name or model.id,
+        description=model.description or "",
         prompt=prompt,
         output_schema=output_schema,
         model=_resolve_model(model.model, default_model),
@@ -419,6 +426,15 @@ class AgentConfigResolver:
         """Return required MCP Server ids for an Agent Profile without loading instructions."""
         _, _, profile = await self._load_profile(agent_id)
         return self._required_servers(profile)
+
+    async def get_agent_card_profile(self, agent_id: AgentId) -> AgentCardProfile:
+        """Return Agent Profile identity/description for the A2A Agent Card."""
+        _, _, profile = await self._load_profile(agent_id)
+        return AgentCardProfile(
+            agent_id=agent_id,
+            name=profile.name,
+            description=profile.description or profile.name,
+        )
 
     async def _load_profile(self, agent_id: AgentId) -> tuple[str, ConfigDocument, AgentProfile]:
         data_id = profile_data_id(agent_id)
