@@ -1,5 +1,7 @@
 """Behavior of the Nacos v3 adapter through its public methods and a fake HTTP server."""
 
+import io
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs
@@ -7,7 +9,9 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+from agent_runtime.application.errors import ConfigurationUnavailableError
 from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
+from agent_runtime.domain.agent_config import PromptVariable
 from agent_runtime.infrastructure.nacos import (
     NacosConfigClient,
     NacosError,
@@ -27,11 +31,11 @@ class FakeNacosState:
     configs: dict[tuple[str, str, str], str] = field(
         default_factory=dict[tuple[str, str, str], str]
     )
-    prompts: dict[tuple[str, str | None], str] = field(
-        default_factory=dict[tuple[str, str | None], str]
+    prompts: dict[tuple[str, str | None], dict[str, object]] = field(
+        default_factory=dict[tuple[str, str | None], dict[str, object]]
     )
-    skills: dict[tuple[str, str | None], str] = field(
-        default_factory=dict[tuple[str, str | None], str]
+    skills: dict[tuple[str, str | None], bytes] = field(
+        default_factory=dict[tuple[str, str | None], bytes]
     )
     fail_login: bool = False
     expire_first_token: bool = False
@@ -118,35 +122,41 @@ def _make_handler(state: FakeNacosState) -> Callable[[httpx.Request], httpx.Resp
                     "type": "yaml",
                 }
             )
-        if path == "/nacos/v3/admin/ai/prompt/version":
-            key = (str(params.get("promptKey", "")), params.get("version"))
-            template = state.prompts.get((key[0], key[1]))
-            if template is None:
+        if path == "/nacos/v3/client/ai/prompt":
+            lookup = params.get("version") or params.get("label")
+            key = (str(params.get("promptKey", "")), lookup)
+            prompt = state.prompts.get((key[0], key[1]))
+            if prompt is None:
                 return _envelope(
                     "Prompt not found", code=20004, message="resource not found", status=404
                 )
+            resolved = "1.0.0" if lookup in (None, "latest") else lookup
             return _envelope(
                 {
                     "promptKey": key[0],
-                    "version": key[1] or "1.0.0",
-                    "template": template,
+                    "version": resolved,
+                    "template": prompt.get("template", ""),
                     "md5": "prompt-md5",
+                    "variables": prompt.get("variables", []),
                 }
             )
-        if path == "/nacos/v3/admin/ai/skills/version":
-            key = (str(params.get("skillName", "")), params.get("version"))
-            skill_md = state.skills.get((key[0], key[1]))
-            if skill_md is None:
+        if path == "/nacos/v3/client/ai/skills":
+            lookup = params.get("version") or params.get("label")
+            key = (str(params.get("name", "")), lookup)
+            package = state.skills.get((key[0], key[1]))
+            if package is None:
                 return _envelope(
                     "Skill not found", code=20004, message="resource not found", status=404
                 )
-            return _envelope(
-                {
-                    "name": key[0],
-                    "version": key[1],
-                    "skillMd": skill_md,
-                    "resource": {},
-                }
+            resolved = "1.0.0" if lookup in (None, "latest") else lookup
+            return httpx.Response(
+                200,
+                content=package,
+                headers={
+                    "content-type": "application/zip",
+                    "X-Nacos-Skill-Md5": "skill-md5",
+                    "X-Nacos-Skill-Resolved-Version": resolved,
+                },
             )
         return httpx.Response(404, json={"code": 20004, "message": "not found", "data": None})
 
@@ -281,9 +291,22 @@ async def test_check_available_requires_ready_nacos_and_authenticated_config_acc
     await failing_login_client.aclose()
 
 
-async def test_get_prompt_reads_versioned_prompt_registry() -> None:
+def _skill_zip(skill_md: str, *, prefix: str = "sample-skill/") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"{prefix}SKILL.md", skill_md)
+        archive.writestr(f"{prefix}references/extra.md", "extra reference\n")
+    return buffer.getvalue()
+
+
+async def test_get_prompt_reads_published_prompt_with_variables_from_client_api() -> None:
     state = FakeNacosState()
-    state.prompts[("notes-prompt", "1.0.0")] = "Summarize {{topic}}"
+    state.prompts[("notes-prompt", "1.0.0")] = {
+        "template": "Summarize {{topic}}",
+        "variables": [
+            {"name": "topic", "defaultValue": "notes", "description": "topic to summarize"}
+        ],
+    }
     client = NacosConfigClient(
         url="http://nacos.test:8848",
         namespace="test-ns",
@@ -303,21 +326,47 @@ async def test_get_prompt_reads_versioned_prompt_registry() -> None:
     assert prompt.version == "1.0.0"
     assert prompt.template == "Summarize {{topic}}"
     assert prompt.md5 == "prompt-md5"
+    assert prompt.variables == (
+        PromptVariable(name="topic", default_value="notes", description="topic to summarize"),
+    )
     assert missing is None
 
     prompt_requests = [
-        request
-        for request in state.requests
-        if request.url.path == "/nacos/v3/admin/ai/prompt/version"
+        request for request in state.requests if request.url.path == "/nacos/v3/client/ai/prompt"
     ]
     assert prompt_requests[0].url.params["namespaceId"] == "test-ns"
     assert prompt_requests[0].url.params["promptKey"] == "notes-prompt"
     assert prompt_requests[0].url.params["version"] == "1.0.0"
 
 
-async def test_get_skill_reads_versioned_skill_registry() -> None:
+async def test_get_prompt_passes_label_when_version_is_absent() -> None:
     state = FakeNacosState()
-    state.skills[("note-reader", "1.0.0")] = "# Skill\nRead the notes."
+    state.prompts[("notes-prompt", "latest")] = {"template": "Latest prompt", "variables": []}
+    client = NacosConfigClient(
+        url="http://nacos.test:8848",
+        namespace="test-ns",
+        group="TEST_GROUP",
+        username="nacos",
+        password="test-password",
+        timeout_s=1.0,
+        transport=httpx.MockTransport(_make_handler(state)),
+    )
+
+    prompt = await client.get_prompt("notes-prompt", label="latest")
+    await client.aclose()
+
+    assert prompt is not None
+    assert prompt.template == "Latest prompt"
+    prompt_requests = [
+        request for request in state.requests if request.url.path == "/nacos/v3/client/ai/prompt"
+    ]
+    assert prompt_requests[0].url.params["label"] == "latest"
+    assert "version" not in prompt_requests[0].url.params
+
+
+async def test_get_skill_reads_published_skill_zip_from_client_api() -> None:
+    state = FakeNacosState()
+    state.skills[("note-reader", "1.0.0")] = _skill_zip("# Skill\nRead the notes.")
     client = NacosConfigClient(
         url="http://nacos.test:8848",
         namespace="test-ns",
@@ -336,16 +385,45 @@ async def test_get_skill_reads_versioned_skill_registry() -> None:
     assert skill.name == "note-reader"
     assert skill.version == "1.0.0"
     assert skill.content == "# Skill\nRead the notes."
+    assert skill.md5 == "skill-md5"
     assert missing is None
 
     skill_requests = [
-        request
-        for request in state.requests
-        if request.url.path == "/nacos/v3/admin/ai/skills/version"
+        request for request in state.requests if request.url.path == "/nacos/v3/client/ai/skills"
     ]
     assert skill_requests[0].url.params["namespaceId"] == "test-ns"
-    assert skill_requests[0].url.params["skillName"] == "note-reader"
+    assert skill_requests[0].url.params["name"] == "note-reader"
     assert skill_requests[0].url.params["version"] == "1.0.0"
+
+
+async def test_get_skill_supports_label_and_rejects_invalid_zip() -> None:
+    state = FakeNacosState()
+    state.skills[("note-reader", "latest")] = _skill_zip("# Latest\nBody", prefix="")
+    client = NacosConfigClient(
+        url="http://nacos.test:8848",
+        namespace="test-ns",
+        group="TEST_GROUP",
+        username="nacos",
+        password="test-password",
+        timeout_s=1.0,
+        transport=httpx.MockTransport(_make_handler(state)),
+    )
+
+    skill = await client.get_skill("note-reader", label="latest")
+    assert skill is not None
+    assert skill.content == "# Latest\nBody"
+    assert skill.version == "1.0.0"
+
+    state.skills[("broken-skill", "1.0.0")] = b"not a zip"
+    with pytest.raises(NacosError, match="invalid Skill package"):
+        await client.get_skill("broken-skill", version="1.0.0")
+    await client.aclose()
+
+    skill_requests = [
+        request for request in state.requests if request.url.path == "/nacos/v3/client/ai/skills"
+    ]
+    assert skill_requests[0].url.params["label"] == "latest"
+    assert "version" not in skill_requests[0].url.params
 
 
 async def test_get_config_raises_nacos_error_on_server_failure() -> None:
@@ -360,8 +438,10 @@ async def test_get_config_raises_nacos_error_on_server_failure() -> None:
         transport=httpx.MockTransport(_make_handler(state)),
     )
 
-    with pytest.raises(NacosError):
+    with pytest.raises(NacosError) as exc_info:
         await client.get_config("agent.profile.notes")
+    assert isinstance(exc_info.value, ConfigurationUnavailableError)
+    assert exc_info.value.code == "nacos_unavailable"
     await client.aclose()
 
 
@@ -386,9 +466,9 @@ async def test_nacos_readiness_probe_reflects_config_source_availability() -> No
             return None
 
         async def get_skill(
-            self, skill_name: str, *, version: str | None = None
+            self, skill_name: str, *, version: str | None = None, label: str | None = None
         ) -> SkillDocument | None:
-            del skill_name, version
+            del skill_name, version, label
             return None
 
     source = FakeSource()

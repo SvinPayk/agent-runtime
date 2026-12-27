@@ -6,9 +6,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import NewType
 
+from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
+from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.reports import NotesReport
-
-type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 RunId = NewType("RunId", str)
 IdempotencyKey = NewType("IdempotencyKey", str)
@@ -141,8 +141,10 @@ class RunDraft:
     """Fields needed to persist a newly submitted queued Run."""
 
     id: RunId
+    agent_id: AgentId
     idempotency_key: IdempotencyKey
     input: str
+    profile_snapshot: ProfileSnapshot
     budget: RunBudget
     created_at: datetime
 
@@ -152,6 +154,7 @@ class Run:
     """Persisted Run aggregate as seen by the application layer."""
 
     id: RunId
+    agent_id: AgentId
     idempotency_key: IdempotencyKey
     input: str
     status: RunStatus
@@ -163,4 +166,5 @@ class Run:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    profile_snapshot: ProfileSnapshot | None = None
     conversation: JsonValue | None = None

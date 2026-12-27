@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from dataclasses import replace
 
 from tests.support.fakes import (
     FakeClock,
@@ -9,6 +10,7 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     make_keyed_draft,
 )
+from tests.support.fixtures import TEST_COMPOSED_INSTRUCTIONS
 
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.ports import (
@@ -90,6 +92,8 @@ async def test_process_next_runs_queued_run_and_persists_typed_outcome() -> None
     assert task.run_id == run_id
     assert task.idempotency_key == "work-key"
     assert task.input == "Read notes"
+    assert task.agent_id == "default"
+    assert task.instructions == TEST_COMPOSED_INSTRUCTIONS
     assert task.budget.max_steps > 0
 
     completed = repository.runs_by_id[run_id]
@@ -204,6 +208,26 @@ async def test_process_next_fails_queued_run_when_nacos_is_unavailable_without_r
     assert failed.finished_at is not None
     assert runner.tasks == []
     assert config.availability_checks == 1
+
+
+async def test_process_next_fails_legacy_run_without_snapshot_without_fallback() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "legacy-key")
+    repository.runs_by_id[run_id] = replace(repository.runs_by_id[run_id], profile_snapshot=None)
+    runner = ScriptedRunner(error=AssertionError("must not be called"))
+    config = FakeConfigSource(available=False)
+    worker = RunWorker(repository, runner, clock, config)
+
+    processed = await worker.process_next()
+
+    assert processed is True
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "run_snapshot_missing"
+    assert runner.tasks == []
+    assert config.availability_checks == 0
 
 
 async def test_process_next_returns_false_when_queue_is_empty() -> None:

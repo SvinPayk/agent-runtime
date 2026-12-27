@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
 from agent_runtime.domain.reports import NotesReport
@@ -55,6 +56,7 @@ class PromptDocument:
     version: str
     template: str
     md5: str | None = None
+    variables: tuple[PromptVariable, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +66,14 @@ class SkillDocument:
     name: str
     content: str
     version: str | None = None
+    md5: str | None = None
 
 
 class ConfigurationSource(Protocol):
-    """Reads configuration, Prompts and Skills from the external configuration source."""
+    """Reads configuration, Prompts and Skills from the external configuration source.
+
+    Methods raise ConfigurationUnavailableError when the source is unreachable or unusable.
+    """
 
     async def check_available(self) -> bool:
         """Return True when the configuration source is reachable and usable."""
@@ -80,13 +86,13 @@ class ConfigurationSource(Protocol):
     async def get_prompt(
         self, prompt_key: str, *, version: str | None = None, label: str | None = None
     ) -> PromptDocument | None:
-        """Return a Prompt version, or None when it does not exist."""
+        """Return a published Prompt version, or None when it does not exist."""
         ...
 
     async def get_skill(
-        self, skill_name: str, *, version: str | None = None
+        self, skill_name: str, *, version: str | None = None, label: str | None = None
     ) -> SkillDocument | None:
-        """Return a Skill, or None when it does not exist."""
+        """Return a published Skill package, or None when it does not exist."""
         ...
 
 
@@ -108,12 +114,14 @@ class IdGenerator(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AgentTask:
-    """Task handed to the agent runner for one Run."""
+    """Task handed to the agent runner for one Run, including its snapshotted instructions."""
 
     run_id: RunId
     idempotency_key: IdempotencyKey
     input: str
     budget: RunBudget
+    agent_id: AgentId
+    instructions: str
 
 
 @dataclass(frozen=True, slots=True)

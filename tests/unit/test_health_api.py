@@ -4,17 +4,19 @@ import httpx
 from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
-    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_test_config_source,
 )
 
 from agent_runtime.api.app import build_app
+from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
+from agent_runtime.domain.agent_config import AgentId
 
 
 class RecordingProbe:
@@ -34,8 +36,15 @@ def _app(probe: RecordingProbe) -> FastAPI:
     ids = SequentialIdGenerator()
     audit_service = AuditService(InMemoryAuditRepository(), clock)
     hitl_service = HitlService(InMemoryHitlRepository(), clock, ids)
+    config_source = make_test_config_source()
     service = RunService(
-        InMemoryRunRepository(clock), clock, ids, audit_service, FakeConfigSource()
+        InMemoryRunRepository(clock),
+        clock,
+        ids,
+        audit_service,
+        config_source,
+        AgentConfigResolver(config_source),
+        AgentId("default"),
     )
     return build_app(
         probe=probe,

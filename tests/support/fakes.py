@@ -1,5 +1,6 @@
 """Deterministic in-memory fakes for application and API tests."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -57,15 +58,17 @@ class InMemoryRunRepository:
 
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.runs_by_id: dict[str, Run] = {}
-        self.runs_by_key: dict[str, str] = {}
+        self.runs_by_key: dict[tuple[str, str], str] = {}
         self._clock = clock or FakeClock()
 
     async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
-        existing_id = self.runs_by_key.get(draft.idempotency_key)
+        conflict_key = (str(draft.agent_id), str(draft.idempotency_key))
+        existing_id = self.runs_by_key.get(conflict_key)
         if existing_id is not None:
             return self.runs_by_id[existing_id], False
         run = Run(
             id=draft.id,
+            agent_id=draft.agent_id,
             idempotency_key=draft.idempotency_key,
             input=draft.input,
             status=RunStatus.QUEUED,
@@ -77,9 +80,10 @@ class InMemoryRunRepository:
             created_at=draft.created_at,
             updated_at=draft.created_at,
             finished_at=None,
+            profile_snapshot=draft.profile_snapshot,
         )
         self.runs_by_id[draft.id] = run
-        self.runs_by_key[draft.idempotency_key] = draft.id
+        self.runs_by_key[conflict_key] = draft.id
         return run, True
 
     async def get(self, run_id: RunId) -> Run | None:
@@ -253,14 +257,48 @@ class FakeConfigSource:
         *,
         available: bool = True,
         configs: dict[str, ConfigDocument] | None = None,
-        prompts: dict[tuple[str, str | None], PromptDocument] | None = None,
-        skills: dict[tuple[str, str | None], SkillDocument] | None = None,
+        prompts: dict[tuple[str, str], PromptDocument] | None = None,
+        prompt_labels: dict[tuple[str, str], str] | None = None,
+        skills: dict[tuple[str, str], SkillDocument] | None = None,
+        skill_labels: dict[tuple[str, str], str] | None = None,
     ) -> None:
         self.available = available
         self.configs = configs or {}
         self.prompts = prompts or {}
+        self.prompt_labels = prompt_labels or {}
         self.skills = skills or {}
+        self.skill_labels = skill_labels or {}
         self.availability_checks = 0
+
+    def add_prompt(self, prompt: PromptDocument, *, label: str | None = None) -> None:
+        self.prompts[(prompt.key, prompt.version)] = prompt
+        if label is not None:
+            self.prompt_labels[(prompt.key, label)] = prompt.version
+
+    def add_skill(self, skill: SkillDocument, *, label: str | None = None) -> None:
+        assert skill.version is not None
+        self.skills[(skill.name, skill.version)] = skill
+        if label is not None:
+            self.skill_labels[(skill.name, label)] = skill.version
+
+    def _resolve_version(
+        self,
+        table: Mapping[tuple[str, str], object],
+        labels: dict[tuple[str, str], str],
+        name: str,
+        version: str | None,
+        label: str | None,
+    ) -> str | None:
+        if version is not None:
+            return version if (name, version) in table else None
+        if label is not None:
+            resolved = labels.get((name, label))
+            if resolved is not None:
+                return resolved
+            if label != "latest":
+                return None
+        versions = sorted(key[1] for key in table if key[0] == name)
+        return versions[-1] if versions else None
 
     async def check_available(self) -> bool:
         self.availability_checks += 1
@@ -274,26 +312,95 @@ class FakeConfigSource:
     async def get_prompt(
         self, prompt_key: str, *, version: str | None = None, label: str | None = None
     ) -> PromptDocument | None:
-        del label
         if not self.available:
             return None
-        return self.prompts.get((prompt_key, version))
+        resolved = self._resolve_version(
+            self.prompts, self.prompt_labels, prompt_key, version, label
+        )
+        if resolved is None:
+            return None
+        return self.prompts.get((prompt_key, resolved))
 
     async def get_skill(
-        self, skill_name: str, *, version: str | None = None
+        self, skill_name: str, *, version: str | None = None, label: str | None = None
     ) -> SkillDocument | None:
         if not self.available:
             return None
-        return self.skills.get((skill_name, version))
+        resolved = self._resolve_version(self.skills, self.skill_labels, skill_name, version, label)
+        if resolved is None:
+            return None
+        return self.skills.get((skill_name, resolved))
+
+
+def make_test_config_source(*, available: bool = True) -> FakeConfigSource:
+    """Build a FakeConfigSource seeded with the standard unit-test profile/prompt/skills."""
+    from tests.support.fixtures import (
+        TEST_AGENT_ID,
+        TEST_PROFILE_MD5,
+        TEST_PROFILE_YAML,
+        TEST_PROMPT_KEY,
+        TEST_PROMPT_MD5,
+        TEST_PROMPT_TEMPLATE,
+        TEST_PROMPT_VARIABLES,
+        TEST_PROMPT_VERSION,
+        TEST_SKILL_A_CONTENT,
+        TEST_SKILL_A_NAME,
+        TEST_SKILL_B_CONTENT,
+        TEST_SKILL_B_NAME,
+        TEST_SKILL_VERSION,
+    )
+
+    source = FakeConfigSource(available=available)
+    source.configs[f"agent.profile.{TEST_AGENT_ID}"] = ConfigDocument(
+        data_id=f"agent.profile.{TEST_AGENT_ID}",
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=TEST_PROFILE_YAML,
+        md5=TEST_PROFILE_MD5,
+        config_type="yaml",
+    )
+    source.add_prompt(
+        PromptDocument(
+            key=TEST_PROMPT_KEY,
+            version=TEST_PROMPT_VERSION,
+            template=TEST_PROMPT_TEMPLATE,
+            md5=TEST_PROMPT_MD5,
+            variables=TEST_PROMPT_VARIABLES,
+        ),
+        label="latest",
+    )
+    source.add_skill(
+        SkillDocument(
+            name=TEST_SKILL_A_NAME,
+            content=TEST_SKILL_A_CONTENT,
+            version=TEST_SKILL_VERSION,
+            md5="md5-unit-skill-0",
+        ),
+        label="latest",
+    )
+    source.add_skill(
+        SkillDocument(
+            name=TEST_SKILL_B_NAME,
+            content=TEST_SKILL_B_CONTENT,
+            version=TEST_SKILL_VERSION,
+            md5="md5-unit-skill-1",
+        ),
+        label="latest",
+    )
+    return source
 
 
 def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunDraft:
     """Build a RunDraft for repository fakes in worker tests."""
+    from tests.support.fixtures import TEST_AGENT_ID, make_test_snapshot
+
     spec = parse_task(task=task, idempotency_key=key)
     return RunDraft(
         id=RunId(run_id),
         idempotency_key=IdempotencyKey(spec.idempotency_key),
         input=spec.task,
+        agent_id=TEST_AGENT_ID,
+        profile_snapshot=make_test_snapshot(),
         budget=RunBudget(),
         created_at=clock.now(),
     )
@@ -308,4 +415,5 @@ __all__ = [
     "InMemoryRunRepository",
     "SequentialIdGenerator",
     "make_keyed_draft",
+    "make_test_config_source",
 ]

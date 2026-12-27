@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.api.app import Lifespan, build_app
+from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import AgentRunner, DependencyProbe
@@ -15,6 +16,7 @@ from agent_runtime.application.readiness import CompositeReadinessProbe
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.agent_config import parse_agent_id
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
@@ -70,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         toolsets=toolsets,
         gate=tool_gate,
     )
+    agent_config = AgentConfigResolver(nacos_source)
 
     run_service = RunService(
         repository=repository,
@@ -77,6 +80,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ids=ids,
         audit=audit_service,
         config_source=nacos_source,
+        agent_config=agent_config,
+        default_agent_id=parse_agent_id(resolved.agent_id),
     )
     worker = RunWorker(
         repository=repository,

@@ -44,6 +44,7 @@ class SubmitRunRequest(BaseModel):
 
     task: str
     idempotency_key: str
+    agent_id: str | None = None
 
 
 class SubmitRunResponse(BaseModel):
@@ -83,6 +84,7 @@ class RunResponse(BaseModel):
     """GET /runs/{run_id} body: status, output, usage and error."""
 
     run_id: str
+    agent_id: str
     status: RunStatus
     output: NotesReport | None
     usage: RunUsageResponse
@@ -96,6 +98,7 @@ class RunResponse(BaseModel):
         """Map a domain Run to the API schema."""
         return cls(
             run_id=str(run.id),
+            agent_id=str(run.agent_id),
             status=run.status,
             output=run.output,
             usage=RunUsageResponse.from_usage(run.usage),

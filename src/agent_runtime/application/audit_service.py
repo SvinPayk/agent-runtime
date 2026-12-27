@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 
 from agent_runtime.application.ports import AuditRepository, Clock
+from agent_runtime.domain.agent_config import profile_snapshot_audit_summary
 from agent_runtime.domain.audit import (
     ACTOR_RUNTIME,
     ACTOR_USER,
@@ -11,7 +12,7 @@ from agent_runtime.domain.audit import (
     AuditEventType,
 )
 from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
-from agent_runtime.domain.json import sanitize_json_object
+from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.runs import Run, RunId
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
@@ -48,13 +49,19 @@ class AuditService:
         return await self._repository.append(draft)
 
     async def record_run_created(self, run: Run) -> AuditEvent:
-        """Record that a client created a new Run."""
+        """Record that a client created a new Run with its agent and snapshot metadata."""
+        payload: dict[str, JsonValue] = {
+            "status": run.status.value,
+            "agent_id": str(run.agent_id),
+        }
+        if run.profile_snapshot is not None:
+            payload["profile_snapshot"] = profile_snapshot_audit_summary(run.profile_snapshot)
         return await self.record_event(
             event_type=AuditEventType.RUN_CREATED,
             actor=ACTOR_USER,
             run_id=run.id,
             task_id=str(run.idempotency_key),
-            payload={"status": run.status.value},
+            payload=payload,
         )
 
     async def record_policy_denied(
