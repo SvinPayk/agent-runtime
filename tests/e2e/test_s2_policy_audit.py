@@ -190,14 +190,19 @@ def _assert_model_sees_only_exposed_tools(request_body: dict[str, object]) -> No
     assert visible & FORBIDDEN_TOOLS == set()
 
 
-def test_ready_checks_database_and_both_mcp_servers() -> None:
+def test_ready_checks_database_both_mcp_servers_and_nacos() -> None:
     with _client() as client:
         response = client.get("/ready")
 
     assert response.status_code == 200, response.text
     body = cast(dict[str, object], response.json())
     assert body["status"] == "ready"
-    assert body["checks"] == {"database": "ok", "mcp": "ok", "mcp_memory": "ok"}
+    assert body["checks"] == {
+        "database": "ok",
+        "mcp": "ok",
+        "mcp_memory": "ok",
+        "nacos": "ok",
+    }
 
 
 def test_write_attempt_pauses_for_approval_and_does_not_touch_memory(stub: RunningStub) -> None:

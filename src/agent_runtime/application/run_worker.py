@@ -5,12 +5,16 @@ import logging
 from dataclasses import replace
 from datetime import datetime
 
-from agent_runtime.application.errors import AgentExecutionError
+from agent_runtime.application.errors import (
+    AgentExecutionError,
+    ConfigurationUnavailableError,
+)
 from agent_runtime.application.ports import (
     AgentPausedOutcome,
     AgentRunner,
     AgentTask,
     Clock,
+    ConfigurationSource,
     RunRepository,
 )
 from agent_runtime.domain.runs import Run, RunError, RunUsage
@@ -26,11 +30,13 @@ class RunWorker:
         repository: RunRepository,
         runner: AgentRunner,
         clock: Clock,
+        config_source: ConfigurationSource,
         poll_interval_s: float = 0.25,
     ) -> None:
         self._repository = repository
         self._runner = runner
         self._clock = clock
+        self._config_source = config_source
         self._poll_interval_s = poll_interval_s
 
     async def process_next(self) -> bool:
@@ -41,18 +47,27 @@ class RunWorker:
 
         started_at = self._clock.now()
         try:
+            if run.profile_snapshot is None:
+                raise AgentExecutionError(
+                    "run_snapshot_missing",
+                    "Run has no Agent Profile snapshot; it cannot be executed without fallback",
+                )
+            if not await self._config_source.check_available():
+                raise ConfigurationUnavailableError()
             outcome = await self._runner.run(
                 AgentTask(
                     run_id=run.id,
                     idempotency_key=run.idempotency_key,
                     input=run.input,
                     budget=run.budget,
+                    agent_id=run.agent_id,
+                    instructions=run.profile_snapshot.instructions,
                 )
             )
         except asyncio.CancelledError:
             await self._requeue_after_cancel(run)
             raise
-        except AgentExecutionError as exc:
+        except (AgentExecutionError, ConfigurationUnavailableError) as exc:
             await self._fail(
                 run,
                 error=RunError(code=exc.code, message=exc.message),

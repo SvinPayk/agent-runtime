@@ -27,6 +27,8 @@ def _settings(postgres_port: int, mcp_port: int) -> Settings:
         readiness_timeout_s=0.5,
         mcp_filesystem_url=f"http://127.0.0.1:{mcp_port}/mcp",
         worker_poll_interval_s=0.05,
+        nacos_url=f"http://127.0.0.1:{_unused_local_port()}",
+        nacos_password=SecretStr("test-nacos-password"),
     )
 
 
@@ -44,7 +46,7 @@ async def test_ready_returns_503_when_postgres_and_mcp_are_unreachable() -> None
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "checks": {"database": "unavailable", "mcp": "unavailable"},
+        "checks": {"database": "unavailable", "mcp": "unavailable", "nacos": "unavailable"},
     }
 
 
@@ -81,7 +83,12 @@ async def test_ready_checks_memory_when_memory_url_is_configured() -> None:
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "checks": {"database": "unavailable", "mcp": "unavailable", "mcp_memory": "unavailable"},
+        "checks": {
+            "database": "unavailable",
+            "mcp": "unavailable",
+            "mcp_memory": "unavailable",
+            "nacos": "unavailable",
+        },
     }
 
 

@@ -57,17 +57,21 @@ def run(
         str | None,
         typer.Option("--key", help="Idempotency key; a unique key is generated when omitted."),
     ] = None,
+    agent: Annotated[
+        str | None,
+        typer.Option("--agent", help="Agent Profile id; defaults to the container profile."),
+    ] = None,
     base_url: UrlOption = DEFAULT_BASE_URL,
 ) -> None:
     """Submit a Task via POST /runs and print the Run id and status."""
     base = base_url.rstrip("/")
     idempotency_key = key if key is not None else f"cli-{uuid4().hex}"
+    payload: dict[str, str] = {"task": task, "idempotency_key": idempotency_key}
+    if agent is not None:
+        payload["agent_id"] = agent
     try:
         with httpx.Client(base_url=base, timeout=10.0) as client:
-            response = client.post(
-                "/runs",
-                json={"task": task, "idempotency_key": idempotency_key},
-            )
+            response = client.post("/runs", json=payload)
     except httpx.HTTPError as exc:
         typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
         raise typer.Exit(code=1) from exc

@@ -1,4 +1,4 @@
-# Гайд: как запустить и проверить Agent Runtime (S0–S2)
+# Гайд: как запустить и проверить Agent Runtime (S0–S2.5a-2)
 
 Практическое руководство по текущему состоянию проекта. Подробные детали и таблица переменных — в [README.md](README.md), план — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), решения — в [docs/adr/](docs/adr/).
 
@@ -9,10 +9,14 @@
 | **S0** | Docker-стенд: `agent-runtime` (FastAPI + CLI) и `postgres`; `/health`, `/ready`; Alembic-миграции; гейты качества. |
 | **S1** | Run по HTTP API/CLI: `POST /runs` → фоновая обработка моделью → `GET /runs/{id}`; чтение демо-заметок через `mcp-filesystem` (read-only); типизированный `NotesReport`; повторный `idempotency_key` возвращает тот же Run. |
 | **S2** | Реестр инструментов `config/tools.yaml` (deny-by-default), `PolicyEngine` + `ToolGate`, структурированный отказ для скрытых/запрещённых Tool, `mcp-memory` (чтение разрешено, write требует Approval), pending HITL-очередь, append-only `audit_events` под restricted-ролью Postgres, `GET /runs/{id}/audit`, `GET /hitl?status=pending`, CLI `audit`/`inbox`. |
+| **S2.5a-1** | Локальный Nacos 3.3.1 как Docker-ресурс (профиль `s2.5`, свой Dockerfile, named volume `nacos-data`, healthcheck, non-root), порт чтения конфигурации в `application` и Nacos v3 адаптер в `infrastructure` (логин/`accessToken`, config, AI Prompt/Skill Registry), проверка `nacos` в `/ready`, явная ошибка `nacos_unavailable` для новых Runs при недоступном Nacos. |
+| **S2.5a-2** | Prompt, Skill и Agent Profile управляются в Nacos (AI Prompt/Skill Registry + Config Center) без текстов инструкций в коде; итоговые инструкции Run собираются детерминированно (Prompt + Skills в объявленном порядке, подстановка переменных); Run хранит `agent_id` и снимок профиля/промпта/скиллов (версии/хэши/инструкции); `POST /runs` принимает опциональный `agent_id`, идемпотентность ограничена `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id` и сводку снимка без текстов и секретов. |
 
 Важно понимать границы текущего состояния:
 
-- Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются**: Run останавливается в `waiting_hitl`, создаётся pending Approval. Одобрение/отклонение и resume Run появятся в S4.
+- **Инструкций и промптов в production-коде нет**: `src/`, `config/`, `examples/` не содержат текстов инструкций, имени `notes_agent` и демо-сценария заметок; это проверяет тест-гард `tests/unit/test_no_instructions.py`. Демо-конфигурация заметок вводится в Nacos по шагам раздела 3.2 (Prompt `notes-base`, Skills `notes-reading`/`knowledge-graph`, Agent Profile `agent.profile.default`). Без профиля/промпта/скилла в Nacos новый Run не создаётся: возвращается структурированная ошибка `503`, fallback-инструкций нет.
+- `NotesReport` пока остаётся переходным типизированным output; JSON Schema результата, выбор Tool и модели из профиля — следующие тикеты S2.5a (#15–#16). Агент в этом тикете по-прежнему видит разрешённые `config/tools.yaml` Tool.
+- Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются**: Run останавливается в `waiting_hitl`, создаётся pending Approval. Одобрение/отклонение и resume Run появятся в S4; снимок ожидающего Run уже сохранён в `runs.profile_snapshot`.
 - Ledger/Lease/read-after-crash — S3; бюджеты, отмена, Langfuse и мини-eval — S5.
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
 
@@ -40,23 +44,39 @@ LLM_MODEL=deepseek-flash
 
 MCP_FILESYSTEM_URL=http://mcp-filesystem:3001/mcp
 MCP_MEMORY_URL=http://mcp-memory:3001/mcp
+
+# Профиль агента, который обслуживает контейнер по умолчанию (dataId agent.profile.<AGENT_ID>)
+AGENT_ID=default
+
+# Nacos — обязательный конфиг-источник новых Runs (локальные примеры из .env.example;
+# для внешнего Nacos задайте свои значения только в .env)
+NACOS_URL=http://nacos:8848
+NACOS_NAMESPACE=public
+NACOS_GROUP=DEFAULT_GROUP
+NACOS_USERNAME=nacos
+NACOS_PASSWORD=change-me-nacos
+NACOS_CONSOLE_PORT=8080
+NACOS_AUTH_TOKEN=VGhpc0lzTXlMb2NhbERldk5hY29zQXV0aFRva2VuU2VjcmV0S2V5MDEyMzQ1Njc4OQ==
+NACOS_AUTH_IDENTITY_KEY=change-me-identity
+NACOS_AUTH_IDENTITY_VALUE=change-me-identity-value
 ```
 
 Пояснения:
 
 - `POSTGRES_USER` — admin/owner для init и Alembic; `POSTGRES_APP_USER` — restricted-роль, под которой работает runtime. На `audit_events` у неё только `SELECT`/`INSERT`.
-- `MCP_MEMORY_URL` должен быть **пустым** для профилей `s0`/`s1` (там нет контейнера `mcp-memory`) и равен `http://mcp-memory:3001/mcp` для `s2+`.
+- `MCP_MEMORY_URL` должен быть **пустым** для профилей `s0`/`s1` (там нет контейнера `mcp-memory`) и равен `http://mcp-memory:3001/mcp` для `s2/s2.5+`.
+- `NACOS_URL`/`NACOS_NAMESPACE`/`NACOS_GROUP`/`NACOS_USERNAME`/`NACOS_PASSWORD` читает `agent-runtime`; `NACOS_CONSOLE_PORT`, `NACOS_AUTH_TOKEN`, `NACOS_AUTH_IDENTITY_KEY/VALUE` нужны локальному контейнеру Nacos. Секреты храните только в `.env`; в `.env.example` — имена и локальные примеры-заглушки. `NACOS_AUTH_TOKEN` — Base64, декодирующийся минимум в 32 байта.
 - `deepseek-chat` — устаревший legacy-алиас, по умолчанию используется `deepseek-flash` (см. ADR 0004).
 - Переменные окружения оболочки имеют приоритет над `.env` при подстановке в compose.
 
-## 3. Запуск стенда S2
+## 3. Запуск стенда S2.5 (Nacos + S2)
 
 ```powershell
-docker compose --profile s2 up -d --build --wait
-docker compose --profile s2 ps
+docker compose --profile s2.5 up -d --build --wait
+docker compose --profile s2.5 ps
 ```
 
-Должны быть healthy четыре сервиса: `postgres`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`.
+Должны быть healthy пять сервисов: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`. Профили `s1`/`s2` тоже поднимают `nacos` (он обязателен для новых Runs); `s0` остаётся минимальным и честно `not_ready`.
 
 Проверка готовности:
 
@@ -69,14 +89,119 @@ uv run runtime health
 Ожидаемый `/ready`:
 
 ```json
-{"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok"}}
+{"status":"ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"ok"}}
 ```
 
-На хост опубликован только loopback-порт API `127.0.0.1:8000`; Postgres и MCP-серверы доступны только внутри docker-сети.
+На хост опубликованы только loopback-порт API `127.0.0.1:8000` и консоль Nacos `127.0.0.1:8080`; Postgres, Client/Admin API Nacos (`8848`), gRPC (`9848`) и MCP-серверы доступны только внутри docker-сети.
+
+### 3.1. Nacos: консоль, доступы, том и сброс
+
+- **Консоль:** `http://127.0.0.1:8080` (loopback). Логин — `NACOS_USERNAME` / `NACOS_PASSWORD` из `.env` (по умолчанию `nacos` / `change-me-nacos`).
+- **Первичная инициализация:** в Nacos 3.3 auth включён по умолчанию и дефолтного пароля админа нет. При первом старте (пустой том `nacos-data`) `resources/nacos/entrypoint.sh` после готовности сервера вызывает `POST /nacos/v3/auth/user/admin` с паролем из `NACOS_PASSWORD`. Healthcheck контейнера ждёт и readiness, и инициализированного администратора (`auth_admin_request=false`), поэтому `up --wait` возвращается, когда логин уже работает. На существующем томе повторный вызов безопасен.
+- **API:** runtime ходит на `NACOS_URL` (`http://nacos:8848`) — логин `POST /nacos/v3/auth/user/login` выдаёт `accessToken`, дальнейшие вызовы Admin API v3 идут с заголовком `accessToken`. Наружу этот порт не публикуется.
+- **Данные:** named volume `nacos-data` монтируется в `/home/nacos/data` (embedded Derby: конфиги, namespace, версии). Том переживает `docker compose down`; `down -v` удаляет его вместе с `pgdata` и `memory-data`. Встроенные seed-skills из образа удалены для экономии диска/тома.
+- **Сброс только Nacos:** `docker compose --profile s2.5 rm -sf nacos` затем `docker volume rm <project>_nacos-data` (имя проекта — из `docker compose ls`), либо полный `down -v`. После сброса admin снова создаётся из `NACOS_PASSWORD`.
+
+Проверка поведения при недоступном Nacos:
+
+```powershell
+docker compose --profile s2.5 stop nacos
+curl.exe -i http://127.0.0.1:8000/ready
+# 503 {"status":"not_ready","checks":{"database":"ok","mcp":"ok","mcp_memory":"ok","nacos":"unavailable"}}
+curl.exe http://127.0.0.1:8000/health
+# 200 {"status":"ok"}
+uv run runtime run "Read notes" --key nacos-down-demo
+# Failed to submit Run: HTTP 503 {"error":{"code":"nacos_unavailable","message":"Nacos configuration source is unavailable"}}
+docker compose --profile s2.5 start nacos
+# подождите ~20-40 с, пока /ready снова не вернёт 200 с "nacos":"ok"
+```
+
+При недоступном Nacos новый `POST /runs` не создаёт Run и не пишет audit `run.created`; ошибка имеет статус `503` и формат `{"error":{"code":"nacos_unavailable","message":"Nacos configuration source is unavailable"}}`. Если Run уже стоял в очереди и Nacos пропал до старта воркера, Run завершается `failed` с `error.code = "nacos_unavailable"`. Fallback-промптов/конфигов в коде нет.
+
+### 3.2. Демо-конфигурация заметок в Nacos: Prompt, Skills, Agent Profile
+
+Перед первым Run заведите демо-конфигурацию в Nacos (консоль `http://127.0.0.1:${NACOS_CONSOLE_PORT:-8080}`, логин `NACOS_USERNAME`/`NACOS_PASSWORD`). Все сущности используют namespace `NACOS_NAMESPACE` (по умолчанию `public`) и group `NACOS_GROUP` (по умолчанию `DEFAULT_GROUP`); Prompt/Skill Registry используют namespace. Тексты ниже — демо-сценарий заметок; в production-пути репозитория они не входят.
+
+**1. Prompt `notes-base`.** Консоль: **AI → Prompt**, создать Prompt с key `notes-base`, версией `1.0.0`, переменной `notes_dir` (default `/data`) и шаблоном:
+
+```text
+You are the Agent Runtime notes assistant.
+The personal notes are mounted read-only in {{notes_dir}}.
+Use the read-only filesystem tools to list, search and read the note files; do not rely on memory instead of reading them.
+When the knowledge-graph (memory) tools are available, use the read-only memory tools to look up existing entities; write tools (create_entities, add_observations) require human approval before they execute.
+Never try to call unregistered or human-only tools.
+Then return a NotesReport through the final_result tool: a concise summary, the key entities and observations found in the notes, and sources where every item has the note file path and an exact quote taken from that file.
+Never invent facts, files or quotes that are not present in the notes.
+```
+
+Публикация Prompt/версии: создать draft → **Submit for review** → дождаться, пока статус версии станет `reviewed` (pipeline `skill-scanner` проверяет контент; в логах Nacos видно прогресс) → **Publish**. После публикации версия становится `online`, а label `latest` указывает на неё. Runtime читает только опубликованную (online) версию Prompt через Client API `/nacos/v3/client/ai/prompt`; черновики и reviewing не видны. Для новой версии создайте draft с новым `version` (например, `2.0.0`) и опубликуйте так же.
+
+**2. Skills `notes-reading` и `knowledge-graph`.** Консоль: **AI → Skills → Upload ZIP**. Каждый Skill — Agent Skills ZIP-пакет, внутри `SKILL.md` с YAML frontmatter (`name`, `description`, `version`) и markdown-инструкциями; опциональные файлы (например, `references/*.md`) кладутся рядом и сохраняются в пакете.
+
+`notes-reading/SKILL.md`:
+
+```markdown
+---
+name: notes-reading
+description: Read personal notes through read-only filesystem tools and cite exact quotes.
+version: 1.0.0
+---
+
+# notes-reading
+
+Read notes only through filesystem tools under the notes directory. Discover files with list_directory or search_files, then read_text_file or read_multiple_files before citing any content.
+```
+
+`knowledge-graph/SKILL.md`:
+
+```markdown
+---
+name: knowledge-graph
+description: Look up existing entities in the memory knowledge graph and respect write approval.
+version: 1.0.0
+---
+
+# knowledge-graph
+
+Use search_nodes, open_nodes and read_graph for read-only lookups. Writing to the graph with create_entities or add_observations requires human Approval; never assume a write happened before it was approved.
+```
+
+ZIP можно собрать, например: `Compress-Archive -Path notes-reading\* -DestinationPath notes-reading.zip` (внутри корня пакета должен быть `SKILL.md` или одна папка с ним). После загрузки Skill создаётся `draft`; далее **Submit for review** → дождаться `reviewed` → **Publish** (версия становится `online`, label `latest` обновляется). Runtime читает опубликованный Skill как ZIP через Client API `/nacos/v3/client/ai/skills` и берёт инструкции из `SKILL.md`. Локальный Dockerfile Nacos создаёт writable `/home/nacos/work` для multipart-загрузки и открывает uid 1000 доступ к bundled Python `skill-scanner`, поэтому штатный review/publish работает в non-root контейнере.
+
+**3. Agent Profile `agent.profile.default`.** Консоль: **Configuration Management → Configs**, namespace `NACOS_NAMESPACE`, group `NACOS_GROUP`, dataId `agent.profile.default`, тип `YAML`:
+
+```yaml
+id: default
+name: Notes assistant
+prompt:
+  key: notes-base
+  label: latest
+  variables:
+    notes_dir: /data
+skills:
+  - name: notes-reading
+    label: latest
+  - name: knowledge-graph
+    label: latest
+```
+
+Профиль ссылается на Prompt и Skills по `version` или `label` (ровно одно из двух; можно не указывать — тогда берётся последняя online-версия). `variables` в профиле переопределяют `defaultValue` переменных Prompt. Формат строгий: неизвестные поля (включая `api_key`/секреты) и невалидный YAML отклоняются ошибкой `agent_profile_invalid`; ссылки на отсутствующий Prompt/Skill — `prompt_not_found`/`skill_not_found`; неразрешённая переменная — `prompt_variable_missing`. `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` остаются только в env и в профиль не попадают.
+
+**4. Дополнительные агенты.** Профиль для другого агента — отдельный config `agent.profile.<agent_id>` (dataId с тем же namespace/group). Его можно вызвать через `POST /runs` с `"agent_id": "<agent_id>"` или CLI `runtime run ... --agent <agent_id>`. Профиль контейнера по умолчанию задаётся env `AGENT_ID` (по умолчанию `default`). Если профиль не найден в Nacos — `503` с кодом `agent_profile_not_found` (fallback нет).
+
+**5. Автоматизация через API Nacos (контракт консоли).** Те же действия доступны через Console API v3 (`http://127.0.0.1:8080`, логин `POST /v3/auth/user/login`, заголовок `accessToken`):
+
+- Config Center: `POST /v3/console/cs/config` (dataId, groupName, namespaceId, content, type) и `GET`/`DELETE` того же пути;
+- Prompt Registry: `POST /v3/console/ai/prompt/draft` (promptKey, namespaceId, targetVersion, template, variables JSON, commitMsg), `POST .../submit` (promptKey, namespaceId, version), `POST .../publish`; публикация проходит только после `reviewed` (при публикации через Admin API `/nacos/v3/admin/ai/prompt/{draft,submit,publish}` — та же последовательность draft → submit → дождаться reviewing→reviewed → publish);
+- Skill Registry: `POST /v3/console/ai/skills/upload` (multipart `file` + `namespaceId` + `overwrite`), `POST .../submit` (skillName, namespaceId, version), `POST .../publish` после `reviewed`.
+
+E2E-тесты (`tests/support/nacos_api.py`) заводят те же демо-Prompt/Skills/Profile через этот API, включая жизненный цикл draft → review → publish, и проверяют, что scripted LLM stub получает собранные инструкции.
 
 ## 4. Сценарий A — живой DeepSeek
 
 ### 4.1. Чтение заметок и отчёт `NotesReport`
+
+Перед запуском убедитесь, что демо-конфигурация из раздела 3.2 заведена в Nacos. Без неё `POST /runs` вернёт `503` с кодом `agent_profile_not_found`/`prompt_not_found`/`skill_not_found` и Run не создастся.
 
 ```powershell
 uv run runtime run "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты" --key demo-notes-1
@@ -85,9 +210,12 @@ uv run runtime status <run_id>
 
 Команда `runtime run` печатает `run_id` и начальный статус `queued`, затем воркер выполняет Run. В `status` смотрите:
 
+- `agent_id`: профиль агента (`default` для профиля контейнера, если `agent_id` не передан);
 - `status`: `queued` → `running` → `completed` (или `failed` с `error`);
 - `output`: `summary`, `entities`, `observations`, `sources` (файл + цитата);
 - `usage`: `steps`, `input_tokens`, `output_tokens`, `started_at`.
+
+Профиль другого агента выбирается опцией CLI `--agent <agent_id>` (или полем `agent_id` в `POST /runs`). Итоговые инструкции Run собраны из базового Prompt профиля (с подстановкой переменных) и Skills в объявленном порядке; при создании Run в `runs.profile_snapshot` сохраняются версии/хэши профиля, Prompt, Skills и итоговые инструкции. Правка Prompt/Skill/Profile в Nacos после создания Run не меняет этот Run (включая ожидающий HITL и будущий resume по снимку), но влияет на новые Runs.
 
 Проверка идемпотентности отправки:
 
@@ -95,7 +223,7 @@ uv run runtime status <run_id>
 uv run runtime run "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты" --key demo-notes-1
 ```
 
-Повторный `POST /runs` с тем же `idempotency_key` вернёт `200` и тот же `run_id`, второй Run не создаётся.
+Повторный `POST /runs` с тем же `idempotency_key` в рамках того же `agent_id` вернёт `200` и тот же `run_id`, второй Run не создаётся. Одинаковый `idempotency_key` у разных `agent_id` создаёт разные Runs.
 
 Audit-цепочка чтения:
 
@@ -103,7 +231,9 @@ Audit-цепочка чтения:
 uv run runtime audit <run_id>
 ```
 
-В ней будут `run.created` и `tool.called` для реальных вызовов `mcp-filesystem`.
+В ней будут `run.created` и `tool.called` для реальных вызовов `mcp-filesystem`. Payload `run.created` содержит `agent_id` и `profile_snapshot`-сводку (общий hash снимка, версии/хэши профиля, Prompt, Skills), но **не** полные тексты Prompt/Skills и не секреты.
+
+Проверка влияния Nacos на новые Runs: измените Prompt (например, опубликуйте версию `2.0.0` и обновите label `latest`), затем отправьте новый Run с тем же агентом — stub/модель получит новые инструкции, а `profile_snapshot` старого Run и его audit останутся прежними. Если в профиле указан `version: '1.0.0'` вместо `label: latest`, новые Runs продолжат использовать закреплённую версию.
 
 ### 4.2. Попытка записи в граф знаний → Approval
 
@@ -128,7 +258,7 @@ uv run runtime inbox
 Проверьте, что запись **не** произошла:
 
 ```powershell
-docker compose --profile s2 exec -T mcp-memory sh -c "if [ -f /data/memory.jsonl ]; then wc -c < /data/memory.jsonl; else echo MISSING; fi"
+docker compose --profile s2.5 exec -T mcp-memory sh -c "if [ -f /data/memory.jsonl ]; then wc -c < /data/memory.jsonl; else echo MISSING; fi"
 ```
 
 Должно быть `MISSING` или `0`. В аудите Run должны быть `run.created`, `policy.approval_required`, `hitl.requested`:
@@ -172,7 +302,7 @@ uv run python -m tests.support.llm_stub --port 18089
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
 $env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
-docker compose --profile s2 up -d --build --wait
+docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 ```
 
@@ -182,9 +312,11 @@ uv run pytest -m e2e
 $env:LLM_BASE_URL = "http://host.docker.internal:18089"
 $env:LLM_API_KEY = "stub-key"
 $env:MCP_MEMORY_URL = "http://mcp-memory:3001/mcp"
-docker compose --profile s2 up -d --build --wait
+docker compose --profile s2.5 up -d --build --wait
 uv run pytest -m e2e
 ```
+
+Nacos-e2e (`tests/e2e/test_s25_nacos.py`) читает Nacos-переменные из окружения или `.env`, создаёт/читает конфиг через Console API Nacos, затем останавливает и возвращает реальный контейнер `nacos`, проверяя `/ready` `200`/`503`, `/health` `200` и отказ нового Run с `nacos_unavailable`. `tests/e2e/conftest.py` перед e2e-набором заводит демо-конфигурацию заметок (Prompt/Skills/Agent Profile) в реальном Nacos через Console API (draft → review → publish), используя фикстуры только из `tests/support/fixtures.py`.
 
 ### 5.2. Ручной прогон со stub
 
@@ -208,7 +340,7 @@ uv run runtime audit <run_id>
 
 ```powershell
 Remove-Item Env:LLM_BASE_URL, Env:LLM_API_KEY
-docker compose --profile s2 up -d --force-recreate agent-runtime
+docker compose --profile s2.5 up -d --force-recreate agent-runtime
 ```
 
 ## 6. Проверка append-only аудита
@@ -216,7 +348,7 @@ docker compose --profile s2 up -d --force-recreate agent-runtime
 Попытка `UPDATE`/`DELETE` от роли приложения должна завершиться `permission denied`:
 
 ```powershell
-docker compose --profile s2 exec -T postgres sh -c 'PGPASSWORD=$POSTGRES_APP_PASSWORD psql -U $POSTGRES_APP_USER -d $POSTGRES_DB -c "DELETE FROM audit_events;"'
+docker compose --profile s2.5 exec -T postgres sh -c 'PGPASSWORD=$POSTGRES_APP_PASSWORD psql -U $POSTGRES_APP_USER -d $POSTGRES_DB -c "DELETE FROM audit_events;"'
 ```
 
 Ожидаемо:
@@ -245,7 +377,7 @@ ERROR:  permission denied for table audit_events
 После правки `config/tools.yaml` пересоберите образ runtime (файл копируется в образ при сборке):
 
 ```powershell
-docker compose --profile s2 up -d --build --wait
+docker compose --profile s2.5 up -d --build --wait
 ```
 
 ## 8. API и CLI — шпаргалка
@@ -254,10 +386,10 @@ docker compose --profile s2 up -d --build --wait
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| `GET` | `/health` | liveness |
-| `GET` | `/ready` | готовность Postgres + настроенных MCP (`503` если что-то недоступно) |
-| `POST` | `/runs` `{task, idempotency_key}` | создать Task/Run: `202` новый, `200` повторный ключ |
-| `GET` | `/runs/{run_id}` | статус, `output`, `usage`, `error` |
+| `GET` | `/health` | liveness (всегда `200`, пока процесс жив) |
+| `GET` | `/ready` | готовность Postgres + настроенных MCP + Nacos (`503` если что-то недоступно, с `nacos: unavailable` при недоступном Nacos) |
+| `POST` | `/runs` `{agent_id?, task, idempotency_key}` | создать Task/Run: `202` новый, `200` повторный ключ в рамках агента, `422` невалидный `agent_id`/`task`, `503` `nacos_unavailable` или структурированная ошибка конфигурации (`agent_profile_not_found`/`agent_profile_invalid`/`prompt_not_found`/`skill_not_found`/`prompt_variable_missing`/`skill_invalid`) |
+| `GET` | `/runs/{run_id}` | `agent_id`, статус, `output`, `usage`, `error` |
 | `GET` | `/runs/{run_id}/audit` | упорядоченная цепочка Audit event Run |
 | `GET` | `/hitl?status=pending` | очередь HITL-запросов |
 
@@ -265,7 +397,7 @@ docker compose --profile s2 up -d --build --wait
 
 ```powershell
 curl.exe -s -X POST http://127.0.0.1:8000/runs -H "Content-Type: application/json" `
-  -d '{"task":"S2_WRITE_APPROVAL: save Dune to memory","idempotency_key":"curl-demo-1"}'
+  -d '{"agent_id":"default","task":"S2_WRITE_APPROVAL: save Dune to memory","idempotency_key":"curl-demo-1"}'
 curl.exe -s http://127.0.0.1:8000/runs/<run_id>
 curl.exe -s http://127.0.0.1:8000/hitl?status=pending
 curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
@@ -278,7 +410,7 @@ CLI — тонкий HTTP-клиент (можно запускать на хо�
 | Команда | Действие |
 |---|---|
 | `runtime health` | проверить `/health` и `/ready` |
-| `runtime run "<текст>" [--key <key>]` | отправить Task и напечатать `run_id`/`status` |
+| `runtime run "<текст>" [--key <key>] [--agent <agent_id>]` | отправить Task и напечатать `run_id`/`status` |
 | `runtime status <run_id>` | показать JSON Run |
 | `runtime audit <run_id>` | показать цепочку Audit event |
 | `runtime inbox` | показать pending HITL-очередь |
@@ -296,25 +428,26 @@ uv sync
 uv run ruff check .
 uv run ruff format --check .
 uv run pyright
-uv run pytest                 # 115 unit-тестов по умолчанию, без сети/DeepSeek/Docker
-uv run pytest -m e2e          # 13 e2e-тестов против поднятого s2-стенда (со stub)
+uv run pytest                 # 173 unit-теста по умолчанию, без сети/DeepSeek/Docker
+uv run pytest -m e2e          # 20 e2e-тестов против поднятого s2.5-стенда (со stub)
 uv run pytest -m llm          # живой DeepSeek; пропускается без LLM_API_KEY
 ```
 
-E2E-набор проверяет S0, S1 и S2: readiness, `NotesReport`, идемпотентность, allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку и запрет `UPDATE`/`DELETE` для роли приложения.
+E2E-набор проверяет S0, S1, S2, S2.5a-1 и S2.5a-2: readiness (database/mcp/mcp_memory/nacos), `NotesReport`, идемпотентность (включая область `(agent_id, task_id)`), allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку, запрет `UPDATE`/`DELETE` для роли приложения; Nacos: создание/чтение конфига через Console API, `/ready` `200`; остановку Nacos → `/ready` `503`, `/health` `200` и `503 nacos_unavailable` на `POST /runs`; возврат Nacos → снова `/ready` `200`; а также Prompt/Skill/Agent Profile через API Nacos (жизненный цикл draft → review → publish, ZIP Skill с `SKILL.md` и опциональным файлом), композицию инструкций в stub, смену Prompt в Nacos только для новых Runs, закреплённую версию, снимок в `runs.profile_snapshot`, audit без текстов, `agent_id` в `GET /runs/{id}`, структурированные ошибки отсутствующего/невалидного профиля и промпта. Юнит-гард `tests/unit/test_no_instructions.py` проверяет отсутствие инструкций и имени `notes_agent` в `src/`, `config/` и `examples/`.
 
 ## 10. Остановка и сброс
 
 ```powershell
-# Остановить, сохранив данные (pgdata и memory-data)
-docker compose --profile s2 down
+# Остановить, сохранив данные (pgdata, memory-data и nacos-data)
+docker compose --profile s2.5 down
 
-# Полный сброс: удалить контейнеры, сети и тома pgdata/memory-data
-docker compose --profile s2 down -v
+# Полный сброс: удалить контейнеры, сети и тома pgdata/memory-data/nacos-data
+docker compose --profile s2.5 down -v
 ```
 
 ## 11. Куда смотреть дальше
 
 - Архитектура и принципы: [PRINCIPLES.md](PRINCIPLES.md), [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr/).
 - Решения S1/S2: [ADR 0004](docs/adr/0004-pydantic-ai-v2-toolset-and-deepseek-model.md), [ADR 0005](docs/adr/0005-policy-toolgate-and-append-only-audit.md).
-- Следующие слайсы: S3 Ledger/Lease/read-after-crash, S4 durable HITL (approve/reject/answer/confirm, verification), S5 бюджеты/отмена/Langfuse/README и мини-eval.
+- Внешнее управление промптами и запрет инструкций в коде: [ADR 0006](docs/adr/0006-external-prompts-nacos-no-instructions-in-code.md).
+- Дальше по S2.5: schema-driven JSON Schema результата из Agent Profile (#15), выбор Tool/модели профилем (#16), затем A2A/Coordinator (S2.5b); после них — S3 Ledger/Lease/read-after-crash, S4 durable HITL (approve/reject/answer/confirm, verification), S5 бюджеты/отмена/Langfuse и мини-eval.

@@ -1,9 +1,9 @@
-"""JSON boundary helpers: validate Python values as JsonValue and sanitize NUL for jsonb."""
+"""JSON value types and boundary helpers: validate values and sanitize NUL for jsonb."""
 
 from collections.abc import Mapping
 from typing import cast
 
-from agent_runtime.domain.runs import JsonValue
+type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
 def to_json_value(value: object) -> JsonValue:

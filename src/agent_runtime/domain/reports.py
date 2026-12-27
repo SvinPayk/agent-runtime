@@ -1,4 +1,4 @@
-"""Typed model output boundary: the NotesReport schema returned by the agent."""
+"""Transitional typed output boundary: the NotesReport schema until schema-driven output."""
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -20,7 +20,7 @@ class ReportSource(BaseModel):
 
 
 class NotesReport(BaseModel):
-    """Final typed result of a Run over the personal notes."""
+    """Transitional typed result schema of a Run (replaced by profile JSON Schema later)."""
 
     model_config = ConfigDict(extra="forbid")
 
