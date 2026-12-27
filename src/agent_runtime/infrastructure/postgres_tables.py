@@ -57,6 +57,18 @@ hitl_requests_table = Table(
 )
 Index("hitl_requests_status_idx", hitl_requests_table.c.status, hitl_requests_table.c.created_at)
 
+a2a_tasks_table = Table(
+    "a2a_tasks",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("agent_id", Text, nullable=False),
+    Column("context_id", Text, nullable=False),
+    Column("task", JSONB(astext_type=Text()), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+Index("a2a_tasks_agent_id_idx", a2a_tasks_table.c.agent_id)
+
 audit_events_table = Table(
     "audit_events",
     metadata,

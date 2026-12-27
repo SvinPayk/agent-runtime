@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
     agent_id: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    # Internal A2A server: bound in-container only, never published to the host.
+    a2a_port: int = Field(default=8001, ge=1, le=65535)
+    # Base URL (scheme://host[:port]) advertised in the Agent Card; computed from AGENT_ID if unset.
+    a2a_public_url: str = ""
 
     nacos_url: str = "http://nacos:8848"
     nacos_namespace: str = "public"

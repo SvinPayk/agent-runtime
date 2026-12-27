@@ -9,10 +9,21 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from agent_runtime.application.errors import ConfigurationUnavailableError
-from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
-from agent_runtime.domain.agent_config import PromptVariable
+from agent_runtime.application.errors import (
+    AgentConfigurationError,
+    ConfigurationUnavailableError,
+)
+from agent_runtime.application.ports import (
+    AgentProviderInfo,
+    AgentRegistryMetadata,
+    ConfigDocument,
+    PromptDocument,
+    SkillDocument,
+)
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
+from agent_runtime.infrastructure.a2a.card import build_agent_card
 from agent_runtime.infrastructure.nacos import (
+    NacosAgentRegistryClient,
     NacosConfigClient,
     NacosError,
     NacosReadinessProbe,
@@ -37,6 +48,15 @@ class FakeNacosState:
     skills: dict[tuple[str, str | None], bytes] = field(
         default_factory=dict[tuple[str, str | None], bytes]
     )
+    agent_discoveries: dict[tuple[str, str], dict[str, object]] = field(
+        default_factory=dict[tuple[str, str], dict[str, object]]
+    )
+    agent_metadata: dict[tuple[str, str], dict[str, object]] = field(
+        default_factory=dict[tuple[str, str], dict[str, object]]
+    )
+    agent_error_status: int | None = None
+    agent_non_json: bool = False
+    envelope_without_code: bool = False
     fail_login: bool = False
     expire_first_token: bool = False
     ready: bool = True
@@ -95,6 +115,11 @@ def _make_handler(state: FakeNacosState) -> Callable[[httpx.Request], httpx.Resp
             )
 
         params = request.url.params
+        if state.envelope_without_code and path in (
+            "/nacos/v3/admin/cs/config",
+            "/nacos/v3/client/ai/prompt",
+        ):
+            return httpx.Response(200, json={"message": "missing code"})
         if path == "/nacos/v3/admin/core/state/readiness":
             return _envelope("ok" if state.ready else "config module not ready")
         if path == "/nacos/v3/admin/cs/config":
@@ -158,6 +183,27 @@ def _make_handler(state: FakeNacosState) -> Callable[[httpx.Request], httpx.Resp
                     "X-Nacos-Skill-Resolved-Version": resolved,
                 },
             )
+        if path in ("/nacos/v3/client/ai/agents", "/nacos/v3/admin/ai/agents"):
+            if state.envelope_without_code:
+                return httpx.Response(200, json={"message": "missing code"})
+            if state.agent_non_json:
+                return httpx.Response(200, text="not json")
+            if state.agent_error_status is not None:
+                return httpx.Response(state.agent_error_status, text="server error")
+            key = (str(params.get("namespaceId", "")), str(params.get("agentName", "")))
+            if path == "/nacos/v3/client/ai/agents":
+                discovery = state.agent_discoveries.get(key)
+                if discovery is None:
+                    return _envelope(
+                        "agent not found", code=20004, message="resource not found", status=404
+                    )
+                return _envelope(discovery)
+            metadata = state.agent_metadata.get(key)
+            if metadata is None:
+                return _envelope(
+                    "agent not found", code=20004, message="resource not found", status=404
+                )
+            return _envelope({"agent": metadata, "versionPage": {"pageItems": []}})
         return httpx.Response(404, json={"code": 20004, "message": "not found", "data": None})
 
     return handler
@@ -442,6 +488,306 @@ async def test_get_config_raises_nacos_error_on_server_failure() -> None:
         await client.get_config("agent.profile.notes")
     assert isinstance(exc_info.value, ConfigurationUnavailableError)
     assert exc_info.value.code == "nacos_unavailable"
+    await client.aclose()
+
+
+def _agent_client(state: FakeNacosState) -> NacosAgentRegistryClient:
+    return NacosAgentRegistryClient(
+        url="http://nacos.test:8848",
+        namespace="test-ns",
+        username="nacos",
+        password="test-password",
+        timeout_s=1.0,
+        transport=httpx.MockTransport(_make_handler(state)),
+    )
+
+
+async def test_get_agent_card_record_reads_discovery_and_metadata_with_namespace_and_token() -> (
+    None
+):
+    state = FakeNacosState()
+    state.agent_discoveries[("test-ns", "minimal")] = {
+        "namespaceId": "test-ns",
+        "agentName": "minimal",
+        "description": "Discovery description",
+        "tags": ["meta-tag"],
+        "contentDigest": "sha256:abc",
+        "callInterfaces": [
+            {
+                "protocol": "http",
+                "protocolVersion": "1.0",
+                "descriptorMediaType": "application/json",
+                "nativeDescriptor": {"not": "the-a2a-interface"},
+            },
+            {
+                "protocol": "a2a",
+                "protocolVersion": "1.0",
+                "descriptorMediaType": "application/json",
+                "endpointSourceOrder": None,
+                "endpointSets": [],
+                "nativeDescriptor": {
+                    "name": "minimal",
+                    "description": "Descriptor description",
+                    "skills": [
+                        {
+                            "id": "minimal",
+                            "name": "Minimal",
+                            "description": "Minimal skill",
+                            "tags": ["a"],
+                            "examples": ["b"],
+                            "inputModes": ["image/png"],
+                        }
+                    ],
+                },
+            },
+        ],
+    }
+    state.agent_metadata[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "displayName": "Minimal schema agent",
+        "description": "MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
+        "iconUrl": "https://example.test/icon.png",
+        "provider": {"name": "Agent Runtime", "url": "https://example.test"},
+        "tags": ["meta-tag"],
+        "status": "enable",
+        "versionInfo": {"labels": {"latest": "1.0.0"}, "onlineVersions": [{"version": "1.0.0"}]},
+    }
+    client = _agent_client(state)
+
+    record = await client.get_agent_card_record(AgentId("minimal"))
+    await client.aclose()
+
+    assert record is not None
+    assert record.metadata == AgentRegistryMetadata(
+        display_name="Minimal schema agent",
+        description="MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
+        icon_url="https://example.test/icon.png",
+        provider=AgentProviderInfo(name="Agent Runtime", url="https://example.test"),
+    )
+    descriptor = record.native_descriptor
+    assert isinstance(descriptor, dict)
+    assert descriptor["name"] == "minimal"
+    skills = descriptor["skills"]
+    assert isinstance(skills, list)
+    first_skill = skills[0]
+    assert isinstance(first_skill, dict)
+    assert first_skill["id"] == "minimal"
+
+    discovery_requests = [
+        request for request in state.requests if request.url.path == "/nacos/v3/client/ai/agents"
+    ]
+    assert len(discovery_requests) == 1
+    params = discovery_requests[0].url.params
+    assert params["namespaceId"] == "test-ns"
+    assert params["agentName"] == "minimal"
+    assert params["label"] == "latest"
+    assert params["protocol"] == "a2a"
+    assert discovery_requests[0].headers["accessToken"] == "token-1"
+
+    metadata_requests = [
+        request for request in state.requests if request.url.path == "/nacos/v3/admin/ai/agents"
+    ]
+    assert len(metadata_requests) == 1
+    assert metadata_requests[0].url.params["namespaceId"] == "test-ns"
+    assert metadata_requests[0].url.params["agentName"] == "minimal"
+    assert metadata_requests[0].headers["accessToken"] == "token-1"
+    assert len(state.login_requests()) == 1
+
+
+async def test_get_agent_card_record_returns_none_for_missing_disabled_or_no_a2a_interface() -> (
+    None
+):
+    state = FakeNacosState()
+    client = _agent_client(state)
+    try:
+        assert await client.get_agent_card_record(AgentId("missing")) is None
+        assert state.requests[-1].url.path == "/nacos/v3/client/ai/agents"
+
+        state.agent_discoveries[("test-ns", "no-a2a")] = {
+            "agentName": "no-a2a",
+            "version": "1.0.0",
+            "callInterfaces": [
+                {
+                    "protocol": "http",
+                    "protocolVersion": "1.0",
+                    "descriptorMediaType": "application/json",
+                    "nativeDescriptor": {},
+                }
+            ],
+        }
+        assert await client.get_agent_card_record(AgentId("no-a2a")) is None
+
+        state.agent_discoveries[("test-ns", "no-descriptor")] = {
+            "agentName": "no-descriptor",
+            "version": "1.0.0",
+            "callInterfaces": [
+                {
+                    "protocol": "a2a",
+                    "protocolVersion": "1.0",
+                    "descriptorMediaType": "application/json",
+                    "nativeDescriptor": "not-an-object",
+                }
+            ],
+        }
+        state.agent_metadata[("test-ns", "no-descriptor")] = {
+            "agentName": "no-descriptor",
+            "status": "enable",
+        }
+        record = await client.get_agent_card_record(AgentId("no-descriptor"))
+        assert record is not None
+        assert record.native_descriptor == "not-an-object"
+
+        state.agent_discoveries[("test-ns", "disabled")] = {
+            "agentName": "disabled",
+            "version": "1.0.0",
+            "callInterfaces": [
+                {
+                    "protocol": "a2a",
+                    "protocolVersion": "1.0",
+                    "descriptorMediaType": "application/json",
+                    "nativeDescriptor": {"name": "disabled"},
+                }
+            ],
+        }
+        state.agent_metadata[("test-ns", "disabled")] = {
+            "agentName": "disabled",
+            "status": "disable",
+        }
+        assert await client.get_agent_card_record(AgentId("disabled")) is None
+    finally:
+        await client.aclose()
+
+
+async def test_get_agent_card_record_does_not_fall_back_to_discovery_description() -> None:
+    state = FakeNacosState()
+    state.agent_discoveries[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "description": "Discovery description",
+        "callInterfaces": [
+            {
+                "protocol": "a2a",
+                "descriptorMediaType": "application/json",
+                "nativeDescriptor": {"name": "minimal"},
+            }
+        ],
+    }
+    state.agent_metadata[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "status": "enable",
+    }
+    client = _agent_client(state)
+
+    record = await client.get_agent_card_record(AgentId("minimal"))
+    await client.aclose()
+
+    assert record is not None
+    assert record.metadata.description is None
+    assert record.metadata.provider is None
+
+
+async def test_get_agent_card_record_partial_native_descriptor_maps_to_agent_card_invalid() -> None:
+    state = FakeNacosState()
+    state.agent_discoveries[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "callInterfaces": [
+            {
+                "protocol": "a2a",
+                "descriptorMediaType": "application/json",
+            }
+        ],
+    }
+    state.agent_metadata[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "displayName": "Minimal",
+        "description": "Description",
+        "status": "enable",
+    }
+    client = _agent_client(state)
+
+    record = await client.get_agent_card_record(AgentId("minimal"))
+    await client.aclose()
+
+    assert record is not None
+    assert record.native_descriptor is None
+    with pytest.raises(AgentConfigurationError) as exc_info:
+        build_agent_card(record, rpc_url="http://agent-minimal:8001/a2a", version="0.1.0")
+    assert exc_info.value.code == "agent_card_invalid"
+
+
+async def test_malformed_envelope_without_code_raises_nacos_unavailable() -> None:
+    state = FakeNacosState(envelope_without_code=True)
+    client = NacosConfigClient(
+        url="http://nacos.test:8848",
+        namespace="test-ns",
+        group="TEST_GROUP",
+        username="nacos",
+        password="test-password",
+        timeout_s=1.0,
+        transport=httpx.MockTransport(_make_handler(state)),
+    )
+    with pytest.raises(NacosError) as config_exc:
+        await client.get_config("agent.profile.notes")
+    assert config_exc.value.code == "nacos_unavailable"
+    with pytest.raises(NacosError) as prompt_exc:
+        await client.get_prompt("notes-prompt")
+    assert prompt_exc.value.code == "nacos_unavailable"
+    await client.aclose()
+
+    registry_state = FakeNacosState(envelope_without_code=True)
+    registry_client = _agent_client(registry_state)
+    with pytest.raises(NacosError) as registry_exc:
+        await registry_client.get_agent_card_record(AgentId("minimal"))
+    assert registry_exc.value.code == "nacos_unavailable"
+    await registry_client.aclose()
+
+
+async def test_get_agent_card_record_returns_none_when_metadata_is_missing() -> None:
+    state = FakeNacosState()
+    state.agent_discoveries[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "version": "1.0.0",
+        "callInterfaces": [
+            {
+                "protocol": "a2a",
+                "protocolVersion": "1.0",
+                "descriptorMediaType": "application/json",
+                "nativeDescriptor": {"name": "minimal"},
+            }
+        ],
+    }
+    client = _agent_client(state)
+
+    record = await client.get_agent_card_record(AgentId("minimal"))
+    await client.aclose()
+
+    assert record is None
+
+
+async def test_get_agent_card_record_raises_nacos_unavailable_on_failures() -> None:
+    state = FakeNacosState(transport_error=True)
+    client = _agent_client(state)
+    with pytest.raises(NacosError) as transport_exc:
+        await client.get_agent_card_record(AgentId("minimal"))
+    assert transport_exc.value.code == "nacos_unavailable"
+    await client.aclose()
+
+    state = FakeNacosState()
+    state.agent_discoveries[("test-ns", "minimal")] = {
+        "agentName": "minimal",
+        "version": "1.0.0",
+        "callInterfaces": [],
+    }
+    state.agent_error_status = 500
+    client = _agent_client(state)
+    with pytest.raises(NacosError):
+        await client.get_agent_card_record(AgentId("minimal"))
+    await client.aclose()
+
+    state = FakeNacosState()
+    state.agent_non_json = True
+    client = _agent_client(state)
+    with pytest.raises(NacosError):
+        await client.get_agent_card_record(AgentId("minimal"))
     await client.aclose()
 
 

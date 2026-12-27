@@ -69,6 +69,40 @@ class SkillDocument:
     md5: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class AgentProviderInfo:
+    """Provider metadata of an Agent Registry record."""
+
+    name: str | None = None
+    url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRegistryMetadata:
+    """Descriptive Agent metadata from the Nacos Agent Registry (admin view)."""
+
+    display_name: str | None = None
+    description: str | None = None
+    icon_url: str | None = None
+    provider: AgentProviderInfo | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCardRecord:
+    """Published Agent Registry record backing one A2A Agent Card."""
+
+    metadata: AgentRegistryMetadata
+    native_descriptor: JsonValue
+
+
+class AgentCardSource(Protocol):
+    """Reads the published Agent Registry record for serving an A2A Agent Card."""
+
+    async def get_agent_card_record(self, agent_id: AgentId) -> AgentCardRecord | None:
+        """Return the latest a2a Agent Registry record, or None when unavailable."""
+        ...
+
+
 class ConfigurationSource(Protocol):
     """Reads configuration, Prompts and Skills from the external configuration source.
 
@@ -178,8 +212,14 @@ class RunRepository(Protocol):
         """Fetch a Run by id, or None when it does not exist."""
         ...
 
-    async def claim_next_queued(self) -> Run | None:
-        """Atomically move the oldest queued Run to running and return it."""
+    async def get_by_idempotency_key(
+        self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
+    ) -> Run | None:
+        """Fetch a Run by its (agent_id, idempotency_key) business key, or None."""
+        ...
+
+    async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
+        """Atomically move the oldest queued Run of one agent to running and return it."""
         ...
 
     async def pause_for_hitl(

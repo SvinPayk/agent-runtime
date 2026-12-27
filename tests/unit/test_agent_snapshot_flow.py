@@ -77,7 +77,7 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
         TEST_AGENT_ID,
     )
     runner = RecordingRunner()
-    worker = RunWorker(repository, runner, clock, source)
+    worker = RunWorker(repository, runner, clock, source, agent_id=TEST_AGENT_ID)
 
     first = await service.submit(task="First task", idempotency_key="snapshot-key-1")
     assert first.run.profile_snapshot is not None

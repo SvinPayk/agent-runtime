@@ -124,7 +124,9 @@ def test_completed_run_returns_typed_report_from_real_filesystem_tools(
         "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты."
     )
     with _client() as client:
-        response = client.post("/runs", json={"task": task, "idempotency_key": key})
+        response = client.post(
+            "/runs", json={"task": task, "idempotency_key": key, "agent_id": "default"}
+        )
         assert response.status_code == 202, response.text
         created = cast(dict[str, object], response.json())
         assert set(created) == {"run_id", "status"}
@@ -174,7 +176,11 @@ def test_duplicate_idempotency_key_returns_same_run_without_second_execution(
     stub: RunningStub,
 ) -> None:
     key = f"e2e-dup-{uuid4().hex}"
-    payload = {"task": "Read the notes in /data and build a NotesReport.", "idempotency_key": key}
+    payload = {
+        "task": "Read the notes in /data and build a NotesReport.",
+        "idempotency_key": key,
+        "agent_id": "default",
+    }
     with _client() as client:
         first = client.post("/runs", json=payload)
         duplicate_while_pending = client.post("/runs", json=payload)
@@ -196,7 +202,12 @@ def test_free_text_answer_is_rejected_as_final_result(stub: RunningStub) -> None
     key = f"e2e-text-{uuid4().hex}"
     with _client() as client:
         response = client.post(
-            "/runs", json={"task": "FORCE_TEXT summarize notes", "idempotency_key": key}
+            "/runs",
+            json={
+                "task": "FORCE_TEXT summarize notes",
+                "idempotency_key": key,
+                "agent_id": "default",
+            },
         )
         assert response.status_code == 202, response.text
         run_id = str(cast(dict[str, object], response.json())["run_id"])
@@ -245,7 +256,14 @@ def test_cli_run_and_status_work_against_http_api(stub: RunningStub) -> None:
     assert "health: 200" in health.stdout
     assert "ready: 200" in health.stdout
 
-    result = run_cli("run", "Read the notes in /data and return a NotesReport.", "--key", key)
+    result = run_cli(
+        "run",
+        "Read the notes in /data and return a NotesReport.",
+        "--key",
+        key,
+        "--agent",
+        "default",
+    )
     assert result.returncode == 0, result.stderr
     run_id = result.stdout.splitlines()[0].split(": ", 1)[1]
 

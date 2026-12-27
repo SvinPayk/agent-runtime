@@ -12,15 +12,23 @@ from typing import cast
 
 import httpx
 
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
 from tests.support.fixtures import (
-    DEMO_AGENT_ID,
-    DEMO_PROFILE_YAML,
+    DEMO_AGENT_CARDS,
+    DEMO_PROFILE_YAMLS,
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_TEMPLATE,
     DEMO_PROMPT_VARIABLES,
     DEMO_PROMPT_VERSION,
     DEMO_SKILL_VERSION,
     DEMO_SKILLS,
+    MINIMAL_PROMPT_KEY,
+    MINIMAL_PROMPT_TEMPLATE,
+    MINIMAL_PROMPT_VARIABLES,
+    MINIMAL_PROMPT_VERSION,
+    MINIMAL_SKILL_BODY,
+    MINIMAL_SKILL_NAME,
+    DemoAgentCard,
     demo_skill_markdown,
 )
 
@@ -544,42 +552,396 @@ class NacosConsoleApi:
         )
         self._envelope(response, action=f"delete prompt {prompt_key}", allow_not_found=True)
 
+    # --- Agent Registry (A2A Agent Card records) ---
+
+    def get_agent(self, agent_name: str) -> dict[str, object] | None:
+        response = self._request(
+            "GET",
+            "/v3/console/ai/agents",
+            params={"namespaceId": self.namespace, "agentName": agent_name},
+        )
+        body = self._envelope(response, action=f"get agent {agent_name}", allow_not_found=True)
+        if body is None:
+            return None
+        data = body.get("data")
+        if data is None:
+            return None
+        overview = _as_dict(data, "agent overview")
+        agent = overview.get("agent")
+        return None if agent is None else _as_dict(agent, "agent summary")
+
+    def get_agent_version(self, agent_name: str, version: str) -> dict[str, object]:
+        response = self._request(
+            "GET",
+            "/v3/console/ai/agents/version",
+            params={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "version": version,
+            },
+        )
+        body = self._envelope(response, action=f"get agent version {agent_name}@{version}")
+        assert body is not None
+        return _as_dict(body.get("data"), "agent version detail")
+
+    def create_agent_draft(
+        self,
+        agent_name: str,
+        *,
+        version: str,
+        call_interfaces: Sequence[Mapping[str, object]],
+        display_name: str | None = None,
+        description: str | None = None,
+        icon_url: str | None = None,
+        provider: Mapping[str, object] | None = None,
+        tags: Sequence[str] | None = None,
+        extensions: Mapping[str, object] | None = None,
+        author: str = "e2e",
+        change_description: str | None = None,
+        based_on_version: str | None = None,
+    ) -> None:
+        form: dict[str, str] = {
+            "namespaceId": self.namespace,
+            "agentName": agent_name,
+            "version": version,
+            "author": author,
+            "changeDescription": change_description or f"{agent_name}@{version}",
+        }
+        if call_interfaces:
+            form["callInterfaces"] = _json_dumps([dict(item) for item in call_interfaces])
+        if based_on_version is not None:
+            form["basedOnVersion"] = based_on_version
+        if display_name is not None:
+            form["displayName"] = display_name
+        if description is not None:
+            form["description"] = description
+        if icon_url is not None:
+            form["iconUrl"] = icon_url
+        if provider is not None:
+            form["provider"] = _json_dumps(dict(provider))
+        if tags is not None:
+            form["tags"] = _json_dumps(list(tags))
+        if extensions is not None:
+            form["extensions"] = _json_dumps(dict(extensions))
+        response = self._request("POST", "/v3/console/ai/agents/draft", data=form)
+        self._envelope(response, action=f"create agent draft {agent_name}@{version}")
+
+    def update_agent_draft(
+        self,
+        agent_name: str,
+        *,
+        version: str,
+        call_interfaces: Sequence[Mapping[str, object]],
+        change_description: str | None = None,
+    ) -> None:
+        response = self._request(
+            "PUT",
+            "/v3/console/ai/agents/draft",
+            data={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "version": version,
+                "callInterfaces": _json_dumps([dict(item) for item in call_interfaces]),
+                "changeDescription": change_description or f"update draft {agent_name}@{version}",
+            },
+        )
+        self._envelope(response, action=f"update agent draft {agent_name}@{version}")
+
+    def submit_agent_version(self, agent_name: str, version: str) -> None:
+        response = self._request(
+            "POST",
+            "/v3/console/ai/agents/submit",
+            data={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "version": version,
+            },
+        )
+        self._envelope(response, action=f"submit agent {agent_name}@{version}")
+
+    def offline_agent_version(self, agent_name: str, version: str) -> None:
+        response = self._request(
+            "POST",
+            "/v3/console/ai/agents/offline",
+            data={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "version": version,
+            },
+        )
+        self._envelope(response, action=f"offline agent {agent_name}@{version}")
+
+    def publish_agent_version(self, agent_name: str, version: str) -> bool:
+        """Publish after submit; tolerate Nacos moving the version straight to online."""
+        response = self._request(
+            "POST",
+            "/v3/console/ai/agents/publish",
+            data={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "version": version,
+            },
+        )
+        if response.status_code == 200:
+            try:
+                body = _as_dict(response.json(), "publish agent")
+            except ValueError as exc:
+                raise AssertionError(f"publish agent returned non-JSON: {response.text}") from exc
+            if body.get("code") == _CODE_SUCCESS:
+                return True
+            raise AssertionError(f"publish agent {agent_name}@{version} failed: {body}")
+        if response.status_code == 400:
+            detail = self.get_agent_version(agent_name, version)
+            if detail.get("status") == "online":
+                return False
+        raise AssertionError(
+            f"publish agent {agent_name}@{version} failed: "
+            f"HTTP {response.status_code} {response.text}"
+        )
+
+    def update_agent_metadata(
+        self,
+        agent_name: str,
+        *,
+        display_name: str,
+        description: str,
+        icon_url: str | None,
+        provider: Mapping[str, object] | None,
+        tags: Sequence[str] = (),
+        extensions: Mapping[str, object] | None = None,
+        status: str = "enable",
+    ) -> None:
+        form: dict[str, str] = {
+            "namespaceId": self.namespace,
+            "agentName": agent_name,
+            "displayName": display_name,
+            "description": description,
+            "status": status,
+        }
+        if icon_url is not None:
+            form["iconUrl"] = icon_url
+        if provider is not None:
+            form["provider"] = _json_dumps(dict(provider))
+        form["tags"] = _json_dumps(list(tags))
+        form["extensions"] = _json_dumps(dict(extensions or {}))
+        response = self._request("PUT", "/v3/console/ai/agents", data=form)
+        self._envelope(response, action=f"update agent metadata {agent_name}")
+
+    def delete_agent(self, agent_name: str) -> None:
+        response = self._request(
+            "DELETE",
+            "/v3/console/ai/agents",
+            params={"namespaceId": self.namespace, "agentName": agent_name},
+        )
+        self._envelope(response, action=f"delete agent {agent_name}", allow_not_found=True)
+
+    def list_agent_versions(self, agent_name: str) -> list[dict[str, object]]:
+        response = self._request(
+            "GET",
+            "/v3/console/ai/agents/versions",
+            params={
+                "namespaceId": self.namespace,
+                "agentName": agent_name,
+                "pageNo": "1",
+                "pageSize": "100",
+            },
+        )
+        body = self._envelope(
+            response, action=f"list agent versions {agent_name}", allow_not_found=True
+        )
+        if body is None:
+            return []
+        data = _as_dict(body.get("data"), "agent versions page")
+        items = _as_list(data.get("pageItems", []), "agent version items")
+        return [_as_dict(item, "agent version summary") for item in items]
+
+    def next_agent_version(self, agent_name: str, *, base_version: str = "1.0.0") -> str:
+        used = {
+            str(entry["version"])
+            for entry in self.list_agent_versions(agent_name)
+            if isinstance(entry.get("version"), str)
+        }
+        parts = base_version.split(".")
+        prefix = ".".join(parts[:2]) if len(parts) >= 3 else base_version
+        patch = 0
+        while f"{prefix}.{patch}" in used:
+            patch += 1
+        return f"{prefix}.{patch}"
+
+    def create_and_publish_agent_card(
+        self,
+        agent_name: str,
+        *,
+        version: str,
+        native_descriptor: Mapping[str, object],
+        display_name: str | None = None,
+        description: str | None = None,
+        icon_url: str | None = None,
+        provider: Mapping[str, object] | None = None,
+        tags: Sequence[str] | None = None,
+        extensions: Mapping[str, object] | None = None,
+        endpoint_url: str | None = None,
+        protocol: str = "a2a",
+    ) -> None:
+        """Publish an Agent Card version through draft -> submit -> publish."""
+        existing = self.get_agent(agent_name)
+        call_interfaces = build_agent_call_interfaces(
+            native_descriptor, protocol=protocol, endpoint_url=endpoint_url
+        )
+        if existing is None:
+            self.create_agent_draft(
+                agent_name,
+                version=version,
+                call_interfaces=call_interfaces,
+                display_name=display_name,
+                description=description,
+                icon_url=icon_url,
+                provider=provider,
+                tags=tags,
+                extensions=extensions if extensions is not None else {},
+                change_description=f"publish {agent_name}@{version}",
+            )
+        else:
+            # Nacos only accepts directory metadata when creating the very first draft.
+            self.create_agent_draft(
+                agent_name,
+                version=version,
+                call_interfaces=call_interfaces,
+                change_description=f"publish {agent_name}@{version}",
+            )
+        self.submit_agent_version(agent_name, version)
+        self.publish_agent_version(agent_name, version)
+
+    def ensure_demo_agent_card(self, agent_id: str) -> None:
+        """Ensure one demo Agent Card matches fixtures.py in the Agent Registry."""
+        card = DEMO_AGENT_CARDS[agent_id]
+        existing = self.get_agent(agent_id)
+        if existing is None:
+            version = card.version
+            self.create_and_publish_agent_card(
+                agent_id,
+                version=version,
+                native_descriptor=card.native_descriptor(agent_id, version=version),
+                display_name=card.display_name,
+                description=card.description,
+                icon_url=card.icon_url,
+                provider=card.provider(),
+                tags=card.tags,
+                endpoint_url=f"http://agent-{agent_id}:8001/a2a",
+            )
+            return
+        if not _agent_metadata_matches(existing, card):
+            self.update_agent_metadata(
+                agent_id,
+                display_name=card.display_name,
+                description=card.description,
+                icon_url=card.icon_url,
+                provider=card.provider(),
+                tags=card.tags,
+                extensions={},
+                status="enable",
+            )
+        latest = _agent_latest_version(existing)
+        if latest is not None:
+            detail = self.get_agent_version(agent_id, latest)
+            actual = _agent_a2a_descriptor(detail)
+            expected = card.native_descriptor(agent_id, version=latest)
+            if (
+                detail.get("status") == "online"
+                and actual is not None
+                and _descriptor_matches(actual, expected)
+            ):
+                return
+        version = self.next_agent_version(agent_id, base_version=card.version)
+        self.create_and_publish_agent_card(
+            agent_id,
+            version=version,
+            native_descriptor=card.native_descriptor(agent_id, version=version),
+            endpoint_url=f"http://agent-{agent_id}:8001/a2a",
+        )
+
+    def restore_demo_agent(self, agent_id: str) -> None:
+        """Restore a demo Agent Registry card after a test replaced or edited it."""
+        self.ensure_demo_agent_card(agent_id)
+
     # --- Demo notes fixtures (seed the same content documented in GUIDE.md) ---
 
-    def ensure_demo_agent(self) -> None:
-        """Ensure the demo notes Prompt, Skills and default Agent Profile with schema are online."""
-        self._ensure_demo_prompt()
+    def ensure_demo_agents(self) -> None:
+        """Ensure demo Prompts, Skills, Agent Profiles and Agent Cards are online."""
+        self._ensure_prompt(
+            DEMO_PROMPT_KEY,
+            DEMO_PROMPT_TEMPLATE,
+            DEMO_PROMPT_VARIABLES,
+            version=DEMO_PROMPT_VERSION,
+            description="Demo notes base prompt",
+        )
+        self._ensure_prompt(
+            MINIMAL_PROMPT_KEY,
+            MINIMAL_PROMPT_TEMPLATE,
+            MINIMAL_PROMPT_VARIABLES,
+            version=MINIMAL_PROMPT_VERSION,
+            description="Minimal schema agent prompt",
+        )
         for name, description, body in DEMO_SKILLS:
-            skill_md = demo_skill_markdown(name, description, body)
-            self._ensure_demo_skill(name, skill_md)
-        self.publish_agent_profile(DEMO_AGENT_ID, DEMO_PROFILE_YAML)
+            self._ensure_skill(
+                name,
+                demo_skill_markdown(name, description, body),
+                version=DEMO_SKILL_VERSION,
+            )
+        self._ensure_skill(
+            MINIMAL_SKILL_NAME,
+            demo_skill_markdown(
+                MINIMAL_SKILL_NAME,
+                "Minimal schema agent skill",
+                MINIMAL_SKILL_BODY,
+                version="1.0.0",
+            ),
+            version="1.0.0",
+        )
+        for agent_id, profile_yaml in DEMO_PROFILE_YAMLS.items():
+            self.publish_agent_profile(agent_id, profile_yaml)
+        for agent_id in DEMO_AGENT_CARDS:
+            self.ensure_demo_agent_card(agent_id)
 
-    def _ensure_demo_prompt(self) -> None:
-        variables: list[dict[str, object]] = [
-            {
-                "name": variable.name,
-                "defaultValue": variable.default_value,
-                "description": variable.description,
-            }
-            for variable in DEMO_PROMPT_VARIABLES
-        ]
-        governance = self.get_prompt_governance(DEMO_PROMPT_KEY)
+    def restore_demo_profile(self, agent_id: AgentId) -> None:
+        """Restore a fixed compose agent profile after a test temporarily replaced it."""
+        self.publish_agent_profile(agent_id, DEMO_PROFILE_YAMLS[agent_id])
+
+    def _ensure_prompt(
+        self,
+        prompt_key: str,
+        template: str,
+        prompt_variables: Sequence[PromptVariable],
+        *,
+        version: str,
+        description: str,
+    ) -> None:
+        variables: list[dict[str, object]] = []
+        for variable in prompt_variables:
+            variables.append(
+                {
+                    "name": variable.name,
+                    "defaultValue": variable.default_value,
+                    "description": variable.description,
+                }
+            )
+        governance = self.get_prompt_governance(prompt_key)
         if governance is not None:
             latest = governance.get("latestVersion")
             if isinstance(latest, str) and latest:
-                detail = self.get_prompt_version(DEMO_PROMPT_KEY, latest)
-                if detail.get("template") == DEMO_PROMPT_TEMPLATE:
+                detail = self.get_prompt_version(prompt_key, latest)
+                if detail.get("template") == template:
                     return
         self.create_and_publish_prompt(
-            DEMO_PROMPT_KEY,
-            version=DEMO_PROMPT_VERSION,
-            template=DEMO_PROMPT_TEMPLATE,
+            prompt_key,
+            version=version,
+            template=template,
             variables=variables,
-            description="Demo notes base prompt",
-            commit_msg="demo notes base prompt",
+            description=description,
+            commit_msg=description,
         )
 
-    def _ensure_demo_skill(self, skill_name: str, skill_md: str) -> None:
+    def _ensure_skill(self, skill_name: str, skill_md: str, *, version: str) -> None:
         detail = self.get_skill_detail(skill_name)
         if detail is not None:
             labels = detail.get("labels")
@@ -589,14 +951,99 @@ class NacosConsoleApi:
                 else None
             )
             if isinstance(latest, str) and latest:
-                version = self.get_skill_version(skill_name, latest)
-                if version.get("skillMd") == skill_md:
+                skill_version = self.get_skill_version(skill_name, latest)
+                if skill_version.get("skillMd") == skill_md:
                     return
         self.create_and_publish_skill(
             skill_name,
             skill_md,
-            version=DEMO_SKILL_VERSION,
+            version=version,
         )
+
+
+def build_agent_call_interfaces(
+    native_descriptor: Mapping[str, object],
+    *,
+    protocol: str = "a2a",
+    endpoint_url: str | None = None,
+) -> list[dict[str, object]]:
+    """Build the Nacos 3.3.1 callInterfaces payload for one Agent Card descriptor."""
+    endpoint_sets: list[dict[str, object]] = []
+    if endpoint_url is not None:
+        endpoint_sets.append(
+            {
+                "source": "DECLARED",
+                "endpoints": [{"uri": endpoint_url, "transport": "JSONRPC"}],
+            }
+        )
+    return [
+        {
+            "protocol": protocol,
+            "protocolVersion": "1.0",
+            "descriptorMediaType": "application/json",
+            "nativeDescriptor": dict(native_descriptor),
+            "endpointSourceOrder": ["DECLARED", "RUNTIME"],
+            "endpointSets": endpoint_sets,
+        }
+    ]
+
+
+def _agent_latest_version(agent: Mapping[str, object]) -> str | None:
+    version_info = agent.get("versionInfo")
+    if not isinstance(version_info, Mapping):
+        return None
+    labels = cast(Mapping[str, object], version_info).get("labels")
+    if not isinstance(labels, Mapping):
+        return None
+    latest = cast(Mapping[str, object], labels).get("latest")
+    return latest if isinstance(latest, str) and latest.strip() else None
+
+
+def _agent_a2a_descriptor(detail: Mapping[str, object]) -> dict[str, object] | None:
+    interfaces = detail.get("callInterfaces")
+    if not isinstance(interfaces, list):
+        return None
+    for item in cast(list[object], interfaces):
+        if not isinstance(item, Mapping):
+            continue
+        interface = cast(Mapping[str, object], item)
+        if str(interface.get("protocol", "")).strip().lower() != "a2a":
+            continue
+        native = interface.get("nativeDescriptor")
+        if isinstance(native, Mapping):
+            return {str(key): value for key, value in cast(Mapping[object, object], native).items()}
+    return None
+
+
+def _descriptor_matches(actual: Mapping[str, object], expected: Mapping[str, object]) -> bool:
+    return all(actual.get(key) == value for key, value in expected.items())
+
+
+def _agent_metadata_matches(agent: Mapping[str, object], card: DemoAgentCard) -> bool:
+    if agent.get("displayName") != card.display_name:
+        return False
+    if agent.get("description") != card.description:
+        return False
+    if agent.get("iconUrl") != card.icon_url:
+        return False
+    if agent.get("status") != "enable":
+        return False
+    provider = agent.get("provider")
+    if not isinstance(provider, Mapping):
+        return False
+    provider_map = cast(Mapping[str, object], provider)
+    if (
+        provider_map.get("name") != card.provider_name
+        or provider_map.get("url") != card.provider_url
+    ):
+        return False
+    tags = agent.get("tags")
+    if isinstance(tags, list):
+        if [str(tag) for tag in cast(list[object], tags)] != list(card.tags):
+            return False
+    elif card.tags:
+        return False
+    return True
 
 
 def _json_dumps(value: object) -> str:

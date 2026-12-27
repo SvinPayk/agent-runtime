@@ -1,4 +1,4 @@
-"""Nacos v3 adapter: login/accessToken auth, config reads, AI Prompt/Skill registry, readiness."""
+"""Nacos v3 adapters: shared transport, config, Prompt/Skill, Agent Registry, readiness."""
 
 import asyncio
 import io
@@ -9,14 +9,21 @@ from typing import Literal, cast
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent_runtime.application.errors import ConfigurationUnavailableError
+from agent_runtime.application.errors import (
+    AgentConfigurationError,
+    ConfigurationUnavailableError,
+)
 from agent_runtime.application.ports import (
+    AgentCardRecord,
+    AgentProviderInfo,
+    AgentRegistryMetadata,
     ConfigDocument,
     ConfigurationSource,
     PromptDocument,
     SkillDocument,
 )
-from agent_runtime.domain.agent_config import PromptVariable
+from agent_runtime.domain.agent_config import AgentId, PromptVariable
+from agent_runtime.domain.json import to_json_value
 
 _CODE_SUCCESS = 0
 _CODE_NOT_FOUND = 20004
@@ -75,6 +82,44 @@ class _PromptData(BaseModel):
     variables: list[_PromptVariableData] = Field(default_factory=list[_PromptVariableData])
 
 
+class _AgentProviderData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    url: str | None = None
+
+
+class _AgentSummaryData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    display_name: str | None = Field(default=None, alias="displayName")
+    description: str | None = None
+    icon_url: str | None = Field(default=None, alias="iconUrl")
+    provider: _AgentProviderData | None = None
+    status: str | None = None
+
+
+class _AgentOverviewData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    agent: _AgentSummaryData
+
+
+class _AgentCallInterfaceData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    protocol: str | None = None
+    native_descriptor: object | None = Field(default=None, alias="nativeDescriptor")
+
+
+class _AgentDiscoveryData(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    call_interfaces: list[_AgentCallInterfaceData] = Field(
+        default_factory=list[_AgentCallInterfaceData], alias="callInterfaces"
+    )
+
+
 def _normalize_url(url: str) -> str:
     base = url.strip().rstrip("/")
     if base.endswith("/nacos"):
@@ -84,23 +129,30 @@ def _normalize_url(url: str) -> str:
     return base
 
 
-class NacosConfigClient:
-    """ConfigurationSource adapter backed by the Nacos v3 Client/Admin APIs."""
+def _require_data[T: BaseModel](envelope: _Envelope, *, expected: type[T]) -> T:
+    if envelope.code != _CODE_SUCCESS:
+        raise NacosError(
+            f"Nacos request failed with code {envelope.code}: {envelope.message or 'unknown'}"
+        )
+    try:
+        return expected.model_validate(envelope.data)
+    except ValidationError as exc:
+        raise NacosError("Nacos returned an unexpected response") from exc
+
+
+class _NacosTransport:
+    """Shared Nacos v3 transport: HTTP client, login/accessToken refresh and envelopes."""
 
     def __init__(
         self,
         *,
         url: str,
-        namespace: str,
-        group: str,
         username: str,
         password: str,
         timeout_s: float,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = _normalize_url(url)
-        self._namespace = namespace
-        self._group = group
         self._username = username
         self._password = password
         self._timeout_s = timeout_s
@@ -119,119 +171,7 @@ class NacosConfigClient:
         """Close the underlying HTTP connection pool."""
         await self._http.aclose()
 
-    async def check_available(self) -> bool:
-        """Return True when Nacos is ready and the configured credentials can read configs."""
-        try:
-            async with asyncio.timeout(self._timeout_s):
-                readiness = await self._request("GET", "/nacos/v3/admin/core/state/readiness")
-                if readiness.code != _CODE_SUCCESS or readiness.data != "ok":
-                    return False
-                probe = await self._request(
-                    "GET",
-                    "/nacos/v3/admin/cs/config",
-                    params={
-                        "dataId": _READINESS_PROBE_DATA_ID,
-                        "groupName": self._group,
-                        "namespaceId": self._namespace,
-                    },
-                )
-                return probe.code in (_CODE_SUCCESS, _CODE_NOT_FOUND)
-        except (TimeoutError, httpx.HTTPError, NacosError, ValidationError):
-            return False
-
-    async def get_config(self, data_id: str) -> ConfigDocument | None:
-        """Read a configuration entry via the Admin API v3, or None when absent."""
-        envelope = await self._request(
-            "GET",
-            "/nacos/v3/admin/cs/config",
-            params={
-                "dataId": data_id,
-                "groupName": self._group,
-                "namespaceId": self._namespace,
-            },
-        )
-        if envelope.code == _CODE_NOT_FOUND:
-            return None
-        data = self._require_data(envelope, expected=_ConfigData)
-        return ConfigDocument(
-            data_id=data.data_id,
-            group=data.group_name,
-            namespace=data.namespace_id,
-            content=data.content,
-            md5=data.md5,
-            config_type=data.config_type,
-        )
-
-    async def get_prompt(
-        self, prompt_key: str, *, version: str | None = None, label: str | None = None
-    ) -> PromptDocument | None:
-        """Read a published Prompt version from the AI Prompt Client API, or None when absent."""
-        params: dict[str, str] = {"promptKey": prompt_key, "namespaceId": self._namespace}
-        if version is not None:
-            params["version"] = version
-        elif label is not None:
-            params["label"] = label
-        envelope = await self._request("GET", "/nacos/v3/client/ai/prompt", params=params)
-        if envelope.code == _CODE_NOT_FOUND:
-            return None
-        data = self._require_data(envelope, expected=_PromptData)
-        resolved_version = data.version or version
-        if resolved_version is None:
-            raise NacosError("Nacos Prompt response is missing a version")
-        return PromptDocument(
-            key=data.prompt_key or prompt_key,
-            version=resolved_version,
-            template=data.template,
-            md5=data.md5,
-            variables=tuple(
-                PromptVariable(
-                    name=variable.name,
-                    default_value=variable.default_value,
-                    description=variable.description,
-                )
-                for variable in data.variables
-            ),
-        )
-
-    async def get_skill(
-        self, skill_name: str, *, version: str | None = None, label: str | None = None
-    ) -> SkillDocument | None:
-        """Read a published Skill ZIP from the AI Skill Client API, or None when absent."""
-        params: dict[str, str] = {"name": skill_name, "namespaceId": self._namespace}
-        if version is not None:
-            params["version"] = version
-        elif label is not None:
-            params["label"] = label
-        response = await self._send_authorized("GET", "/nacos/v3/client/ai/skills", params=params)
-        if response.status_code == 404:
-            return None
-        content_type = response.headers.get("content-type", "")
-        if "json" in content_type:
-            envelope = self._parse_envelope(response)
-            if envelope.code == _CODE_NOT_FOUND:
-                return None
-            raise NacosError(
-                f"Nacos Skill request failed with code {envelope.code}: "
-                f"{envelope.message or 'unknown'}"
-            )
-        resolved_version = response.headers.get("X-Nacos-Skill-Resolved-Version") or version
-        if resolved_version is None or not resolved_version.strip():
-            raise NacosError("Nacos Skill response is missing a resolved version")
-        return SkillDocument(
-            name=skill_name,
-            content=_extract_skill_md(response.content),
-            version=resolved_version,
-            md5=response.headers.get("X-Nacos-Skill-Md5"),
-        )
-
-    def _require_data[T: BaseModel](self, envelope: _Envelope, *, expected: type[T]) -> T:
-        if envelope.code != _CODE_SUCCESS:
-            raise NacosError(
-                f"Nacos request failed with code {envelope.code}: {envelope.message or 'unknown'}"
-            )
-        return expected.model_validate(envelope.data)
-
-    async def _request(
+    async def request(
         self,
         method: Literal["GET", "POST"],
         path: str,
@@ -240,21 +180,24 @@ class NacosConfigClient:
         data: dict[str, str] | None = None,
         authenticated: bool = True,
     ) -> _Envelope:
-        response = await self._send_authorized(
+        response = await self.send_authorized(
             method, path, params=params, data=data, authenticated=authenticated
         )
-        return self._parse_envelope(response)
+        return self.parse_envelope(response)
 
-    def _parse_envelope(self, response: httpx.Response) -> _Envelope:
+    def parse_envelope(self, response: httpx.Response) -> _Envelope:
         try:
             payload: object = response.json()
         except ValueError as exc:
             raise NacosError("Nacos returned a non-JSON response") from exc
         if not isinstance(payload, dict):
             raise NacosError("Nacos returned an unexpected response body")
-        return _Envelope.model_validate(cast(dict[str, object], payload))
+        try:
+            return _Envelope.model_validate(cast(dict[str, object], payload))
+        except ValidationError as exc:
+            raise NacosError("Nacos returned an unexpected response body") from exc
 
-    async def _send_authorized(
+    async def send_authorized(
         self,
         method: Literal["GET", "POST"],
         path: str,
@@ -327,6 +270,233 @@ class NacosConfigClient:
         self._token = login.access_token
         self._token_expires_at = time.monotonic() + max(0.0, login.token_ttl - margin)
         return self._token
+
+
+class NacosConfigClient:
+    """ConfigurationSource adapter backed by the Nacos v3 Client/Admin APIs."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        namespace: str,
+        group: str,
+        username: str,
+        password: str,
+        timeout_s: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._namespace = namespace
+        self._group = group
+        self._timeout_s = timeout_s
+        self._transport = _NacosTransport(
+            url=url,
+            username=username,
+            password=password,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP connection pool."""
+        await self._transport.aclose()
+
+    async def check_available(self) -> bool:
+        """Return True when Nacos is ready and the configured credentials can read configs."""
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                readiness = await self._transport.request(
+                    "GET", "/nacos/v3/admin/core/state/readiness"
+                )
+                if readiness.code != _CODE_SUCCESS or readiness.data != "ok":
+                    return False
+                probe = await self._transport.request(
+                    "GET",
+                    "/nacos/v3/admin/cs/config",
+                    params={
+                        "dataId": _READINESS_PROBE_DATA_ID,
+                        "groupName": self._group,
+                        "namespaceId": self._namespace,
+                    },
+                )
+                return probe.code in (_CODE_SUCCESS, _CODE_NOT_FOUND)
+        except (TimeoutError, httpx.HTTPError, NacosError, ValidationError):
+            return False
+
+    async def get_config(self, data_id: str) -> ConfigDocument | None:
+        """Read a configuration entry via the Admin API v3, or None when absent."""
+        envelope = await self._transport.request(
+            "GET",
+            "/nacos/v3/admin/cs/config",
+            params={
+                "dataId": data_id,
+                "groupName": self._group,
+                "namespaceId": self._namespace,
+            },
+        )
+        if envelope.code == _CODE_NOT_FOUND:
+            return None
+        data = _require_data(envelope, expected=_ConfigData)
+        return ConfigDocument(
+            data_id=data.data_id,
+            group=data.group_name,
+            namespace=data.namespace_id,
+            content=data.content,
+            md5=data.md5,
+            config_type=data.config_type,
+        )
+
+    async def get_prompt(
+        self, prompt_key: str, *, version: str | None = None, label: str | None = None
+    ) -> PromptDocument | None:
+        """Read a published Prompt version from the AI Prompt Client API, or None when absent."""
+        params: dict[str, str] = {"promptKey": prompt_key, "namespaceId": self._namespace}
+        if version is not None:
+            params["version"] = version
+        elif label is not None:
+            params["label"] = label
+        envelope = await self._transport.request("GET", "/nacos/v3/client/ai/prompt", params=params)
+        if envelope.code == _CODE_NOT_FOUND:
+            return None
+        data = _require_data(envelope, expected=_PromptData)
+        resolved_version = data.version or version
+        if resolved_version is None:
+            raise NacosError("Nacos Prompt response is missing a version")
+        return PromptDocument(
+            key=data.prompt_key or prompt_key,
+            version=resolved_version,
+            template=data.template,
+            md5=data.md5,
+            variables=tuple(
+                PromptVariable(
+                    name=variable.name,
+                    default_value=variable.default_value,
+                    description=variable.description,
+                )
+                for variable in data.variables
+            ),
+        )
+
+    async def get_skill(
+        self, skill_name: str, *, version: str | None = None, label: str | None = None
+    ) -> SkillDocument | None:
+        """Read a published Skill ZIP from the AI Skill Client API, or None when absent."""
+        params: dict[str, str] = {"name": skill_name, "namespaceId": self._namespace}
+        if version is not None:
+            params["version"] = version
+        elif label is not None:
+            params["label"] = label
+        response = await self._transport.send_authorized(
+            "GET", "/nacos/v3/client/ai/skills", params=params
+        )
+        if response.status_code == 404:
+            return None
+        content_type = response.headers.get("content-type", "")
+        if "json" in content_type:
+            envelope = self._transport.parse_envelope(response)
+            if envelope.code == _CODE_NOT_FOUND:
+                return None
+            raise NacosError(
+                f"Nacos Skill request failed with code {envelope.code}: "
+                f"{envelope.message or 'unknown'}"
+            )
+        resolved_version = response.headers.get("X-Nacos-Skill-Resolved-Version") or version
+        if resolved_version is None or not resolved_version.strip():
+            raise NacosError("Nacos Skill response is missing a resolved version")
+        return SkillDocument(
+            name=skill_name,
+            content=_extract_skill_md(response.content),
+            version=resolved_version,
+            md5=response.headers.get("X-Nacos-Skill-Md5"),
+        )
+
+
+class NacosAgentRegistryClient:
+    """AgentCardSource adapter backed by the Nacos v3 Agent Registry discovery/admin APIs."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        namespace: str,
+        username: str,
+        password: str,
+        timeout_s: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._namespace = namespace
+        self._transport = _NacosTransport(
+            url=url,
+            username=username,
+            password=password,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP connection pool."""
+        await self._transport.aclose()
+
+    async def get_agent_card_record(self, agent_id: AgentId) -> AgentCardRecord | None:
+        """Read the latest published a2a Agent Registry record fresh from Nacos."""
+        agent_name = str(agent_id)
+        discovery_envelope = await self._transport.request(
+            "GET",
+            "/nacos/v3/client/ai/agents",
+            params={
+                "namespaceId": self._namespace,
+                "agentName": agent_name,
+                "label": "latest",
+                "protocol": "a2a",
+            },
+        )
+        if discovery_envelope.code == _CODE_NOT_FOUND:
+            return None
+        discovery = _require_data(discovery_envelope, expected=_AgentDiscoveryData)
+        interface = next(
+            (
+                item
+                for item in discovery.call_interfaces
+                if item.protocol is not None and item.protocol.strip().lower() == "a2a"
+            ),
+            None,
+        )
+        if interface is None:
+            return None
+
+        metadata_envelope = await self._transport.request(
+            "GET",
+            "/nacos/v3/admin/ai/agents",
+            params={"namespaceId": self._namespace, "agentName": agent_name},
+        )
+        if metadata_envelope.code == _CODE_NOT_FOUND:
+            return None
+        overview = _require_data(metadata_envelope, expected=_AgentOverviewData)
+        summary = overview.agent
+        status = (summary.status or "").strip().lower()
+        if status in ("disable", "disabled"):
+            return None
+        provider = summary.provider
+        try:
+            native_descriptor = to_json_value(interface.native_descriptor)
+        except ValueError as exc:
+            raise AgentConfigurationError(
+                "agent_card_invalid",
+                "Nacos Agent Registry returned an invalid nativeDescriptor",
+            ) from exc
+        return AgentCardRecord(
+            metadata=AgentRegistryMetadata(
+                display_name=summary.display_name,
+                description=summary.description,
+                icon_url=summary.icon_url,
+                provider=(
+                    AgentProviderInfo(name=provider.name, url=provider.url)
+                    if provider is not None
+                    else None
+                ),
+            ),
+            native_descriptor=native_descriptor,
+        )
 
 
 def _extract_skill_md(package: bytes) -> str:

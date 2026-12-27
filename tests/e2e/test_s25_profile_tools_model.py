@@ -19,6 +19,7 @@ from tests.support.e2e import submit_run
 from tests.support.fixtures import (
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_MARKER,
+    MINIMAL_AGENT_ID,
     NOTES_OUTPUT_SCHEMA,
     assert_valid_output,
     build_profile_yaml,
@@ -68,7 +69,12 @@ def _submit(
     task: str,
     agent_id: str | None = None,
 ) -> httpx.Response:
-    return submit_run(client, task=task, agent_id=agent_id, key_prefix="e2e-tools-model")
+    return submit_run(
+        client,
+        task=task,
+        agent_id=agent_id if agent_id is not None else "default",
+        key_prefix="e2e-tools-model",
+    )
 
 
 def _wait_status(
@@ -154,8 +160,7 @@ def _memory_empty() -> None:
 def test_restricted_tool_selection_and_alternate_model_work_with_snapshot_and_audit(
     stub: RunningStub, nacos_api: NacosConsoleApi
 ) -> None:
-    suffix = uuid4().hex[:8]
-    agent_id = f"e2e-tools-model-{suffix}"
+    agent_id = MINIMAL_AGENT_ID
     profile = _self_contained_profile(
         agent_id=agent_id,
         name="Restricted tools model agent",
@@ -249,7 +254,7 @@ def test_restricted_tool_selection_and_alternate_model_work_with_snapshot_and_au
         assert snapshot_decisions["list_directory"]["reason"] == "not_selected_by_profile"
     finally:
         with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
+            nacos_api.restore_demo_profile(agent_id)
 
 
 def test_invalid_profile_tool_server_and_secret_references_are_structured_503(
@@ -310,8 +315,7 @@ def test_invalid_profile_tool_server_and_secret_references_are_structured_503(
 def test_profile_limited_to_filesystem_hides_memory_tools_and_write_never_pauses(
     stub: RunningStub, nacos_api: NacosConsoleApi
 ) -> None:
-    suffix = uuid4().hex[:8]
-    agent_id = f"e2e-fs-only-{suffix}"
+    agent_id = MINIMAL_AGENT_ID
     profile = _self_contained_profile(
         agent_id=agent_id,
         name="Filesystem only agent",
@@ -358,14 +362,13 @@ def test_profile_limited_to_filesystem_hides_memory_tools_and_write_never_pauses
         _memory_empty()
     finally:
         with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
+            nacos_api.restore_demo_profile(agent_id)
 
 
 def test_profile_selecting_require_approval_memory_tool_cannot_weaken_policy(
     stub: RunningStub, nacos_api: NacosConsoleApi
 ) -> None:
-    suffix = uuid4().hex[:8]
-    agent_id = f"e2e-memory-approval-{suffix}"
+    agent_id = MINIMAL_AGENT_ID
     profile = _self_contained_profile(
         agent_id=agent_id,
         name="Memory approval agent",
@@ -415,4 +418,4 @@ def test_profile_selecting_require_approval_memory_tool_cannot_weaken_policy(
         _memory_empty()
     finally:
         with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
+            nacos_api.restore_demo_profile(agent_id)

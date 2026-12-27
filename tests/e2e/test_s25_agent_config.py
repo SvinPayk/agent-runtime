@@ -20,7 +20,9 @@ from tests.support.fixtures import (
     DEMO_PROMPT_MARKER,
     DEMO_PROMPT_TEMPLATE,
     DEMO_SKILLS,
+    MINIMAL_AGENT_ID,
     NOTES_OUTPUT_SCHEMA,
+    OPERATOR_AGENT_ID,
     assert_valid_output,
     build_profile_yaml,
     demo_skill_markdown,
@@ -55,7 +57,11 @@ def _submit(
     agent_id: str | None = None,
 ) -> httpx.Response:
     return submit_run(
-        client, task=task, idempotency_key=key, agent_id=agent_id, key_prefix="e2e-agent"
+        client,
+        task=task,
+        idempotency_key=key,
+        agent_id=agent_id if agent_id is not None else "default",
+        key_prefix="e2e-agent",
     )
 
 
@@ -129,8 +135,8 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
 ) -> None:
     suffix = uuid4().hex[:8]
     prompt_key = f"e2e-prompt-{suffix}"
-    agent_id = f"e2e-agent-{suffix}"
-    pinned_agent_id = f"e2e-pinned-{suffix}"
+    agent_id = MINIMAL_AGENT_ID
+    pinned_agent_id = OPERATOR_AGENT_ID
     marker_v1 = f"E2E_PROMPT_V1_{suffix}"
     marker_v2 = f"E2E_PROMPT_V2_{suffix}"
     variables = [{"name": "notes_dir", "defaultValue": "/data", "description": "notes directory"}]
@@ -234,8 +240,8 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
         assert second_summary["hash"] != pinned_summary["hash"]
     finally:
         with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
-            nacos_api.delete_config(f"agent.profile.{pinned_agent_id}")
+            nacos_api.restore_demo_profile(agent_id)
+            nacos_api.restore_demo_profile(pinned_agent_id)
             nacos_api.delete_prompt(prompt_key)
 
 
@@ -284,43 +290,39 @@ def test_skill_zip_lifecycle_draft_review_publish_with_optional_files(
 
 
 def test_idempotency_key_is_scoped_by_agent_and_get_exposes_agent_id(
-    stub: RunningStub, nacos_api: NacosConsoleApi
+    stub: RunningStub,
 ) -> None:
     suffix = uuid4().hex[:8]
-    agent_id = f"e2e-scope-{suffix}"
-    profile = build_profile_yaml(
-        agent_id=agent_id,
-        name="E2E scoped agent",
-        prompt={"key": DEMO_PROMPT_KEY, "label": "latest"},
-        skills=[],
-        output_schema=NOTES_OUTPUT_SCHEMA,
-        mcp_servers=["filesystem"],
-    )
+    agent_id = MINIMAL_AGENT_ID
     key = f"e2e-shared-{suffix}"
-    try:
-        nacos_api.publish_config(f"agent.profile.{agent_id}", profile)
-        payload = {"task": "Read notes and build a NotesReport.", "idempotency_key": key}
-        with _client() as client:
-            default_created = client.post("/runs", json=payload)
-            scoped_created = client.post("/runs", json={**payload, "agent_id": agent_id})
-            assert default_created.status_code == 202, default_created.text
-            assert scoped_created.status_code == 202, scoped_created.text
-            default_id = str(cast(dict[str, object], default_created.json())["run_id"])
-            scoped_id = str(cast(dict[str, object], scoped_created.json())["run_id"])
-            assert default_id != scoped_id
+    payload = {
+        "task": "Read notes and build a NotesReport.",
+        "idempotency_key": key,
+        "agent_id": "default",
+    }
+    minimal_payload = {
+        "task": "MINIMAL_OUTPUT: answer with the minimal schema.",
+        "idempotency_key": key,
+        "agent_id": agent_id,
+    }
+    with _client() as client:
+        default_created = client.post("/runs", json=payload)
+        scoped_created = client.post("/runs", json=minimal_payload)
+        assert default_created.status_code == 202, default_created.text
+        assert scoped_created.status_code == 202, scoped_created.text
+        default_id = str(cast(dict[str, object], default_created.json())["run_id"])
+        scoped_id = str(cast(dict[str, object], scoped_created.json())["run_id"])
+        assert default_id != scoped_id
 
-            default_replay = client.post("/runs", json=payload)
-            scoped_replay = client.post("/runs", json={**payload, "agent_id": agent_id})
-            assert default_replay.status_code == 200
-            assert scoped_replay.status_code == 200
-            assert default_replay.json()["run_id"] == default_id
-            assert scoped_replay.json()["run_id"] == scoped_id
+        default_replay = client.post("/runs", json=payload)
+        scoped_replay = client.post("/runs", json=minimal_payload)
+        assert default_replay.status_code == 200
+        assert scoped_replay.status_code == 200
+        assert default_replay.json()["run_id"] == default_id
+        assert scoped_replay.json()["run_id"] == scoped_id
 
-            assert _wait_terminal(client, default_id)["agent_id"] == "default"
-            assert _wait_terminal(client, scoped_id)["agent_id"] == agent_id
-    finally:
-        with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
+        assert _wait_terminal(client, default_id)["agent_id"] == "default"
+        assert _wait_terminal(client, scoped_id)["agent_id"] == agent_id
 
 
 def test_missing_or_invalid_agent_configuration_gives_structured_error_without_fallback(

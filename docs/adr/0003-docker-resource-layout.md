@@ -11,7 +11,7 @@ MVP строится по слайсам S0–S5, каждый должен по
 - Каждый ресурс живёт в `resources/<name>/` со своим `Dockerfile` (включая `postgres`: `FROM postgres:18-alpine` + `init/`).
 - Образы собираются локально из этих папок; сторонние образы в compose напрямую не подключаются.
 - Один корневой `compose.yml` с `build: ./resources/<name>` и профилями `s0…s5`: `docker compose --profile s3 up -d --wait` поднимает только нужное слайсу.
-- Наружу публикуется только `agent-runtime` на `127.0.0.1`; Postgres и MCP-серверы доступны только по внутренней сети.
+- Наружу публикуется только HTTP API рантайма на `127.0.0.1` (и loopback-консоль Nacos): в одиночных профилях `s0–s2` это `agent-runtime`, в multi-agent профиле `s2.5` — выделенный `agent-operator`, а внутренние воркеры (`agent-default`, `agent-minimal`) и Postgres/MCP/Nacos API доступны только по внутренней сети. Все агентские сервисы используют один generic-образ `resources/agent-runtime/Dockerfile` и различаются env `AGENT_ID`.
 
 ## Последствия
 

@@ -1,21 +1,27 @@
-"""Composition root: the single place that wires settings, adapters and the API."""
+"""Composition root: the single place that wires settings, adapters and the HTTP/A2A apps."""
 
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine
 
+from agent_runtime import __version__
 from agent_runtime.api.app import Lifespan, build_app
+from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
-from agent_runtime.application.ports import AgentRunner
+from agent_runtime.application.ports import AgentRunner, Clock, IdGenerator
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
-from agent_runtime.domain.agent_config import ModelConfig, parse_agent_id
+from agent_runtime.domain.agent_config import AgentId, ModelConfig, parse_agent_id
 from agent_runtime.domain.tools import PolicyEngine
+from agent_runtime.infrastructure.a2a.app import create_a2a_app
+from agent_runtime.infrastructure.a2a.task_store import PostgresA2ATaskStore
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
     build_deepseek_model_factory,
@@ -26,7 +32,11 @@ from agent_runtime.infrastructure.mcp_readiness import (
     ProfileMcpReadinessProbe,
     RuntimeReadinessProbe,
 )
-from agent_runtime.infrastructure.nacos import NacosConfigClient, NacosReadinessProbe
+from agent_runtime.infrastructure.nacos import (
+    NacosAgentRegistryClient,
+    NacosConfigClient,
+    NacosReadinessProbe,
+)
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
@@ -35,12 +45,88 @@ from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
+A2A_RPC_PATH = "/a2a"
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Wire configuration, infrastructure adapters, worker and the HTTP API."""
-    resolved = settings if settings is not None else load_settings()
+def a2a_rpc_url(settings: Settings, agent_id: AgentId) -> str:
+    """Return the Agent Card RPC URL for one agent container."""
+    configured = settings.a2a_public_url.strip().rstrip("/")
+    base = configured or f"http://agent-{agent_id}:{settings.a2a_port}"
+    return f"{base}{A2A_RPC_PATH}"
 
+
+@dataclass(slots=True)
+class Runtime:
+    """Wired runtime dependencies and factories for the API and internal A2A applications."""
+
+    settings: Settings
+    engine: AsyncEngine
+    nacos_source: NacosConfigClient
+    agent_registry: NacosAgentRegistryClient
+    clock: Clock
+    ids: IdGenerator
+    audit_service: AuditService
+    hitl_service: HitlService
+    run_service: RunService
+    a2a_service: A2AService
+    task_store: PostgresA2ATaskStore
+    agent_config: AgentConfigResolver
+    worker: RunWorker
+    runtime_probe: RuntimeReadinessProbe
+    agent_id: AgentId
+
+    def build_api_app(self) -> FastAPI:
+        """Build the public-loopback HTTP API app; its lifespan owns the worker/resources."""
+        lifespan_factory: Lifespan = self._lifespan()
+        return build_app(
+            probe=self.runtime_probe,
+            run_service=self.run_service,
+            audit_service=self.audit_service,
+            hitl_service=self.hitl_service,
+            lifespan=lifespan_factory,
+        )
+
+    def build_a2a_app(self) -> FastAPI:
+        """Build the internal A2A 1.0 app (Agent Card + JSON-RPC) for this agent."""
+        rpc_url = a2a_rpc_url(self.settings, self.agent_id)
+        return create_a2a_app(
+            service=self.a2a_service,
+            task_store=self.task_store,
+            card_source=self.agent_registry,
+            agent_id=self.agent_id,
+            rpc_url=rpc_url,
+            rpc_path=A2A_RPC_PATH,
+            version=__version__,
+            clock=self.clock,
+            poll_interval_s=self.settings.worker_poll_interval_s,
+        )
+
+    def _lifespan(self) -> Lifespan:
+        @asynccontextmanager
+        async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
+            stop_event = asyncio.Event()
+            worker_task = asyncio.create_task(self.worker.run_forever(stop_event))
+            try:
+                yield
+            finally:
+                stop_event.set()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(worker_task), timeout=WORKER_SHUTDOWN_TIMEOUT_S
+                    )
+                except TimeoutError:
+                    worker_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker_task
+                await self.engine.dispose()
+                await self.nacos_source.aclose()
+                await self.agent_registry.aclose()
+
+        return lifespan
+
+
+def build_runtime(resolved: Settings) -> Runtime:
+    """Wire configuration, infrastructure adapters, worker and both app factories."""
     engine = create_database_engine(resolved)
     repository = PostgresRunRepository(engine)
     audit_repository = PostgresAuditRepository(engine)
@@ -49,12 +135,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
     hitl_service = HitlService(hitl_repository, clock, ids)
+    nacos_password = resolved.nacos_password.get_secret_value()
     nacos_source = NacosConfigClient(
         url=resolved.nacos_url,
         namespace=resolved.nacos_namespace,
         group=resolved.nacos_group,
         username=resolved.nacos_username,
-        password=resolved.nacos_password.get_secret_value(),
+        password=nacos_password,
+        timeout_s=resolved.readiness_timeout_s,
+    )
+    agent_registry = NacosAgentRegistryClient(
+        url=resolved.nacos_url,
+        namespace=resolved.nacos_namespace,
+        username=resolved.nacos_username,
+        password=nacos_password,
         timeout_s=resolved.readiness_timeout_s,
     )
 
@@ -93,11 +187,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent_config=agent_config,
         default_agent_id=default_agent_id,
     )
+    a2a_service = A2AService(
+        run_service=run_service,
+        repository=repository,
+        poll_interval_s=resolved.worker_poll_interval_s,
+    )
+    task_store = PostgresA2ATaskStore(
+        engine=engine,
+        run_repository=repository,
+        agent_id=default_agent_id,
+        clock=clock,
+    )
     worker = RunWorker(
         repository=repository,
         runner=runner,
         clock=clock,
         config_source=nacos_source,
+        agent_id=default_agent_id,
         poll_interval_s=resolved.worker_poll_interval_s,
     )
     database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)
@@ -113,31 +219,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         nacos=nacos_probe,
         mcp=mcp_probe,
     )
-
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
-        stop_event = asyncio.Event()
-        worker_task = asyncio.create_task(worker.run_forever(stop_event))
-        try:
-            yield
-        finally:
-            stop_event.set()
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(worker_task), timeout=WORKER_SHUTDOWN_TIMEOUT_S
-                )
-            except TimeoutError:
-                worker_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker_task
-            await engine.dispose()
-            await nacos_source.aclose()
-
-    lifespan_factory: Lifespan = lifespan
-    return build_app(
-        probe=runtime_probe,
-        run_service=run_service,
+    return Runtime(
+        settings=resolved,
+        engine=engine,
+        nacos_source=nacos_source,
+        agent_registry=agent_registry,
+        clock=clock,
+        ids=ids,
         audit_service=audit_service,
         hitl_service=hitl_service,
-        lifespan=lifespan_factory,
+        run_service=run_service,
+        a2a_service=a2a_service,
+        task_store=task_store,
+        agent_config=agent_config,
+        worker=worker,
+        runtime_probe=runtime_probe,
+        agent_id=default_agent_id,
     )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Wire configuration and return the HTTP API app (existing single-app entrypoint)."""
+    resolved = settings if settings is not None else load_settings()
+    return build_runtime(resolved).build_api_app()

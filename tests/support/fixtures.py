@@ -6,6 +6,7 @@ operator enters the same content in Nacos. Unit tests use scenario-neutral marke
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 import yaml
@@ -117,6 +118,7 @@ def build_profile_yaml(
     prompt: Mapping[str, object],
     output_schema: Mapping[str, object],
     name: str | None = None,
+    description: str | None = None,
     skills: Sequence[Mapping[str, object]] = (),
     mcp_servers: Sequence[str] | None = None,
     tools: Sequence[str] | None = None,
@@ -130,6 +132,8 @@ def build_profile_yaml(
         "skills": [dict(skill) for skill in skills],
         "output_schema": deepcopy(dict(output_schema)),
     }
+    if description is not None:
+        profile["description"] = description
     if mcp_servers is not None:
         profile["mcp_servers"] = list(mcp_servers)
     if tools is not None:
@@ -266,7 +270,7 @@ def make_test_snapshot(
 
 # --- Demo notes fixtures (seeded into real Nacos by e2e tests and described in GUIDE.md) ---
 
-DEMO_AGENT_ID = "default"
+DEMO_AGENT_ID = AgentId("default")
 DEMO_PROMPT_KEY = "notes-base"
 DEMO_PROMPT_VERSION = "1.0.0"
 DEMO_PROMPT_TEMPLATE = (
@@ -312,6 +316,7 @@ DEMO_OUTPUT_SCHEMA = NOTES_OUTPUT_SCHEMA
 DEMO_PROFILE_YAML = build_profile_yaml(
     agent_id=DEMO_AGENT_ID,
     name="Notes assistant",
+    description="Notes assistant that reads personal notes and produces typed reports.",
     prompt={
         "key": DEMO_PROMPT_KEY,
         "label": "latest",
@@ -324,6 +329,182 @@ DEMO_PROFILE_YAML = build_profile_yaml(
     output_schema=DEMO_OUTPUT_SCHEMA,
     mcp_servers=["filesystem", "memory"],
 )
+
+# Second agent served by its own compose container (AGENT_ID=minimal).
+MINIMAL_AGENT_ID = AgentId("minimal")
+MINIMAL_PROMPT_KEY = "minimal-base"
+MINIMAL_PROMPT_VERSION = "1.0.0"
+MINIMAL_PROMPT_MARKER = "MINIMAL_PROMPT_MARKER"
+MINIMAL_PROMPT_TEMPLATE = (
+    f"{MINIMAL_PROMPT_MARKER}: answer {{{{question}}}} through the final_result tool."
+)
+MINIMAL_PROMPT_VARIABLES = (
+    PromptVariable(name="question", default_value="task", description="question to answer"),
+)
+MINIMAL_OUTPUT_SCHEMA_MARKER = "MINIMAL_OUTPUT_SCHEMA_MARKER_V1"
+MINIMAL_SKILL_NAME = "minimal-skill"
+MINIMAL_SKILL_MARKER = "MINIMAL_SKILL_MARKER"
+MINIMAL_SKILL_BODY = f"{MINIMAL_SKILL_MARKER}: return the minimal answer schema."
+MINIMAL_PROFILE_YAML = build_profile_yaml(
+    agent_id=MINIMAL_AGENT_ID,
+    name="Minimal schema agent",
+    description="MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
+    prompt={"key": MINIMAL_PROMPT_KEY, "label": "latest"},
+    skills=[{"name": MINIMAL_SKILL_NAME, "label": "latest"}],
+    output_schema=MINIMAL_OUTPUT_SCHEMA,
+    tools=["search_nodes"],
+)
+
+# Operator/coordinator container profile: serves the public loopback API; selects all
+# read-only filesystem/memory tools so the notes prompt can discover and read files.
+OPERATOR_AGENT_ID = AgentId("operator")
+OPERATOR_PROFILE_YAML = build_profile_yaml(
+    agent_id=OPERATOR_AGENT_ID,
+    name="Operator agent",
+    description="Operator agent that publishes the loopback HTTP API and A2A server.",
+    prompt={
+        "key": DEMO_PROMPT_KEY,
+        "label": "latest",
+        "variables": {"notes_dir": "/data"},
+    },
+    skills=[],
+    output_schema=NOTES_OUTPUT_SCHEMA,
+    tools=[
+        "list_directory",
+        "directory_tree",
+        "search_files",
+        "read_text_file",
+        "read_multiple_files",
+        "get_file_info",
+        "search_nodes",
+        "open_nodes",
+        "read_graph",
+    ],
+)
+
+DEMO_PROFILE_YAMLS: dict[str, str] = {
+    DEMO_AGENT_ID: DEMO_PROFILE_YAML,
+    MINIMAL_AGENT_ID: MINIMAL_PROFILE_YAML,
+    OPERATOR_AGENT_ID: OPERATOR_PROFILE_YAML,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DemoAgentCard:
+    """Demo A2A Agent Card published in the Nacos Agent Registry (not Agent Profile)."""
+
+    version: str
+    display_name: str
+    description: str
+    icon_url: str
+    provider_name: str
+    provider_url: str
+    tags: tuple[str, ...]
+    documentation_url: str
+    skills: tuple[dict[str, object], ...]
+
+    def provider(self) -> dict[str, str]:
+        return {"name": self.provider_name, "url": self.provider_url}
+
+    def native_descriptor(
+        self,
+        agent_name: str,
+        *,
+        version: str | None = None,
+        description: str | None = None,
+        skills: Sequence[Mapping[str, object]] | None = None,
+        overrides: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        descriptor: dict[str, object] = {
+            "name": agent_name,
+            "description": self.description if description is None else description,
+            "version": version or self.version,
+            "iconUrl": self.icon_url,
+            "provider": {"organization": self.provider_name, "url": self.provider_url},
+            "documentationUrl": self.documentation_url,
+            "supportedInterfaces": [
+                {
+                    "url": f"http://agent-{agent_name}:8001/a2a",
+                    "protocolBinding": "JSONRPC",
+                    "protocolVersion": "1.0",
+                }
+            ],
+            "capabilities": {"streaming": False, "pushNotifications": False},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["application/json"],
+            "skills": [dict(skill) for skill in (self.skills if skills is None else tuple(skills))],
+        }
+        if overrides:
+            descriptor.update(dict(overrides))
+        return descriptor
+
+
+DEMO_AGENT_CARDS: dict[str, DemoAgentCard] = {
+    OPERATOR_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Operator agent",
+        description="Operator agent that publishes the loopback HTTP API and A2A server.",
+        icon_url="https://agent-runtime.example/icons/operator.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("operator", "api"),
+        documentation_url="https://agent-runtime.example/docs/operator",
+        skills=(
+            {
+                "id": "operator",
+                "name": "Operator coordination",
+                "description": "Accept public API tasks and coordinate agent runs.",
+                "tags": ["operator", "coordination"],
+                "examples": ["Submit a notes report task through the operator API."],
+            },
+        ),
+    ),
+    DEMO_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Notes assistant",
+        description="Notes assistant that reads personal notes and produces typed reports.",
+        icon_url="https://agent-runtime.example/icons/default.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("notes", "assistant"),
+        documentation_url="https://agent-runtime.example/docs/default",
+        skills=(
+            {
+                "id": "notes-report",
+                "name": "Notes report",
+                "description": "Produce a typed NotesReport from personal notes.",
+                "tags": ["notes", "report"],
+                "examples": ["Read the notes in /data and build the notes report."],
+            },
+            {
+                "id": "knowledge-graph",
+                "name": "Knowledge graph lookup",
+                "description": "Look up entities in the memory knowledge graph.",
+                "tags": ["memory", "knowledge-graph"],
+                "examples": ["Search the memory graph for books mentioned in notes."],
+            },
+        ),
+    ),
+    MINIMAL_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Minimal schema agent",
+        description="MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
+        icon_url="https://agent-runtime.example/icons/minimal.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("minimal", "schema"),
+        documentation_url="https://agent-runtime.example/docs/minimal",
+        skills=(
+            {
+                "id": "minimal",
+                "name": "Minimal answers",
+                "description": "Answer questions using the minimal output schema.",
+                "tags": ["minimal", "schema"],
+                "examples": ["MINIMAL_OUTPUT: answer through the A2A server."],
+            },
+        ),
+    ),
+}
 
 
 def demo_skill_markdown(

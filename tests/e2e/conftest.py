@@ -16,5 +16,5 @@ def nacos_api() -> Iterator[NacosConsoleApi]:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _seed_demo_nacos_agent(nacos_api: NacosConsoleApi) -> None:
-    nacos_api.ensure_demo_agent()
+def _seed_demo_nacos_agents(nacos_api: NacosConsoleApi) -> None:
+    nacos_api.ensure_demo_agents()
