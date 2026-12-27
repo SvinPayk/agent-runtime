@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
-from agent_runtime.domain.agent_config import AgentId, PromptVariable
+from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
 from agent_runtime.domain.runs import (
@@ -113,7 +113,7 @@ class IdGenerator(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AgentTask:
-    """Task handed to the runner for one Run with its snapshotted instructions and schema."""
+    """Task handed to the runner for one Run with its snapshotted instructions, schema and tools."""
 
     run_id: RunId
     idempotency_key: IdempotencyKey
@@ -122,6 +122,10 @@ class AgentTask:
     agent_id: AgentId
     instructions: str
     output_schema: dict[str, JsonValue]
+    model: ModelConfig
+    mcp_servers: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    required_servers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

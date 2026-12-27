@@ -55,6 +55,11 @@ class AuditService:
             "agent_id": str(run.agent_id),
         }
         if run.profile_snapshot is not None:
+            payload["model"] = {
+                "name": run.profile_snapshot.model.name,
+                "thinking": run.profile_snapshot.model.thinking,
+                "temperature": run.profile_snapshot.model.temperature,
+            }
             payload["profile_snapshot"] = profile_snapshot_audit_summary(run.profile_snapshot)
         return await self.record_event(
             event_type=AuditEventType.RUN_CREATED,

@@ -5,32 +5,33 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
-from pydantic_ai.toolsets import AbstractToolset
 
 from agent_runtime.api.app import Lifespan, build_app
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
-from agent_runtime.application.ports import AgentRunner, DependencyProbe
-from agent_runtime.application.readiness import CompositeReadinessProbe
+from agent_runtime.application.ports import AgentRunner
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
-from agent_runtime.domain.agent_config import parse_agent_id
+from agent_runtime.domain.agent_config import ModelConfig, parse_agent_id
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
-    build_deepseek_model,
+    build_deepseek_model_factory,
 )
 from agent_runtime.infrastructure.config import Settings, load_settings
 from agent_runtime.infrastructure.database import PostgresReadinessProbe, create_database_engine
-from agent_runtime.infrastructure.mcp_readiness import McpReadinessProbe
+from agent_runtime.infrastructure.mcp_readiness import (
+    ProfileMcpReadinessProbe,
+    RuntimeReadinessProbe,
+)
 from agent_runtime.infrastructure.nacos import NacosConfigClient, NacosReadinessProbe
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
-from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, build_gated_toolset
+from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
@@ -58,21 +59,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     tools_config = load_tools_config(resolved.tools_config_path)
-    policy_engine = PolicyEngine(tools_config.to_registry())
-    tool_gate = ToolGate(policy=policy_engine, audit=audit_service, hitl=hitl_service)
-    toolsets: list[AbstractToolset[AgentRunDeps]] = [
-        build_gated_toolset(server_id="filesystem", url=resolved.mcp_filesystem_url, gate=tool_gate)
-    ]
-    if resolved.mcp_memory_url.strip():
-        toolsets.append(
-            build_gated_toolset(server_id="memory", url=resolved.mcp_memory_url, gate=tool_gate)
-        )
-    runner: AgentRunner = PydanticAIAgentRunner(
-        model=build_deepseek_model(resolved),
-        toolsets=toolsets,
-        gate=tool_gate,
+    registry = tools_config.to_registry()
+    default_model = ModelConfig(
+        name=resolved.llm_model,
+        thinking=resolved.llm_thinking,
+        temperature=resolved.llm_temperature,
     )
-    agent_config = AgentConfigResolver(nacos_source)
+    mcp_server_urls = resolved.mcp_server_urls()
+    policy_engine = PolicyEngine(registry)
+    tool_gate = ToolGate(policy=policy_engine, audit=audit_service, hitl=hitl_service)
+    agent_config = AgentConfigResolver(
+        nacos_source,
+        registry=registry,
+        default_model=default_model,
+        mcp_servers=mcp_server_urls,
+    )
+    default_agent_id = parse_agent_id(resolved.agent_id)
+    runner: AgentRunner = PydanticAIAgentRunner(
+        gate=tool_gate,
+        model_factory=build_deepseek_model_factory(resolved),
+        mcp_servers=mcp_server_urls,
+        toolset_factory=lambda server_id, url, gate: build_gated_toolset(
+            server_id=server_id, url=url, gate=gate
+        ),
+    )
 
     run_service = RunService(
         repository=repository,
@@ -81,7 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         audit=audit_service,
         config_source=nacos_source,
         agent_config=agent_config,
-        default_agent_id=parse_agent_id(resolved.agent_id),
+        default_agent_id=default_agent_id,
     )
     worker = RunWorker(
         repository=repository,
@@ -90,18 +100,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         config_source=nacos_source,
         poll_interval_s=resolved.worker_poll_interval_s,
     )
-    probes: dict[str, DependencyProbe] = {
-        "database": PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s),
-        "mcp": McpReadinessProbe(
-            url=resolved.mcp_filesystem_url, timeout_s=resolved.readiness_timeout_s
-        ),
-    }
-    if resolved.mcp_memory_url.strip():
-        probes["mcp_memory"] = McpReadinessProbe(
-            url=resolved.mcp_memory_url, timeout_s=resolved.readiness_timeout_s
-        )
-    probes["nacos"] = NacosReadinessProbe(nacos_source)
-    probe = CompositeReadinessProbe(probes)
+    database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)
+    nacos_probe = NacosReadinessProbe(nacos_source)
+    mcp_probe = ProfileMcpReadinessProbe(
+        resolver=agent_config,
+        agent_id=default_agent_id,
+        server_urls=mcp_server_urls,
+        timeout_s=resolved.readiness_timeout_s,
+    )
+    runtime_probe = RuntimeReadinessProbe(
+        database=database_probe,
+        nacos=nacos_probe,
+        mcp=mcp_probe,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -124,7 +135,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     lifespan_factory: Lifespan = lifespan
     return build_app(
-        probe=probe,
+        probe=runtime_probe,
         run_service=run_service,
         audit_service=audit_service,
         hitl_service=hitl_service,

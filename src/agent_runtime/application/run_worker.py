@@ -71,6 +71,10 @@ class RunWorker:
                     agent_id=run.agent_id,
                     instructions=run.profile_snapshot.instructions,
                     output_schema=run.profile_snapshot.output_schema,
+                    model=run.profile_snapshot.model,
+                    mcp_servers=run.profile_snapshot.mcp_servers,
+                    tools=run.profile_snapshot.tools,
+                    required_servers=run.profile_snapshot.required_servers,
                 )
             )
         except asyncio.CancelledError:

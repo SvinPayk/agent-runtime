@@ -1,5 +1,7 @@
 """Agent Profile parsing and resolution from the external configuration source."""
 
+import math
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import cast
 
@@ -7,10 +9,11 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from agent_runtime.application.errors import AgentConfigurationError
-from agent_runtime.application.ports import ConfigurationSource, PromptDocument
+from agent_runtime.application.ports import ConfigDocument, ConfigurationSource, PromptDocument
 from agent_runtime.domain.agent_config import (
     AgentId,
     AgentProfile,
+    ModelConfig,
     ProfileSnapshot,
     PromptReference,
     PromptSnapshot,
@@ -28,6 +31,19 @@ from agent_runtime.domain.output_schema import (
     OutputSchemaError,
     output_schema_sha256,
     validate_output_schema,
+)
+from agent_runtime.domain.tools import PolicyEngine, ToolRegistry, ToolSelection
+
+_SECRET_KEY_MARKERS = (
+    "apikey",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "credential",
+    "privatekey",
+    "accesskey",
+    "authorization",
 )
 
 
@@ -77,6 +93,53 @@ class _SkillRefModel(BaseModel):
             raise ValueError("skill reference must set either version or label, not both")
 
 
+class _ModelModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    thinking: bool | None = None
+    temperature: float | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValueError("must not be blank or have surrounding whitespace")
+        return value
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _temperature_number(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("must be a number")
+        if isinstance(value, int):
+            value = float(value)
+        if not isinstance(value, float):
+            raise ValueError("must be a number")
+        if not math.isfinite(value):
+            raise ValueError("must be finite")
+        if value < 0.0 or value > 2.0:
+            raise ValueError("must be between 0 and 2")
+        return value
+
+
+def _required_name_list(value: object, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of names")
+    names: list[str] = []
+    for item in cast(list[object], value):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field} entries must be non-blank strings")
+        if item != item.strip():
+            raise ValueError(f"{field} entries must not have surrounding whitespace")
+        if item in names:
+            raise ValueError(f"{field} contains duplicate name '{item}'")
+        names.append(item)
+    return names
+
+
 class _AgentProfileModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -85,6 +148,9 @@ class _AgentProfileModel(BaseModel):
     prompt: _PromptRefModel
     output_schema: dict[str, object]
     skills: list[_SkillRefModel] = Field(default_factory=list[_SkillRefModel])
+    mcp_servers: list[str] = Field(default_factory=list[str])
+    tools: list[str] = Field(default_factory=list[str])
+    model: _ModelModel | None = None
 
     @field_validator("id", "name")
     @classmethod
@@ -92,6 +158,16 @@ class _AgentProfileModel(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _valid_mcp_servers(cls, value: object) -> object:
+        return _required_name_list(value, "mcp_servers")
+
+    @field_validator("tools")
+    @classmethod
+    def _valid_tools(cls, value: object) -> object:
+        return _required_name_list(value, "tools")
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -103,7 +179,52 @@ def _validation_message(exc: ValidationError) -> str:
     return "; ".join(parts)
 
 
-def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: str) -> AgentProfile:
+def _is_secret_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "").replace("_", "")
+    return any(marker in normalized for marker in _SECRET_KEY_MARKERS)
+
+
+def _find_secret_field(value: object, path: str = "") -> str | None:
+    if isinstance(value, Mapping):
+        for key, item in cast(Mapping[object, object], value).items():
+            key_text = str(key)
+            # output_schema describes arbitrary JSON result data, not runtime credentials.
+            if key_text == "output_schema":
+                continue
+            child_path = f"{path}.{key_text}" if path else key_text
+            if _is_secret_key(key_text):
+                return child_path
+            found = _find_secret_field(item, child_path)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for index, item in enumerate(cast(list[object], value)):
+            found = _find_secret_field(item, f"{path}[{index}]")
+            if found is not None:
+                return found
+    return None
+
+
+def _resolve_model(model: _ModelModel | None, default_model: ModelConfig) -> ModelConfig:
+    if model is None:
+        return default_model
+    return ModelConfig(
+        name=model.name if model.name is not None else default_model.name,
+        thinking=model.thinking if model.thinking is not None else default_model.thinking,
+        temperature=(
+            model.temperature if model.temperature is not None else default_model.temperature
+        ),
+    )
+
+
+def parse_agent_profile(
+    content: str,
+    *,
+    requested_agent_id: AgentId,
+    data_id: str,
+    registry: ToolRegistry,
+    default_model: ModelConfig,
+) -> AgentProfile:
     """Parse and validate an Agent Profile YAML config into a typed domain profile."""
     try:
         raw: object = yaml.safe_load(content)
@@ -117,8 +238,18 @@ def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: s
             f"Agent Profile '{data_id}' must be a YAML mapping with id, prompt and skills",
         )
     raw_mapping = cast(dict[object, object], raw)
+    secret_field = _find_secret_field(raw_mapping)
+    if secret_field is not None:
+        raise AgentConfigurationError(
+            "agent_profile_invalid",
+            f"Agent Profile '{data_id}' contains secret-like field '{secret_field}'; "
+            "secrets must stay in environment variables",
+        )
+    normalized: dict[object, object] = dict(raw_mapping)
+    if isinstance(normalized.get("model"), str):
+        normalized["model"] = {"name": normalized["model"]}
     try:
-        model = _AgentProfileModel.model_validate(raw_mapping)
+        model = _AgentProfileModel.model_validate(normalized)
     except ValidationError as exc:
         raise AgentConfigurationError(
             "agent_profile_invalid",
@@ -130,6 +261,19 @@ def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: s
             f"Agent Profile '{data_id}' id '{model.id}' does not match requested "
             f"agent_id '{requested_agent_id}'",
         )
+    known_servers = set(registry.server_ids)
+    for server_id in model.mcp_servers:
+        if server_id not in known_servers:
+            raise AgentConfigurationError(
+                "agent_profile_invalid",
+                f"Agent Profile '{data_id}' selects unknown MCP server '{server_id}'",
+            )
+    for tool_name in model.tools:
+        if registry.get(tool_name) is None:
+            raise AgentConfigurationError(
+                "agent_profile_invalid",
+                f"Agent Profile '{data_id}' selects unknown Tool '{tool_name}'",
+            )
     prompt = PromptReference(
         key=model.prompt.key,
         version=model.prompt.version,
@@ -152,7 +296,10 @@ def parse_agent_profile(content: str, *, requested_agent_id: AgentId, data_id: s
         name=model.name or model.id,
         prompt=prompt,
         output_schema=output_schema,
+        model=_resolve_model(model.model, default_model),
         skills=skills,
+        mcp_servers=tuple(model.mcp_servers),
+        tools=tuple(model.tools),
     )
 
 
@@ -173,21 +320,26 @@ def _skill_reference_text(ref: SkillReference) -> str:
 
 
 class AgentConfigResolver:
-    """Resolves an Agent Profile, Prompt and ordered Skills into a Run ProfileSnapshot."""
+    """Resolves an Agent Profile, Prompt, Skills, model and Tools into a Run ProfileSnapshot."""
 
-    def __init__(self, source: ConfigurationSource) -> None:
+    def __init__(
+        self,
+        source: ConfigurationSource,
+        *,
+        registry: ToolRegistry,
+        default_model: ModelConfig,
+        mcp_servers: Mapping[str, str] | None = None,
+    ) -> None:
         self._source = source
+        self._registry = registry
+        self._default_model = default_model
+        self._mcp_servers = dict(mcp_servers or {})
 
     async def resolve(self, agent_id: AgentId) -> ProfileSnapshot:
         """Load and validate all config for an agent; fail with structured errors, no fallback."""
-        data_id = profile_data_id(agent_id)
-        config = await self._source.get_config(data_id)
-        if config is None:
-            raise AgentConfigurationError(
-                "agent_profile_not_found",
-                f"Agent Profile config '{data_id}' was not found in Nacos",
-            )
-        profile = parse_agent_profile(config.content, requested_agent_id=agent_id, data_id=data_id)
+        config, profile = await self._load_profile(agent_id)
+        required_servers = self._required_servers(profile)
+        self._require_endpoints(agent_id, required_servers)
         prompt_doc = await self._source.get_prompt(
             profile.prompt.key,
             version=profile.prompt.version,
@@ -233,9 +385,14 @@ class AgentConfigResolver:
             )
             skill_contents.append(skill_doc.content)
         instructions = compose_instructions(rendered_prompt, skill_contents)
+        selection = ToolSelection(
+            servers=frozenset(profile.mcp_servers),
+            tools=frozenset(profile.tools),
+        )
+        tool_decisions = PolicyEngine(self._registry, selection).decisions()
         return ProfileSnapshot(
             agent_id=agent_id,
-            data_id=data_id,
+            data_id=profile_data_id(agent_id),
             md5=config.md5,
             sha256=sha256_text(config.content),
             prompt=PromptSnapshot(
@@ -249,7 +406,62 @@ class AgentConfigResolver:
             instructions=instructions,
             output_schema=deepcopy(profile.output_schema),
             output_schema_sha256=output_schema_sha256(profile.output_schema),
+            model=profile.model,
+            mcp_servers=profile.mcp_servers,
+            tools=profile.tools,
+            required_servers=required_servers,
+            tool_decisions=tool_decisions,
         )
+
+    async def resolve_required_servers(self, agent_id: AgentId) -> tuple[str, ...]:
+        """Return required MCP Server ids for an Agent Profile without loading instructions."""
+        _, profile = await self._load_profile(agent_id)
+        return self._required_servers(profile)
+
+    async def _load_profile(self, agent_id: AgentId) -> tuple[ConfigDocument, AgentProfile]:
+        data_id = profile_data_id(agent_id)
+        config = await self._source.get_config(data_id)
+        if config is None:
+            raise AgentConfigurationError(
+                "agent_profile_not_found",
+                f"Agent Profile config '{data_id}' was not found in Nacos",
+            )
+        profile = parse_agent_profile(
+            config.content,
+            requested_agent_id=agent_id,
+            data_id=data_id,
+            registry=self._registry,
+            default_model=self._default_model,
+        )
+        return config, profile
+
+    def _required_servers(self, profile: AgentProfile) -> tuple[str, ...]:
+        selected_servers = set(profile.mcp_servers)
+        selected_tools = set(profile.tools)
+        required: list[str] = []
+        for server_id in self._registry.server_ids:
+            server_tools = self._registry.for_server(server_id)
+            if server_id in selected_servers or any(
+                spec.name in selected_tools for spec in server_tools
+            ):
+                required.append(server_id)
+        return tuple(required)
+
+    def _require_endpoints(self, agent_id: AgentId, required_servers: tuple[str, ...]) -> None:
+        for server_id in required_servers:
+            url = self._mcp_servers.get(server_id, "").strip()
+            if not url:
+                raise AgentConfigurationError(
+                    "mcp_server_unavailable",
+                    f"MCP server '{server_id}' selected by Agent Profile '{agent_id}' "
+                    "has no configured endpoint",
+                )
+            if not url.startswith(("http://", "https://")):
+                raise AgentConfigurationError(
+                    "mcp_server_unavailable",
+                    f"MCP server '{server_id}' selected by Agent Profile '{agent_id}' "
+                    "has an unsupported endpoint; expected an http(s) URL",
+                )
 
     @staticmethod
     def _render_prompt(profile: AgentProfile, prompt_doc: PromptDocument) -> str:
