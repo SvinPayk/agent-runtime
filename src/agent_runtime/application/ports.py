@@ -9,6 +9,7 @@ from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlStatus
+from agent_runtime.domain.ledger import LedgerDraft, LedgerEntry
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -312,4 +313,63 @@ class HitlRepository(Protocol):
 
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         """Return HITL requests with the given status, oldest first."""
+        ...
+
+
+class LedgerRepository(Protocol):
+    """Persistence port for the Ledger with atomic claim, takeover and Lease ownership."""
+
+    async def insert_claim(self, draft: LedgerDraft) -> LedgerEntry | None:
+        """Atomically insert a claimed row, or return None when the key already exists."""
+        ...
+
+    async def get(self, idempotency_key: str) -> LedgerEntry | None:
+        """Fetch one Ledger row by its idempotency key, or None when absent."""
+        ...
+
+    async def takeover(
+        self,
+        *,
+        idempotency_key: str,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args_hash: str,
+        owner_id: str,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        """Atomically take over an expired claimed Lease, incrementing attempt, or return None."""
+        ...
+
+    async def heartbeat(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        """Extend the Lease of a claimed row only when owner_id matches, or return None."""
+        ...
+
+    async def complete(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        result: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        """Mark a claimed row completed only for its owner and store the result."""
+        ...
+
+    async def fail(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        """Mark a claimed row failed only for its owner and store the error."""
         ...

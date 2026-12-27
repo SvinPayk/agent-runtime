@@ -1,0 +1,80 @@
+"""Pure Ledger domain rules: canonical JSON, idempotency keys, statuses and entries."""
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
+from agent_runtime.domain.json import JsonValue, to_json_value
+from agent_runtime.domain.runs import RunId
+
+
+class LedgerStatus(StrEnum):
+    """Lifecycle status of one Ledger idempotency key."""
+
+    CLAIMED = "claimed"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    UNCERTAIN = "uncertain"
+
+
+def canonical_json(value: object) -> str:
+    """Serialize a JSON value canonically.
+
+    Object keys are sorted recursively, separators are compact, non-ASCII text stays UTF-8,
+    NaN/Infinity are rejected, and NUL characters are JSON-escaped as ``\\u0000``.
+    """
+    normalized = to_json_value(value)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def compute_args_hash(args: Mapping[str, object]) -> str:
+    """Return lowercase SHA-256 hex of the canonical JSON representation of Tool args."""
+    return hashlib.sha256(canonical_json(dict(args)).encode("utf-8")).hexdigest()
+
+
+def compute_idempotency_key(*, task_id: str, tool_name: str, args: Mapping[str, object]) -> str:
+    """Return sha256(canonical_json({task_id, tool_name, args})) without any run_id input."""
+    payload = {"task_id": task_id, "tool_name": tool_name, "args": dict(args)}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerDraft:
+    """Fields needed to atomically claim a new Ledger key with a Lease."""
+
+    idempotency_key: str
+    run_id: RunId
+    task_id: str
+    tool_name: str
+    args_hash: str
+    owner_id: str
+    lease_expires_at: datetime
+    claimed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEntry:
+    """Persisted `tool_ledger` row as seen by the application layer."""
+
+    idempotency_key: str
+    run_id: RunId
+    task_id: str
+    tool_name: str
+    args_hash: str
+    status: LedgerStatus
+    owner_id: str | None
+    attempt: int
+    lease_expires_at: datetime | None
+    result: JsonValue
+    error: JsonValue
+    claimed_at: datetime
+    completed_at: datetime | None

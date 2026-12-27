@@ -32,6 +32,9 @@ class RefusalCode(StrEnum):
     POLICY_DENIED = "policy_denied"
     HUMAN_ONLY = "human_only"
     TOOL_UNAVAILABLE = "tool_unavailable"
+    LEDGER_IN_PROGRESS = "ledger_in_progress"
+    LEDGER_FAILED = "ledger_failed"
+    LEDGER_UNCERTAIN = "ledger_uncertain"
 
 
 class DecisionReason(StrEnum):

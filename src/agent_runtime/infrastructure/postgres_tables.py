@@ -2,10 +2,12 @@
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     Table,
     Text,
@@ -85,3 +87,28 @@ audit_events_table = Table(
     Column("payload", JSONB(astext_type=Text()), nullable=False),
 )
 Index("audit_events_run_id_idx", audit_events_table.c.run_id, audit_events_table.c.id)
+
+tool_ledger_table = Table(
+    "tool_ledger",
+    metadata,
+    Column("idempotency_key", Text, primary_key=True),
+    Column("run_id", PgUUID(as_uuid=True), ForeignKey("runs.id"), nullable=False),
+    Column("task_id", Text, nullable=False),
+    Column("tool_name", Text, nullable=False),
+    Column("args_hash", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("owner_id", Text, nullable=True),
+    Column("attempt", Integer, nullable=False, server_default="1"),
+    Column("lease_expires_at", DateTime(timezone=True), nullable=True),
+    Column("result", JSONB(astext_type=Text()), nullable=True),
+    Column("error", JSONB(astext_type=Text()), nullable=True),
+    Column("claimed_at", DateTime(timezone=True), nullable=False),
+    Column("completed_at", DateTime(timezone=True), nullable=True),
+    CheckConstraint(
+        "status IN ('claimed', 'completed', 'failed', 'uncertain')",
+        name="tool_ledger_status_check",
+    ),
+)
+Index(
+    "tool_ledger_status_lease_idx", tool_ledger_table.c.status, tool_ledger_table.c.lease_expires_at
+)

@@ -20,6 +20,7 @@ from agent_runtime.domain.hitl import (
     HitlRequestId,
     HitlStatus,
 )
+from agent_runtime.domain.ledger import LedgerDraft, LedgerEntry, LedgerStatus
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -46,6 +47,10 @@ class FakeClock:
         current = self._now
         self._now = self._now + self._tick
         return current
+
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock forward explicitly for Lease/heartbeat tests."""
+        self._now = self._now + delta
 
 
 class SequentialIdGenerator:
@@ -264,6 +269,135 @@ class InMemoryHitlRepository:
             (request for request in self.requests.values() if request.status is status),
             key=lambda request: (request.created_at, request.id),
         )
+
+
+class InMemoryLedgerRepository:
+    """In-memory LedgerRepository fake mirroring atomic claim, takeover and owner checks."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, LedgerEntry] = {}
+
+    async def insert_claim(self, draft: LedgerDraft) -> LedgerEntry | None:
+        if draft.idempotency_key in self.entries:
+            return None
+        entry = LedgerEntry(
+            idempotency_key=draft.idempotency_key,
+            run_id=draft.run_id,
+            task_id=draft.task_id,
+            tool_name=draft.tool_name,
+            args_hash=draft.args_hash,
+            status=LedgerStatus.CLAIMED,
+            owner_id=draft.owner_id,
+            attempt=1,
+            lease_expires_at=draft.lease_expires_at,
+            result=None,
+            error=None,
+            claimed_at=draft.claimed_at,
+            completed_at=None,
+        )
+        self.entries[draft.idempotency_key] = entry
+        return entry
+
+    async def get(self, idempotency_key: str) -> LedgerEntry | None:
+        return self.entries.get(idempotency_key)
+
+    async def takeover(
+        self,
+        *,
+        idempotency_key: str,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args_hash: str,
+        owner_id: str,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.lease_expires_at is None or not current.lease_expires_at < now:
+            return None
+        taken = replace(
+            current,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            args_hash=args_hash,
+            owner_id=owner_id,
+            attempt=current.attempt + 1,
+            lease_expires_at=lease_expires_at,
+            result=None,
+            error=None,
+            claimed_at=now,
+            completed_at=None,
+        )
+        self.entries[idempotency_key] = taken
+        return taken
+
+    async def heartbeat(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        renewed = replace(current, lease_expires_at=lease_expires_at)
+        self.entries[idempotency_key] = renewed
+        return renewed
+
+    async def complete(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        result: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        completed = replace(
+            current,
+            status=LedgerStatus.COMPLETED,
+            result=result,
+            error=None,
+            completed_at=completed_at,
+            lease_expires_at=None,
+        )
+        self.entries[idempotency_key] = completed
+        return completed
+
+    async def fail(
+        self,
+        *,
+        idempotency_key: str,
+        owner_id: str,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        failed = replace(
+            current,
+            status=LedgerStatus.FAILED,
+            result=None,
+            error=error,
+            completed_at=completed_at,
+            lease_expires_at=None,
+        )
+        self.entries[idempotency_key] = failed
+        return failed
 
 
 class RecordingA2AClient:
@@ -489,6 +623,7 @@ __all__ = [
     "HitlRequestId",
     "InMemoryAuditRepository",
     "InMemoryHitlRepository",
+    "InMemoryLedgerRepository",
     "InMemoryRunRepository",
     "RecordingA2AClient",
     "SequentialIdGenerator",
