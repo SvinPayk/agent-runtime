@@ -106,16 +106,24 @@ _Avoid_: ошибка валидации, исключение
 Явное решение человека разрешить или отклонить вызов инструмента до его выполнения.
 _Avoid_: подтверждение (когда речь о решении до вызова), согласование
 
+**Durable Approval**:
+Approval, пауза и решение которого хранятся в Postgres (`runs.conversation`/`runs.message_history` и `hitl_requests`) и переживают рестарт процесса: Run в `waiting_hitl` не держится в памяти воркера, `POST /hitl/{id}/resolve` (CLI `approve`/`reject`) принимает однократное решение (повтор → `409`), approve возобновляет Run из сохранённой беседы через ToolGate/Ledger (`ledger.replayed` при повторном resume), reject не вызывает MCP и возвращает модели «Отклонено человеком…», а TTL 24 часа переводит заявку в `expired`, Run — в `failed` (`hitl_expired`). См. ADR 0013.
+_Avoid_: in-memory approval, повторное решение, approve без Ledger
+
+**Expired HITL**:
+Терминальный статус HITL-запроса `expired`: TTL (`expires_at`, по умолчанию 24 часа) истёк раньше решения; переход атомарный `pending → expired`, Run в `waiting_hitl` завершается `failed` с кодом `hitl_expired`, пишется audit `hitl.expired`, позднее решение отклоняется `409`.
+_Avoid_: timeout, rejected, cancelled
+
 **Post-action verification**:
 Проверка человеком receipt (применённые аргументы и read-back) после `NON_IDEMPOTENT_WRITE`; отдельный вид HITL, не заменяется Approval до вызова.
 _Avoid_: постпроверка, подтверждение результата
 
 **HITL**:
-Остановка Run в ожидании человека: Approval вызова, ответ на уточняющий вопрос или проверка после вызова. Ожидание хранится в Postgres и переживает рестарт процесса.
+Остановка Run в ожидании человека: Approval вызова, ответ на уточняющий вопрос или проверка после вызова. Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`).
 _Avoid_: пауза, interrupt
 
 **HITL-делегирование**:
-Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (типизированный `DelegationOutcome` → runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели с маркером `conversation` `delegation_hitl` и нулевым `usage`: частичное usage прерванного хода не сохраняется) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval остаётся человеческим, решение и resume — S4; повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
+Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (типизированный `DelegationOutcome` → runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели с маркером `conversation` `delegation_hitl` и нулевым `usage`: частичное usage прерванного хода не сохраняется) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval ребёнка остаётся человеческим; решение и resume ребёнка выполняются durable-механизмом Approval (ADR 0013), а родитель с маркером `delegation_hitl` не возобновляется автоматически (resume родителя — вне тикета #7); повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
 _Avoid_: авто-одобрение родителем, обход Approval, успешный Run родителя при waiting_hitl ребёнка
 
 **Ledger**:
