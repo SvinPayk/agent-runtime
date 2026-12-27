@@ -69,6 +69,23 @@ class SkillDocument:
     md5: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class AgentCardProfile:
+    """Identity and description of an Agent Profile exposed through its A2A Agent Card."""
+
+    agent_id: AgentId
+    name: str
+    description: str
+
+
+class AgentCardSource(Protocol):
+    """Reads the Agent Profile identity/description for serving an A2A Agent Card."""
+
+    async def get_agent_card_profile(self, agent_id: AgentId) -> AgentCardProfile:
+        """Return card identity from the external Agent Profile config."""
+        ...
+
+
 class ConfigurationSource(Protocol):
     """Reads configuration, Prompts and Skills from the external configuration source.
 
@@ -176,6 +193,12 @@ class RunRepository(Protocol):
 
     async def get(self, run_id: RunId) -> Run | None:
         """Fetch a Run by id, or None when it does not exist."""
+        ...
+
+    async def get_by_idempotency_key(
+        self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
+    ) -> Run | None:
+        """Fetch a Run by its (agent_id, idempotency_key) business key, or None."""
         ...
 
     async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:

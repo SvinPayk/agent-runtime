@@ -90,6 +90,12 @@ class InMemoryRunRepository:
     async def get(self, run_id: RunId) -> Run | None:
         return self.runs_by_id.get(run_id)
 
+    async def get_by_idempotency_key(
+        self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
+    ) -> Run | None:
+        existing_id = self.runs_by_key.get((str(agent_id), str(idempotency_key)))
+        return None if existing_id is None else self.runs_by_id.get(existing_id)
+
     async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
         queued = sorted(
             (

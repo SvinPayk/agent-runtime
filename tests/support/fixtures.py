@@ -117,6 +117,7 @@ def build_profile_yaml(
     prompt: Mapping[str, object],
     output_schema: Mapping[str, object],
     name: str | None = None,
+    description: str | None = None,
     skills: Sequence[Mapping[str, object]] = (),
     mcp_servers: Sequence[str] | None = None,
     tools: Sequence[str] | None = None,
@@ -130,6 +131,8 @@ def build_profile_yaml(
         "skills": [dict(skill) for skill in skills],
         "output_schema": deepcopy(dict(output_schema)),
     }
+    if description is not None:
+        profile["description"] = description
     if mcp_servers is not None:
         profile["mcp_servers"] = list(mcp_servers)
     if tools is not None:
@@ -312,6 +315,7 @@ DEMO_OUTPUT_SCHEMA = NOTES_OUTPUT_SCHEMA
 DEMO_PROFILE_YAML = build_profile_yaml(
     agent_id=DEMO_AGENT_ID,
     name="Notes assistant",
+    description="Notes assistant that reads personal notes and produces typed reports.",
     prompt={
         "key": DEMO_PROMPT_KEY,
         "label": "latest",
@@ -343,6 +347,7 @@ MINIMAL_SKILL_BODY = f"{MINIMAL_SKILL_MARKER}: return the minimal answer schema.
 MINIMAL_PROFILE_YAML = build_profile_yaml(
     agent_id=MINIMAL_AGENT_ID,
     name="Minimal schema agent",
+    description="MINIMAL_AGENT_CARD_DESCRIPTION: minimal-schema A2A agent.",
     prompt={"key": MINIMAL_PROMPT_KEY, "label": "latest"},
     skills=[{"name": MINIMAL_SKILL_NAME, "label": "latest"}],
     output_schema=MINIMAL_OUTPUT_SCHEMA,
@@ -355,6 +360,7 @@ OPERATOR_AGENT_ID = AgentId("operator")
 OPERATOR_PROFILE_YAML = build_profile_yaml(
     agent_id=OPERATOR_AGENT_ID,
     name="Operator agent",
+    description="Operator agent that publishes the loopback HTTP API and A2A server.",
     prompt={
         "key": DEMO_PROMPT_KEY,
         "label": "latest",

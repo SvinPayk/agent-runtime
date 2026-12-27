@@ -95,6 +95,7 @@ class AgentProfile:
     skills: tuple[SkillReference, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     tools: tuple[str, ...] = ()
+    description: str = ""
 
 
 @dataclass(frozen=True, slots=True)

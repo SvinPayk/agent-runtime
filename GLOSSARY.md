@@ -18,6 +18,10 @@ _Avoid_: сессия, джоба, инвокация
 Входная единица работы от клиента: текст запроса и бизнес-ключ идемпотентности.
 _Avoid_: заявка, промпт
 
+**(A2A Task)**:
+Протокольная задача A2A 1.0, связанная с Run 1:1 (`taskId` = `run_id`): её состояние мапится на жизненный цикл Run (`SUBMITTED`→`queued`, `WORKING`→`running`, `INPUT_REQUIRED`→`waiting_hitl`, `COMPLETED`→`completed`, `FAILED`→`failed`, `CANCELED`→`cancelled`), а артефакт `output` содержит валидированный результат Run. Хранится в Postgres (`a2a_tasks`) через TaskStore рантайма и переживает рестарт контейнера; повторный `SendMessage` с тем же `messageId`/idempotency metadata возвращает ту же задачу/Run. Не путать с входным Task клиента HTTP API.
+_Avoid_: задача в памяти, отдельный от Run жизненный цикл
+
 **Slice**:
 Вертикальный инкремент MVP, который поднимается и проверяется независимо от остальных.
 _Avoid_: шаг, модуль, фаза
@@ -25,8 +29,20 @@ _Avoid_: шаг, модуль, фаза
 ### Конфигурация агента
 
 **Agent Profile**:
-Декларативное описание агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией.
+Декларативное описание агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: имя и описание (`name`, опционально `description`), ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией.
 _Avoid_: конфиг агента в коде, манифест агента
+
+**Agent Card**:
+JSON-дескриптор A2A 1.0 по well-known пути `/.well-known/agent-card.json`, который каждый контейнер агента отдаёт только во внутренней Docker-сети: `name`/`description` из Agent Profile, `supportedInterfaces` с JSON-RPC и `protocolVersion` 1.0, capability-флаги (`streaming=false`, `push_notifications=false`), режимы ввода/вывода и список `A2A AgentSkill`. Содержит внутренний URL JSON-RPC endpoint (порт `A2A_PORT`, не публикуется на хост).
+_Avoid_: манифест в git, карточка на публичном порту
+
+**A2A AgentSkill**:
+Возможность агента, объявленная в Agent Card (поля `id`, `name`, `description`, `tags` и т.п.). Это не наш **Skill** из Nacos Skill Registry: Skill — переиспользуемый пакет инструкций, а A2A AgentSkill — протокольный дескриптор возможности для обнаружения другими A2A-клиентами. В MVP карточка синтезирует A2A AgentSkill из идентичности/описания Agent Profile и не смешивает её с инструкционными Skills.
+_Avoid_: Skill из Nacos как A2A AgentSkill, смешение терминов
+
+**Coordinator Agent**:
+Agent Profile/контейнер, которому рантайм даёт служебный Tool `delegate_to_agent(agent_id, task)` для вызова других агентов по A2A-клиенту; прямой доступ к чужим MCP-инструментам у него отсутствует, а Policy/Audit/HITL дочернего агента применяются как для обычного Run (реализация делегирования — S2.5b-7).
+_Avoid_: in-process вызов агента, обход A2A
 
 **Tool selection**:
 Выбор Agent Profile в виде списка MCP-серверов и/или отдельных Tool. Эффективные Tool агента — пересечение Tool selection с git Policy из `config/tools.yaml`: профиль не ослабляет `deny`/`human_only`/`require_approval`, неизвестный или невыбранный Tool не показывается модели и не исполняется, а попытка вызова получает структурированный отказ и `policy.denied` в аудите.

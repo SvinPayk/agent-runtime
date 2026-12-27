@@ -5,6 +5,7 @@ description = "Local Agent Runtime MVP stand"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "a2a-sdk[fastapi]==1.4.1",
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
     "fastapi>=0.168.5",
