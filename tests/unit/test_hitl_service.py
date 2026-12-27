@@ -1,7 +1,8 @@
 """HitlService verification, approval resolution and TTL expiry over in-memory fakes."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from tests.support.fakes import (
@@ -18,15 +19,17 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     HitlConflictError,
     HitlExpiredError,
+    HitlInvalidResolutionError,
     HitlNotFoundError,
     HitlUnsupportedKindError,
 )
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import DeferredCallDecision, DeferredDecision
+from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlRequestId, HitlStatus
 from agent_runtime.domain.ledger import LedgerKey, VerificationOutcome, VerificationResult
-from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
+from agent_runtime.domain.runs import Run, RunId, RunStatus, RunUsage
 
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000c1")
 ARGS: dict[str, object] = {"entity": "Dune", "note": "secret-note\x00content"}
@@ -488,6 +491,126 @@ async def test_request_post_action_verification_stores_receipt_and_is_idempotent
     assert created_again is False
     assert repeat.id == request.id
     assert len(repository.requests) == 1
+
+
+class _LegacyClaimRunRepository(InMemoryRunRepository):
+    """Run repository whose claim query still treats any resolved HITL decision as resumable."""
+
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        candidates = sorted(
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.WAITING_HITL and run.agent_id == agent_id
+            ),
+            key=lambda run: (run.updated_at, run.id),
+        )
+        for current in candidates:
+            requests = [
+                request
+                for request in self.hitl_repository.requests.values()
+                if request.run_id == current.id
+            ]
+            if any(
+                request.status in (HitlStatus.PENDING, HitlStatus.EXPIRED) for request in requests
+            ):
+                continue
+            if not any(request.status is HitlStatus.RESOLVED for request in requests):
+                continue
+            claimed = replace(current, status=RunStatus.RUNNING, updated_at=now)
+            self.runs_by_id[claimed.id] = claimed
+            return claimed
+        return None
+
+
+class _InterleavingRunRepository(_LegacyClaimRunRepository):
+    def __init__(self, clock: FakeClock, *, hitl_repository: InMemoryHitlRepository) -> None:
+        super().__init__(clock, hitl_repository=hitl_repository)
+        self.after_get: Callable[[], Awaitable[None]] | None = None
+
+    async def get(self, run_id: RunId) -> Run | None:
+        current = await super().get(run_id)
+        callback = self.after_get
+        if callback is not None:
+            self.after_get = None
+            await callback()
+        return current
+
+
+async def test_rejected_verification_atomically_fails_run_before_worker_can_claim() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs = _InterleavingRunRepository(clock, hitl_repository=hitl_repository)
+    draft = make_keyed_draft(
+        "00000000-0000-4000-8000-0000000000d2",
+        "reject-race-key",
+        "Save Dune",
+        clock,
+    )
+    run, _ = await runs.create_if_absent(draft)
+    await runs.claim_next_queued(agent_id=run.agent_id)
+    await runs.pause_for_hitl(
+        run.id,
+        conversation={"messages": []},
+        message_history=[],
+        usage=RunUsage(),
+        updated_at=clock.now(),
+    )
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_post_action_verification(
+        run_id=run.id,
+        tool_call_id="call_write_race",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=VerificationResult(outcome=VerificationOutcome.APPLIED, result={"ok": True}),
+    )
+    claimed: list[Run] = []
+
+    async def interleave_claim() -> None:
+        claimed_run = await runs.claim_next_resumable(agent_id=run.agent_id, now=clock.now())
+        if claimed_run is not None:
+            claimed.append(claimed_run)
+
+    runs.after_get = interleave_claim
+    resolved = await service.resolve_verification(
+        request.id, confirmed=False, comment="wrong entity", decided_by="user"
+    )
+
+    assert resolved.status is HitlStatus.RESOLVED
+    assert claimed == []
+    failed = runs.runs_by_id[run.id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "verification_rejected"
+    assert "wrong entity" in failed.error.message
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_resolve_verification_keeps_legacy_uncertain_escalation_paused_and_unsupported(
+    confirmed: bool,
+) -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_verification(
+        run_id=run_id,
+        tool_name="write_tool",
+        args=ARGS,
+        reason="ambiguous outcome",
+        error_code="verification_unknown",
+        idempotency_key=KEY,
+    )
+
+    with pytest.raises(HitlInvalidResolutionError):
+        await service.resolve_verification(request.id, confirmed=confirmed, comment=None)
+
+    assert hitl_repository.requests[request.id].status is HitlStatus.PENDING
+    assert runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+    assert audit_repository.events == []
 
 
 async def test_resolve_verification_confirmed_false_fails_waiting_run_with_reason() -> None:

@@ -411,9 +411,10 @@ tools:
   - search_nodes
   - open_nodes
   - read_graph
+  - ask_human
 ```
 
-(Полный `output_schema` оператора можно взять из профиля `default` шага 3 — важно, чтобы он был валиден по draft 2020-12; выбор read-only filesystem + memory tools даёт readiness обоих MCP-серверов и позволяет агенту находить и читать файлы заметок.)
+(Полный `output_schema` оператора можно взять из профиля `default` шага 3 — важно, чтобы он был валиден по draft 2020-12; выбор read-only filesystem + memory tools даёт readiness обоих MCP-серверов и позволяет агенту находить и читать файлы заметок; `ask_human` — runtime-owned Tool без MCP-эндпоинта, поэтому readiness не меняет.)
 
 Отправьте `POST /runs` с `"agent_id": "minimal"` (или `"default"`) — Run создастся в общей БД, а обработает его контейнер целевого агента (`agent-minimal` / `agent-default`); `POST /runs` без `agent_id` обрабатывает `agent-operator` по профилю `operator`. Тот же generic-образ возвращает `output` формы, валидированной по схеме профиля; `GET /runs/{id}` отдаёт `agent_id`. Профили с разными схемами и Prompt/Skills работают одновременно в одном стенде, а изменение `output_schema` в Nacos влияет только на новые Runs (снимок уже созданного Run хранит старую схему и `output_schema_sha256`).
 
@@ -680,7 +681,7 @@ resume родителя (вне тикета #8). Подробности — [AD
 
 ### 4.5. Input-required: вопрос человеку через `ask_human`
 
-Встроенный runtime-Tool `ask_human(question)` включается в Agent Profile явным именем (`tools: [ask_human]`; в демо-профиле `agent.profile.default` из раздела 3.2 он уже выбран). Со scripted stub используйте задачу с маркером `S4_ASK:<token>`:
+Встроенный runtime-Tool `ask_human(question)` включается в Agent Profile явным именем (`tools: [ask_human]`; в демо-профилях `agent.profile.default` из раздела 3.2 и `agent.profile.operator` из раздела 3.4 он уже выбран, поэтому и агент по умолчанию, и оператор multi-agent стенда могут задать вопрос человеку). Со scripted stub используйте задачу с маркером `S4_ASK:<token>`:
 
 ```powershell
 uv run runtime run "S4_ASK:demo: ask the operator for the value" --key demo-ask-1
@@ -838,7 +839,7 @@ docker compose --profile s3 up -d --build --wait
 uv run pytest -m e2e tests/e2e/test_s3_ledger.py
 ```
 
-Тест временно публикует в Nacos `agent.profile.default` с `tools: [stub_write]` и восстанавливает демо-профиль; проверяет повтор (один вызов MCP, replay, `ledger.replayed`, CLI `audit`), параллельные вызовы в одном ходе модели (один side effect, у второго `ledger_in_progress`), NUL-аргументы/результат и строку `tool_ledger` через `psql` под restricted-ролью, запрет `DELETE` для роли приложения, реальные SQL-инварианты `PostgresLedgerRepository` через e2e-пробу в контейнере `agent-runtime`, cross-run replay одного бизнес-ключа в другом агенте (`AGENT_ID=s3second`) и read-after-crash через `ledgerstub.read_back` (crash-after-effect → `applied` с read-back без повторного `stub_write`; crash-before-effect → `not_applied` → один повтор с `attempt+1`; ambiguous read-back `set_read_back_unknown(True)` → `uncertain`, Run `waiting_hitl`, pending HITL `verification`, audit `run.created → ledger.claimed → ledger.uncertain → hitl.requested` с `attempt=2`, без вызова `stub_write` и без повтора при повторном `POST /runs`). Миграция `0006` обратима: `alembic downgrade 0005_run_parent` / `alembic upgrade head` внутри `agent-runtime`.
+Тест временно публикует в Nacos `agent.profile.default` с `tools: [stub_write]` и восстанавливает демо-профиль; после каждого успешного `stub_write` (`non_idempotent_write`) он подтверждает post-action `verification` через API, а затем проверяет повтор (один вызов MCP, replay, `ledger.replayed`, CLI `audit`), параллельные вызовы в одном ходе модели (один side effect, у второго `ledger_in_progress`), NUL-аргументы/результат и строку `tool_ledger` через `psql` под restricted-ролью, запрет `DELETE` для роли приложения, реальные SQL-инварианты `PostgresLedgerRepository` через e2e-пробу в контейнере `agent-runtime`, cross-run replay одного бизнес-ключа в другом агенте (`AGENT_ID=s3second`) и read-after-crash через `ledgerstub.read_back` (crash-after-effect → `applied` с read-back без повторного `stub_write`; crash-before-effect → `not_applied` → один повтор с `attempt+1`; ambiguous read-back `set_read_back_unknown(True)` → `uncertain`, Run `waiting_hitl`, pending HITL `verification`, audit `run.created → ledger.claimed → ledger.uncertain → hitl.requested` с `attempt=2`, без вызова `stub_write`; `confirmed` для унаследованной `uncertain`-эскалации возвращает `422`, заявка остаётся pending, повторный `POST /runs` не меняет Run). Миграция `0006` обратима: `alembic downgrade 0005_run_parent` / `alembic upgrade head` внутри `agent-runtime`.
 
 ## 8. API и CLI — шпаргалка
 

@@ -331,7 +331,7 @@ def test_s3_test_registry_keeps_production_policy_and_adds_allowed_stub_write() 
     ]
     stub = engine.evaluate("stub_write")
     assert stub.decision is PolicyDecision.ALLOW
-    assert stub.risk_tier is RiskTier.IDEMPOTENT_WRITE
+    assert stub.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
     assert stub.spec is not None
     assert stub.spec.verifier is not None
     assert engine.evaluate("create_entities").decision is PolicyDecision.REQUIRE_APPROVAL

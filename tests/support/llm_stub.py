@@ -215,7 +215,7 @@ _S4_WRITE_PATTERN = re.compile(r"S4_WRITE(?::(?P<token>[A-Za-z0-9_-]+))?")
 _S4_ASK_PATTERN = re.compile(r"S4_ASK(?::(?P<token>[A-Za-z0-9_-]+))?")
 
 
-def _s4_write_request(body: JsonObject) -> str | None:
+def _user_message_token(body: JsonObject, pattern: re.Pattern[str]) -> str | None:
     messages = body.get("messages")
     if not isinstance(messages, list):
         return None
@@ -225,26 +225,18 @@ def _s4_write_request(body: JsonObject) -> str | None:
         message = cast(JsonObject, item)
         if message.get("role") != "user":
             continue
-        match = _S4_WRITE_PATTERN.search(_message_text(message))
+        match = pattern.search(_message_text(message))
         if match is not None:
             return match.group("token") or "default"
     return None
+
+
+def _s4_write_request(body: JsonObject) -> str | None:
+    return _user_message_token(body, _S4_WRITE_PATTERN)
 
 
 def _s4_ask_request(body: JsonObject) -> str | None:
-    messages = body.get("messages")
-    if not isinstance(messages, list):
-        return None
-    for item in cast(list[object], messages):
-        if not isinstance(item, dict):
-            continue
-        message = cast(JsonObject, item)
-        if message.get("role") != "user":
-            continue
-        match = _S4_ASK_PATTERN.search(_message_text(message))
-        if match is not None:
-            return match.group("token") or "default"
-    return None
+    return _user_message_token(body, _S4_ASK_PATTERN)
 
 
 def _last_tool_text(body: JsonObject) -> str | None:

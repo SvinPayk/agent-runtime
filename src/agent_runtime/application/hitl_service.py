@@ -1,6 +1,6 @@
 """HitlService: creates, resolves and expires durable HITL requests."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import datetime
 
 from agent_runtime.application.audit_service import AuditService
@@ -23,26 +23,25 @@ from agent_runtime.application.ports import (
 from agent_runtime.domain.audit import ACTOR_USER, AuditEventType
 from agent_runtime.domain.hitl import (
     DEFAULT_APPROVAL_TTL,
-    ApprovalResolutionVerdict,
+    HitlDecision,
     HitlDraft,
     HitlKind,
     HitlRequest,
     HitlRequestId,
+    HitlResolutionVerdict,
     HitlStatus,
-    approval_resolution_verdict,
+    VerificationReason,
     approval_response,
     clean_approval_comment,
     clean_input_text,
-    input_resolution_verdict,
     input_response,
-    verification_resolution_verdict,
+    is_post_action_verification,
+    resolution_verdict,
     verification_response,
 )
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, VerificationResult
 from agent_runtime.domain.runs import Run, RunError, RunId
-
-POST_ACTION_VERIFICATION_REASON = "post_action_verification"
 
 
 class HitlService:
@@ -151,7 +150,7 @@ class HitlService:
                     "outcome": read_back.outcome.value,
                     "result": read_back.result,
                 },
-                "reason": POST_ACTION_VERIFICATION_REASON,
+                "reason": VerificationReason.POST_ACTION.value,
                 "idempotency_key": str(idempotency_key),
             },
             created_at=self._clock.now(),
@@ -183,9 +182,9 @@ class HitlService:
         """Apply a one-time approval decision; repeat, expired or wrong kind -> conflict/error."""
         return await self._resolve(
             hitl_id,
-            verdict=approval_resolution_verdict,
+            expected_kind=HitlKind.APPROVAL,
             response=approval_response(approved=approved, comment=comment),
-            decision="approved" if approved else "rejected",
+            decision=HitlDecision.APPROVED if approved else HitlDecision.REJECTED,
             decided_by=decided_by,
         )
 
@@ -202,9 +201,9 @@ class HitlService:
             raise HitlInvalidResolutionError("HITL input answer text must not be blank")
         return await self._resolve(
             hitl_id,
-            verdict=input_resolution_verdict,
+            expected_kind=HitlKind.INPUT,
             response=input_response(text=cleaned),
-            decision="answered",
+            decision=HitlDecision.ANSWERED,
             decided_by=decided_by,
         )
 
@@ -216,26 +215,24 @@ class HitlService:
         comment: str | None,
         decided_by: str = ACTOR_USER,
     ) -> HitlRequest:
-        """Apply a one-time verification decision; rejection fails the waiting Run."""
+        """Apply a one-time verification decision; rejection atomically fails the waiting Run."""
         now = self._clock.now()
-        resolved = await self._resolve(
+        return await self._resolve(
             hitl_id,
-            verdict=verification_resolution_verdict,
+            expected_kind=HitlKind.VERIFICATION,
             response=verification_response(confirmed=confirmed, comment=comment),
-            decision="confirmed" if confirmed else "rejected",
+            decision=HitlDecision.CONFIRMED if confirmed else HitlDecision.REJECTED,
             decided_by=decided_by,
             now=now,
-        )
-        if not confirmed:
-            await self._runs.fail_waiting_hitl(
-                resolved.run_id,
-                error=RunError(
+            rejection=(
+                None
+                if confirmed
+                else RunError(
                     code="verification_rejected",
                     message=_verification_rejection_message(comment),
-                ),
-                finished_at=now,
-            )
-        return resolved
+                )
+            ),
+        )
 
     async def expire_overdue(self) -> list[HitlRequest]:
         """Expire due pending HITL requests and heal waiting Runs left by a crash window."""
@@ -287,7 +284,7 @@ class HitlService:
                 continue
             if request.kind is HitlKind.INPUT:
                 decisions.append(_input_call_decision(request))
-            elif request.kind is HitlKind.VERIFICATION:
+            elif request.kind is HitlKind.VERIFICATION and is_post_action_verification(request):
                 decision = _verification_call_decision(request)
                 if decision is not None:
                     decisions.append(decision)
@@ -297,30 +294,47 @@ class HitlService:
         self,
         hitl_id: HitlRequestId,
         *,
-        verdict: Callable[..., ApprovalResolutionVerdict],
+        expected_kind: HitlKind,
         response: dict[str, JsonValue],
-        decision: str,
+        decision: HitlDecision,
         decided_by: str,
         now: datetime | None = None,
+        rejection: RunError | None = None,
     ) -> HitlRequest:
         resolved_now = self._clock.now() if now is None else now
         request = await self.get(hitl_id)
-        result = verdict(request, now=resolved_now)
-        if result is ApprovalResolutionVerdict.UNSUPPORTED_KIND:
+        result = resolution_verdict(request, expected_kind=expected_kind, now=resolved_now)
+        if result is HitlResolutionVerdict.UNSUPPORTED_KIND:
             raise HitlUnsupportedKindError(hitl_id, request.kind)
-        if result is ApprovalResolutionVerdict.ALREADY_RESOLVED:
+        if result is HitlResolutionVerdict.UNSUPPORTED_REQUEST:
+            raise HitlInvalidResolutionError(
+                f"HITL request {hitl_id} is an uncertain-write escalation; "
+                "human resolution is not supported"
+            )
+        if result is HitlResolutionVerdict.ALREADY_RESOLVED:
             raise HitlConflictError()
-        if result is ApprovalResolutionVerdict.EXPIRED:
+        if result is HitlResolutionVerdict.EXPIRED:
             await self._expire_on_resolve(hitl_id, now=resolved_now)
             raise HitlExpiredError(hitl_id)
 
-        resolved = await self._repository.resolve_if_pending(
-            hitl_id,
-            response=response,
-            decided_by=decided_by,
-            resolved_at=resolved_now,
-            now=resolved_now,
-        )
+        if rejection is None:
+            resolved = await self._repository.resolve_if_pending(
+                hitl_id,
+                response=response,
+                decided_by=decided_by,
+                resolved_at=resolved_now,
+                now=resolved_now,
+            )
+        else:
+            resolved = await self._runs.resolve_rejected_verification(
+                hitl_id,
+                response=response,
+                decided_by=decided_by,
+                resolved_at=resolved_now,
+                now=resolved_now,
+                error=rejection,
+                finished_at=resolved_now,
+            )
         if resolved is None:
             current = await self._repository.get(hitl_id)
             if current is not None and current.status is HitlStatus.EXPIRED:
@@ -419,41 +433,40 @@ def _verification_call_id(tool_call_id: str | None, idempotency_key: LedgerKey) 
     return f"ledger:{idempotency_key}"
 
 
-def _input_call_decision(request: HitlRequest) -> DeferredCallDecision:
+def _resolved_call_context(request: HitlRequest) -> tuple[str, dict[str, JsonValue]]:
     if request.tool_call_id is None:
         raise HitlStateConflictError(
-            f"Resolved input HITL request {request.id} has no tool_call_id"
+            f"Resolved {request.kind.value} HITL request {request.id} has no tool_call_id"
         )
     response = request.response
     if not isinstance(response, dict):
-        raise HitlStateConflictError(f"HITL request {request.id} has no input response object")
+        raise HitlStateConflictError(
+            f"HITL request {request.id} has no {request.kind.value} response object"
+        )
+    return request.tool_call_id, response
+
+
+def _input_call_decision(request: HitlRequest) -> DeferredCallDecision:
+    tool_call_id, response = _resolved_call_context(request)
     text = response.get("text")
     if not isinstance(text, str):
         raise HitlStateConflictError(f"HITL request {request.id} has no text answer")
     return DeferredCallDecision(
-        tool_call_id=request.tool_call_id,
+        tool_call_id=tool_call_id,
         result=text,
         decided_by=request.decided_by,
     )
 
 
 def _verification_call_decision(request: HitlRequest) -> DeferredCallDecision | None:
-    if request.tool_call_id is None:
-        raise HitlStateConflictError(
-            f"Resolved verification HITL request {request.id} has no tool_call_id"
-        )
-    response = request.response
-    if not isinstance(response, dict):
-        raise HitlStateConflictError(
-            f"HITL request {request.id} has no verification response object"
-        )
+    tool_call_id, response = _resolved_call_context(request)
     confirmed = response.get("confirmed")
     if not isinstance(confirmed, bool):
         raise HitlStateConflictError(f"HITL request {request.id} has no boolean confirmed decision")
     if not confirmed:
         return None
     return DeferredCallDecision(
-        tool_call_id=request.tool_call_id,
+        tool_call_id=tool_call_id,
         result=_verification_resume_result(request),
         decided_by=request.decided_by,
     )
@@ -461,15 +474,17 @@ def _verification_call_decision(request: HitlRequest) -> DeferredCallDecision | 
 
 def _verification_resume_result(request: HitlRequest) -> JsonValue:
     read_back = request.payload.get("read_back")
-    if isinstance(read_back, dict):
-        result = read_back.get("result")
-        if result is not None:
-            return result
-        return {
-            "tool": request.tool_name,
-            "read_back": read_back,
-        }
-    return {"tool": request.tool_name, "confirmed": True}
+    if not isinstance(read_back, dict):
+        raise HitlStateConflictError(
+            f"Post-action verification HITL request {request.id} has no read_back receipt"
+        )
+    result = read_back.get("result")
+    if result is not None:
+        return result
+    return {
+        "tool": request.tool_name,
+        "read_back": read_back,
+    }
 
 
 def _verification_rejection_message(comment: str | None) -> str:

@@ -14,6 +14,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 
 from agent_runtime.application.errors import ConfirmedToolFailure
 from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.hitl import HitlKind, hitl_metadata
 from agent_runtime.domain.runs import JsonValue, RunId
 from agent_runtime.domain.tools import PolicyDecision
 
@@ -82,24 +83,21 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
                 invoke=invoke,
                 tool_call_id=ctx.tool_call_id,
             )
-            if (
-                execution.completed
-                and execution.idempotency_key is not None
-                and self.gate.requires_post_action_verification(name)
-            ):
+            completed_key = execution.completed_idempotency_key
+            if completed_key is not None and self.gate.requires_post_action_verification(name):
                 request = await self.gate.request_post_action_verification(
                     run_id=ctx.deps.run_id,
                     task_id=ctx.deps.task_id,
                     tool_name=name,
                     args=tool_args,
-                    idempotency_key=execution.idempotency_key,
+                    idempotency_key=completed_key,
                     tool_call_id=ctx.tool_call_id,
                 )
                 raise CallDeferred(
-                    metadata={
-                        "hitl_kind": "verification",
-                        "hitl_request_id": str(request.id),
-                    },
+                    metadata=hitl_metadata(
+                        kind=HitlKind.VERIFICATION,
+                        request_id=request.id,
+                    ),
                     kind="external",
                 )
             return execution.result

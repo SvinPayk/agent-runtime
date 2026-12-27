@@ -65,7 +65,7 @@ def _parse_payload(value: object) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], converted)
 
 
-def _row_to_hitl(values: RowMapping) -> HitlRequest:
+def hitl_request_from_row(values: RowMapping) -> HitlRequest:
     response_raw = values["response"]
     return HitlRequest(
         id=HitlRequestId(_require_uuid_str(values["id"], "id")),
@@ -119,7 +119,7 @@ class PostgresHitlRepository:
         async with self._engine.begin() as connection:
             inserted = (await connection.execute(insert_stmt)).mappings().first()
             if inserted is not None:
-                return _row_to_hitl(inserted), True
+                return hitl_request_from_row(inserted), True
             existing_stmt = select(hitl_requests_table).where(
                 hitl_requests_table.c.run_id == UUID(str(draft.run_id)),
                 hitl_requests_table.c.kind == draft.kind.value,
@@ -134,14 +134,14 @@ class PostgresHitlRepository:
                 raise HitlStateConflictError(
                     f"HITL conflict for Run {draft.run_id} resolved to no existing request"
                 )
-            return _row_to_hitl(existing), False
+            return hitl_request_from_row(existing), False
 
     async def get(self, hitl_id: HitlRequestId) -> HitlRequest | None:
         """Fetch one HITL request by id, or None when absent."""
         stmt = select(hitl_requests_table).where(hitl_requests_table.c.id == UUID(str(hitl_id)))
         async with self._engine.connect() as connection:
             row = (await connection.execute(stmt)).mappings().one_or_none()
-        return None if row is None else _row_to_hitl(row)
+        return None if row is None else hitl_request_from_row(row)
 
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         """Return HITL requests with the given status, oldest first."""
@@ -152,7 +152,7 @@ class PostgresHitlRepository:
         )
         async with self._engine.connect() as connection:
             rows = (await connection.execute(stmt)).mappings().all()
-        return [_row_to_hitl(row) for row in rows]
+        return [hitl_request_from_row(row) for row in rows]
 
     async def list_by_run(self, run_id: RunId) -> list[HitlRequest]:
         """Return every HITL request of a Run, oldest first."""
@@ -163,7 +163,7 @@ class PostgresHitlRepository:
         )
         async with self._engine.connect() as connection:
             rows = (await connection.execute(stmt)).mappings().all()
-        return [_row_to_hitl(row) for row in rows]
+        return [hitl_request_from_row(row) for row in rows]
 
     async def resolve_if_pending(
         self,
@@ -195,7 +195,7 @@ class PostgresHitlRepository:
         )
         async with self._engine.begin() as connection:
             row = (await connection.execute(stmt)).mappings().one_or_none()
-        return None if row is None else _row_to_hitl(row)
+        return None if row is None else hitl_request_from_row(row)
 
     async def expire_if_pending(
         self, hitl_id: HitlRequestId, *, now: datetime
@@ -224,5 +224,5 @@ class PostgresHitlRepository:
         )
         async with self._engine.begin() as connection:
             rows = (await connection.execute(stmt)).mappings().all()
-        expired = [_row_to_hitl(row) for row in rows]
+        expired = [hitl_request_from_row(row) for row in rows]
         return sorted(expired, key=lambda request: (request.created_at, request.id))

@@ -1,8 +1,8 @@
 """Pydantic AI + DeepSeek adapter executing a Run with its snapshotted config and Tools."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from typing import Any, cast
+from typing import Protocol, cast
 
 from pydantic import StrictBool
 from pydantic_ai import (
@@ -50,6 +50,7 @@ from agent_runtime.application.ports import (
 )
 from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
+from agent_runtime.domain.hitl import HitlKind, metadata_hitl_kind
 from agent_runtime.domain.json import JsonValue, strip_nul, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
@@ -57,7 +58,8 @@ from agent_runtime.infrastructure.json_codec import json_value_from_bytes
 from agent_runtime.infrastructure.runtime_tools import (
     ASK_HUMAN_TOOL_NAME,
     DELEGATE_TOOL_NAME,
-    build_runtime_toolset,
+    build_ask_human_toolset,
+    build_delegate_toolset,
 )
 from agent_runtime.infrastructure.tool_gate_toolset import (
     AgentRunDeps,
@@ -68,6 +70,34 @@ from agent_runtime.infrastructure.tool_gate_toolset import (
 
 type ModelFactory = Callable[[ModelConfig], Model | None]
 type ToolsetFactory = Callable[[str, str, ToolGate], AbstractToolset[AgentRunDeps]]
+
+
+class _HumanDecision(Protocol):
+    """Common fields of an approval or deferred-call human decision."""
+
+    @property
+    def tool_call_id(self) -> str: ...
+
+    @property
+    def decided_by(self) -> str | None: ...
+
+
+def _collect_decisions[Decision: _HumanDecision](
+    tool_call_ids: Iterable[str],
+    decisions_by_id: Mapping[str, Decision],
+    *,
+    missing_message: str,
+    answered_by: dict[str, str],
+) -> dict[str, Decision]:
+    resolved: dict[str, Decision] = {}
+    for tool_call_id in tool_call_ids:
+        decision = decisions_by_id.get(tool_call_id)
+        if decision is None:
+            raise AgentExecutionError("resume_state_invalid", missing_message)
+        resolved[tool_call_id] = decision
+        if decision.decided_by:
+            answered_by[tool_call_id] = decision.decided_by
+    return resolved
 
 
 def _default_toolset_factory(
@@ -188,17 +218,10 @@ class PydanticAIAgentRunner:
                     "endpoint; expected an http(s) URL",
                 )
             toolsets.append(self._toolset_factory(server_id, url, gate))
-        include_delegate = gate.is_exposed(DELEGATE_TOOL_NAME)
-        include_ask_human = gate.is_exposed(ASK_HUMAN_TOOL_NAME)
-        if include_delegate or include_ask_human:
-            toolsets.append(
-                build_runtime_toolset(
-                    gate=gate,
-                    delegation=self._delegation,
-                    include_delegate=include_delegate,
-                    include_ask_human=include_ask_human,
-                )
-            )
+        if gate.is_exposed(DELEGATE_TOOL_NAME):
+            toolsets.append(build_delegate_toolset(gate=gate, delegation=self._delegation))
+        if gate.is_exposed(ASK_HUMAN_TOOL_NAME):
+            toolsets.append(build_ask_human_toolset(gate=gate))
         return toolsets
 
     def _build_agent(self, task: AgentTask) -> tuple[Agent[AgentRunDeps, object], ToolGate]:
@@ -258,34 +281,28 @@ class PydanticAIAgentRunner:
         call_decisions_by_id = {
             decision.tool_call_id: decision for decision in resume.call_decisions
         }
-        approval_results: dict[str, DeferredToolApprovalResult | StrictBool] = {}
-        call_results: dict[str, Any] = {}
         answered_by: dict[str, str] = {}
-        for call in deferred.approvals:
-            decision = decisions_by_id.get(call.tool_call_id)
-            if decision is None:
-                raise AgentExecutionError(
-                    "resume_state_invalid",
-                    "Missing human decision for a deferred approval",
-                )
-            if decision.approved:
-                approval_results[call.tool_call_id] = True
-            else:
-                approval_results[call.tool_call_id] = ToolDenied(
-                    message=_denial_message(decision.comment)
-                )
-            if decision.decided_by:
-                answered_by[call.tool_call_id] = decision.decided_by
-        for call in deferred.calls:
-            call_decision = call_decisions_by_id.get(call.tool_call_id)
-            if call_decision is None:
-                raise AgentExecutionError(
-                    "resume_state_invalid",
-                    "Missing human decision for a deferred tool call",
-                )
-            call_results[call.tool_call_id] = call_decision.result
-            if call_decision.decided_by:
-                answered_by[call.tool_call_id] = call_decision.decided_by
+        approval_decisions = _collect_decisions(
+            (call.tool_call_id for call in deferred.approvals),
+            decisions_by_id,
+            missing_message="Missing human decision for a deferred approval",
+            answered_by=answered_by,
+        )
+        call_decisions = _collect_decisions(
+            (call.tool_call_id for call in deferred.calls),
+            call_decisions_by_id,
+            missing_message="Missing human decision for a deferred tool call",
+            answered_by=answered_by,
+        )
+        approval_results: dict[str, DeferredToolApprovalResult | StrictBool] = {
+            tool_call_id: (
+                True if decision.approved else ToolDenied(message=_denial_message(decision.comment))
+            )
+            for tool_call_id, decision in approval_decisions.items()
+        }
+        call_results: dict[str, JsonValue] = {
+            tool_call_id: decision.result for tool_call_id, decision in call_decisions.items()
+        }
         results = DeferredToolResults(
             approvals=approval_results,
             calls=call_results,
@@ -435,7 +452,7 @@ class PydanticAIAgentRunner:
                     )
                 else:
                     metadata = output.metadata.get(part.tool_call_id, {})
-                    if metadata.get("hitl_kind") != "verification":
+                    if metadata_hitl_kind(metadata) is not HitlKind.VERIFICATION:
                         raise AgentExecutionError(
                             "deferred_unsupported",
                             "External deferred tool calls are not supported",

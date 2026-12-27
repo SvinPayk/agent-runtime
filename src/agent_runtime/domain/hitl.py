@@ -1,5 +1,6 @@
 """Domain model of durable HITL requests: kinds, statuses, transitions and default TTL."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -10,6 +11,8 @@ from agent_runtime.domain.runs import JsonValue, RunId
 
 HitlRequestId = NewType("HitlRequestId", str)
 DEFAULT_APPROVAL_TTL = timedelta(hours=24)
+HITL_METADATA_KIND_KEY = "hitl_kind"
+HITL_METADATA_REQUEST_ID_KEY = "hitl_request_id"
 
 
 class HitlKind(StrEnum):
@@ -87,13 +90,82 @@ class HitlDraft:
     created_at: datetime
 
 
-class ApprovalResolutionVerdict(StrEnum):
-    """Pure domain decision for a one-time approval resolution attempt."""
+class HitlResolutionVerdict(StrEnum):
+    """Pure domain decision for a one-time human resolution attempt."""
 
     ALLOWED = "allowed"
     UNSUPPORTED_KIND = "unsupported_kind"
+    UNSUPPORTED_REQUEST = "unsupported_request"
     ALREADY_RESOLVED = "already_resolved"
     EXPIRED = "expired"
+
+
+class HitlDecision(StrEnum):
+    """Kind-specific human decision recorded in the HITL resolved Audit event."""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    ANSWERED = "answered"
+    CONFIRMED = "confirmed"
+
+
+class VerificationReason(StrEnum):
+    """Reason stored on a verification HITL request."""
+
+    POST_ACTION = "post_action_verification"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalResolution:
+    """Human approve/reject decision for an approval HITL request."""
+
+    approved: bool
+    comment: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class InputAnswer:
+    """Human free-text answer for an input HITL request."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationResolution:
+    """Human confirm/reject decision for a post-action verification request."""
+
+    confirmed: bool
+    comment: str | None
+
+
+type HitlResolution = ApprovalResolution | InputAnswer | VerificationResolution
+
+
+def is_post_action_verification(request: HitlRequest) -> bool:
+    """Whether a verification request checks a completed post-action receipt."""
+    return (
+        request.kind is HitlKind.VERIFICATION
+        and request.payload.get("reason") == VerificationReason.POST_ACTION.value
+    )
+
+
+def hitl_metadata(*, kind: HitlKind, request_id: HitlRequestId) -> dict[str, str]:
+    """Build Pydantic AI deferred Tool metadata tagging the HITL request kind."""
+    return {
+        HITL_METADATA_KIND_KEY: kind.value,
+        HITL_METADATA_REQUEST_ID_KEY: str(request_id),
+    }
+
+
+def metadata_hitl_kind(metadata: Mapping[str, object]) -> HitlKind | None:
+    """Parse the HITL kind out of deferred Tool metadata, or None when absent/invalid."""
+    raw = metadata.get(HITL_METADATA_KIND_KEY)
+    if not isinstance(raw, str):
+        return None
+    try:
+        return HitlKind(raw)
+    except ValueError:
+        return None
 
 
 def is_hitl_expired(request: HitlRequest, *, now: datetime) -> bool:
@@ -101,38 +173,22 @@ def is_hitl_expired(request: HitlRequest, *, now: datetime) -> bool:
     return request.expires_at is not None and request.expires_at <= now
 
 
-def _resolution_verdict(
+def resolution_verdict(
     request: HitlRequest,
     *,
     expected_kind: HitlKind,
     now: datetime,
-) -> ApprovalResolutionVerdict:
+) -> HitlResolutionVerdict:
+    """Classify whether a HITL request can still receive the expected human resolution."""
     if request.kind is not expected_kind:
-        return ApprovalResolutionVerdict.UNSUPPORTED_KIND
+        return HitlResolutionVerdict.UNSUPPORTED_KIND
+    if expected_kind is HitlKind.VERIFICATION and not is_post_action_verification(request):
+        return HitlResolutionVerdict.UNSUPPORTED_REQUEST
     if request.status is HitlStatus.RESOLVED:
-        return ApprovalResolutionVerdict.ALREADY_RESOLVED
+        return HitlResolutionVerdict.ALREADY_RESOLVED
     if request.status is HitlStatus.EXPIRED or is_hitl_expired(request, now=now):
-        return ApprovalResolutionVerdict.EXPIRED
-    return ApprovalResolutionVerdict.ALLOWED
-
-
-def approval_resolution_verdict(
-    request: HitlRequest, *, now: datetime
-) -> ApprovalResolutionVerdict:
-    """Classify whether a HITL request can still receive an approval decision."""
-    return _resolution_verdict(request, expected_kind=HitlKind.APPROVAL, now=now)
-
-
-def input_resolution_verdict(request: HitlRequest, *, now: datetime) -> ApprovalResolutionVerdict:
-    """Classify whether a HITL question request can still receive a human answer."""
-    return _resolution_verdict(request, expected_kind=HitlKind.INPUT, now=now)
-
-
-def verification_resolution_verdict(
-    request: HitlRequest, *, now: datetime
-) -> ApprovalResolutionVerdict:
-    """Classify whether a HITL verification request can still be confirmed or rejected."""
-    return _resolution_verdict(request, expected_kind=HitlKind.VERIFICATION, now=now)
+        return HitlResolutionVerdict.EXPIRED
+    return HitlResolutionVerdict.ALLOWED
 
 
 def clean_approval_comment(comment: str | None) -> str | None:

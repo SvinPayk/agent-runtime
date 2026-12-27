@@ -317,7 +317,7 @@ class RunRepository(Protocol):
         ...
 
     async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
-        """Atomically move the oldest waiting_hitl Run with decided approvals to running."""
+        """Atomically move the oldest waiting_hitl Run with decided HITL requests to running."""
         ...
 
     async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
@@ -348,6 +348,24 @@ class RunRepository(Protocol):
         finished_at: datetime,
     ) -> Run | None:
         """Mark a waiting_hitl Run failed (for example on HITL TTL expiry)."""
+        ...
+
+    async def resolve_rejected_verification(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+        error: RunError,
+        finished_at: datetime,
+    ) -> HitlRequest | None:
+        """Atomically resolve a pending verification as rejected and fail its waiting Run.
+
+        Doing both state changes in one transaction guarantees a worker can never claim the
+        Run between the HITL commit and the Run failure.
+        """
         ...
 
     async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
