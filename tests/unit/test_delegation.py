@@ -8,12 +8,17 @@ from tests.support.fakes import (
 )
 from tests.support.fixtures import MINIMAL_OUTPUT_SCHEMA, build_profile_yaml
 
-from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
+from agent_runtime.application.delegation import (
+    DelegationOutcome,
+    DelegationService,
+    DelegationTargetResolver,
+)
 from agent_runtime.application.errors import (
     A2ADelegationProtocolError,
     A2ADelegationTransportError,
     AgentConfigurationError,
     ConfigurationUnavailableError,
+    DelegationErrorCode,
 )
 from agent_runtime.application.ports import A2ADelegationResult
 from agent_runtime.domain.a2a import (
@@ -23,7 +28,7 @@ from agent_runtime.domain.a2a import (
     normalize_delegation_task,
 )
 from agent_runtime.domain.agent_config import AgentId
-from agent_runtime.domain.runs import RunId
+from agent_runtime.domain.runs import RunId, RunStatus
 
 PARENT_RUN_ID = RunId("00000000-0000-4000-8000-0000000000aa")
 
@@ -240,7 +245,15 @@ async def test_delegate_calls_target_over_a2a_with_explicit_idempotency_key_and_
     key = derive_delegation_key(
         parent_run_id=PARENT_RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call-1"
     )
-    assert result == {
+    assert isinstance(result, DelegationOutcome)
+    assert result.ok is True
+    assert result.agent_id == "minimal"
+    assert result.child_run_id == "00000000-0000-4000-8000-0000000000cc"
+    assert result.status is RunStatus.COMPLETED
+    assert result.output == {"answer": "MINIMAL_OUTPUT: child result", "confidence": 0.9}
+    assert result.error is None
+    assert result.hitl_pending_error() is None
+    assert result.to_json() == {
         "ok": True,
         "agent_id": "minimal",
         "task_id": "00000000-0000-4000-8000-0000000000cc",
@@ -313,11 +326,10 @@ async def test_delegate_requires_a_valid_explicit_idempotency_key(
         idempotency_key=idempotency_key,
     )
 
-    assert result["ok"] is False
-    assert result["agent_id"] == "minimal"
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == "invalid_idempotency_key"
+    assert result.ok is False
+    assert result.agent_id == "minimal"
+    assert result.error is not None
+    assert result.error.code is DelegationErrorCode.INVALID_IDEMPOTENCY_KEY
     assert client.calls == []
 
 
@@ -332,24 +344,23 @@ async def test_delegate_returns_structured_error_for_unknown_agent_without_a2a_c
         idempotency_key="call-1",
     )
 
-    assert result["ok"] is False
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == "agent_not_found"
-    assert "agent.profile.ghost" in str(error["message"])
-    assert result["agent_id"] == "ghost"
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code is DelegationErrorCode.AGENT_NOT_FOUND
+    assert "agent.profile.ghost" in result.error.message
+    assert result.agent_id == "ghost"
     assert client.calls == []
 
 
 @pytest.mark.parametrize(
     ("agent_id", "task", "expected_code"),
     [
-        ("Bad/Id", "Do work", "invalid_agent_id"),
-        ("minimal", "   ", "invalid_task"),
+        ("Bad/Id", "Do work", DelegationErrorCode.INVALID_AGENT_ID),
+        ("minimal", "   ", DelegationErrorCode.INVALID_TASK),
     ],
 )
 async def test_delegate_rejects_invalid_arguments_as_structured_tool_errors(
-    agent_id: str, task: str, expected_code: str
+    agent_id: str, task: str, expected_code: DelegationErrorCode
 ) -> None:
     client = RecordingA2AClient()
     service = _service(client=client)
@@ -361,22 +372,27 @@ async def test_delegate_rejects_invalid_arguments_as_structured_tool_errors(
         idempotency_key="call-1",
     )
 
-    assert result["ok"] is False
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == expected_code
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code is expected_code
     assert client.calls == []
 
 
 @pytest.mark.parametrize(
     ("client_error", "expected_code"),
     [
-        (A2ADelegationTransportError("connection refused"), "a2a_unavailable"),
-        (A2ADelegationProtocolError("invalid JSON-RPC response"), "a2a_protocol_error"),
+        (
+            A2ADelegationTransportError("connection refused"),
+            DelegationErrorCode.A2A_UNAVAILABLE,
+        ),
+        (
+            A2ADelegationProtocolError("invalid JSON-RPC response"),
+            DelegationErrorCode.A2A_PROTOCOL_ERROR,
+        ),
     ],
 )
 async def test_delegate_maps_a2a_client_failures_to_structured_tool_errors(
-    client_error: Exception, expected_code: str
+    client_error: Exception, expected_code: DelegationErrorCode
 ) -> None:
     service = _service(client=RecordingA2AClient(error=client_error))
 
@@ -387,43 +403,45 @@ async def test_delegate_maps_a2a_client_failures_to_structured_tool_errors(
         idempotency_key="call-1",
     )
 
-    assert result["ok"] is False
-    assert result["agent_id"] == "minimal"
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == expected_code
-    assert error["message"]
+    assert result.ok is False
+    assert result.agent_id == "minimal"
+    assert result.error is not None
+    assert result.error.code is expected_code
+    assert result.error.message
 
 
 @pytest.mark.parametrize(
-    ("state", "error_code", "error_message", "expected_code", "expected_status", "extra_error"),
+    ("state", "error_code", "error_message", "expected_code", "expected_status"),
     [
         (
             A2ATaskState.FAILED,
             "invalid_output",
             "Model output was invalid",
-            "child_failed",
-            "failed",
-            "child_error_code",
+            DelegationErrorCode.CHILD_FAILED,
+            RunStatus.FAILED,
         ),
         (
             A2ATaskState.INPUT_REQUIRED,
             None,
             None,
-            "child_waiting_hitl",
-            "waiting_hitl",
-            None,
+            DelegationErrorCode.CHILD_WAITING_HITL,
+            RunStatus.WAITING_HITL,
         ),
-        (A2ATaskState.CANCELED, None, None, "child_cancelled", "cancelled", None),
+        (
+            A2ATaskState.CANCELED,
+            None,
+            None,
+            DelegationErrorCode.CHILD_CANCELLED,
+            RunStatus.CANCELLED,
+        ),
     ],
 )
 async def test_delegate_returns_structured_errors_for_non_completed_child_states(
     state: A2ATaskState,
     error_code: str | None,
     error_message: str | None,
-    expected_code: str,
-    expected_status: str,
-    extra_error: str | None,
+    expected_code: DelegationErrorCode,
+    expected_status: RunStatus,
 ) -> None:
     client = RecordingA2AClient(
         result=A2ADelegationResult(
@@ -443,16 +461,20 @@ async def test_delegate_returns_structured_errors_for_non_completed_child_states
         idempotency_key="call-1",
     )
 
-    assert result["ok"] is False
-    assert result["agent_id"] == "minimal"
-    assert result["child_run_id"] == "child-task-1"
-    assert result["status"] == expected_status
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == expected_code
-    assert error["message"]
-    if extra_error is not None:
-        assert error[extra_error] == error_code
+    assert result.ok is False
+    assert result.agent_id == "minimal"
+    assert result.child_run_id == "child-task-1"
+    assert result.status is expected_status
+    assert result.error is not None
+    assert result.error.code is expected_code
+    assert result.error.message
+    if expected_code is DelegationErrorCode.CHILD_FAILED:
+        assert result.error.child_error_code == error_code
+        assert result.to_json()["error"] == {
+            "code": "child_failed",
+            "message": "Model output was invalid",
+            "child_error_code": "invalid_output",
+        }
 
 
 async def test_repeated_input_required_delegation_with_same_key_reports_same_waiting_child() -> (
@@ -489,7 +511,20 @@ async def test_repeated_input_required_delegation_with_same_key_reports_same_wai
             "message": "Delegated Run is waiting for human input (approval required).",
         },
     }
-    assert first == replay == expected
+    assert first == replay
+    assert first.ok is False
+    assert first.child_run_id == "child-waiting-1"
+    assert first.status is RunStatus.WAITING_HITL
+    assert first.error is not None
+    assert first.error.code is DelegationErrorCode.CHILD_WAITING_HITL
+    assert first.to_json() == replay.to_json() == expected
+    pending = first.hitl_pending_error()
+    assert pending is not None
+    assert pending.agent_id == "minimal"
+    assert pending.child_run_id == "child-waiting-1"
+    assert pending.status is RunStatus.WAITING_HITL
+    assert pending.code is DelegationErrorCode.CHILD_WAITING_HITL
+    assert pending.message == "Delegated Run is waiting for human input (approval required)."
     assert len(client.calls) == 2
     assert client.calls[0]["message_id"] == client.calls[1]["message_id"]
     metadata = client.calls[0]["metadata"]
@@ -513,7 +548,7 @@ async def test_delegate_rejects_completed_child_without_output() -> None:
         idempotency_key="call-1",
     )
 
-    assert result["ok"] is False
-    error = result["error"]
-    assert isinstance(error, dict)
-    assert error["code"] == "invalid_child_output"
+    assert result.ok is False
+    assert result.status is RunStatus.COMPLETED
+    assert result.error is not None
+    assert result.error.code is DelegationErrorCode.INVALID_CHILD_OUTPUT

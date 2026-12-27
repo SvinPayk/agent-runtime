@@ -27,7 +27,7 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.toolsets import AbstractToolset
 
-from agent_runtime.application.delegation import DelegationService
+from agent_runtime.application.delegation import DelegationHitlMarker, DelegationService
 from agent_runtime.application.errors import AgentExecutionError, DelegationHitlPendingError
 from agent_runtime.application.ports import (
     AgentOutcome,
@@ -218,15 +218,7 @@ class PydanticAIAgentRunner:
         except DelegationHitlPendingError as exc:
             return AgentPausedOutcome(
                 approvals=(),
-                conversation={
-                    "delegation_hitl": {
-                        "agent_id": exc.agent_id,
-                        "child_run_id": exc.task_id,
-                        "status": exc.status,
-                        "code": exc.code,
-                        "message": exc.message,
-                    }
-                },
+                conversation=DelegationHitlMarker.from_error(exc).to_json(),
                 message_history=[],
                 usage=RunUsage(),
             )

@@ -60,6 +60,16 @@ from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000aa")
 TASK_ID = IdempotencyKey("coordinator-task-1")
 FINAL_ARGS: dict[str, object] = {"answer": "aggregated child answer", "confidence": 0.9}
+WAITING_CHILD_RUN_ID = "00000000-0000-4000-8000-0000000000cc"
+EXPECTED_DELEGATION_HITL_CONVERSATION: dict[str, object] = {
+    "delegation_hitl": {
+        "agent_id": "minimal",
+        "child_run_id": WAITING_CHILD_RUN_ID,
+        "status": "waiting_hitl",
+        "code": "child_waiting_hitl",
+        "message": "Delegated Run is waiting for human input (approval required).",
+    }
+}
 
 
 class ScriptedModel:
@@ -171,6 +181,31 @@ class CoordinatorHarness:
         result = await self.run_result()
         assert isinstance(result, AgentOutcome)
         return result
+
+
+def _waiting_child_harness() -> tuple[CoordinatorHarness, ScriptedModel]:
+    script = ScriptedModel(
+        [
+            [
+                (
+                    "call_delegate",
+                    "delegate_to_agent",
+                    {"agent_id": "minimal", "task": "write something"},
+                )
+            ]
+        ]
+    )
+    harness = CoordinatorHarness(
+        script,
+        client=RecordingA2AClient(
+            result=A2ADelegationResult(
+                task_id=WAITING_CHILD_RUN_ID,
+                state=A2ATaskState.INPUT_REQUIRED,
+                output=None,
+            )
+        ),
+    )
+    return harness, script
 
 
 async def test_selected_delegate_tool_executes_without_mcp_and_audits_child_link() -> None:
@@ -350,35 +385,17 @@ async def test_invalid_explicit_idempotency_key_returns_structured_error_without
 
 
 async def test_child_waiting_hitl_pauses_parent_without_second_model_turn() -> None:
-    script = ScriptedModel(
-        [
-            [
-                (
-                    "call_delegate",
-                    "delegate_to_agent",
-                    {"agent_id": "minimal", "task": "write something"},
-                )
-            ]
-        ]
-    )
-    harness = CoordinatorHarness(
-        script,
-        client=RecordingA2AClient(
-            result=A2ADelegationResult(
-                task_id="00000000-0000-4000-8000-0000000000cc",
-                state=A2ATaskState.INPUT_REQUIRED,
-                output=None,
-            )
-        ),
-    )
+    harness, script = _waiting_child_harness()
 
     result = await harness.run_result()
 
     assert isinstance(result, AgentPausedOutcome)
     assert result.approvals == ()
-    assert isinstance(result.conversation, dict)
+    assert result.conversation == EXPECTED_DELEGATION_HITL_CONVERSATION
     assert isinstance(result.message_history, list)
     assert result.usage.steps == 0
+    assert result.usage.input_tokens == 0
+    assert result.usage.output_tokens == 0
     assert len(script.seen_tools) == 1, "parent model must not get a finalizing second turn"
     assert len(harness.client.calls) == 1
     events = harness.audit_repository.events
@@ -388,8 +405,8 @@ async def test_child_waiting_hitl_pauses_parent_without_second_model_turn() -> N
         "decision": "allow",
         "risk_tier": "idempotent_write",
         "target_agent_id": "minimal",
-        "child_run_id": "00000000-0000-4000-8000-0000000000cc",
-        "task_id": "00000000-0000-4000-8000-0000000000cc",
+        "child_run_id": WAITING_CHILD_RUN_ID,
+        "task_id": WAITING_CHILD_RUN_ID,
         "delegation_ok": False,
         "child_status": "waiting_hitl",
         "error_code": "child_waiting_hitl",
@@ -398,27 +415,7 @@ async def test_child_waiting_hitl_pauses_parent_without_second_model_turn() -> N
 
 
 async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_request() -> None:
-    script = ScriptedModel(
-        [
-            [
-                (
-                    "call_delegate",
-                    "delegate_to_agent",
-                    {"agent_id": "minimal", "task": "write something"},
-                )
-            ]
-        ]
-    )
-    harness = CoordinatorHarness(
-        script,
-        client=RecordingA2AClient(
-            result=A2ADelegationResult(
-                task_id="00000000-0000-4000-8000-0000000000cc",
-                state=A2ATaskState.INPUT_REQUIRED,
-                output=None,
-            )
-        ),
-    )
+    harness, script = _waiting_child_harness()
     clock = FakeClock()
     repository = InMemoryRunRepository(clock)
     run_id = RunId("00000000-0000-4000-8000-0000000000dd")
@@ -453,7 +450,10 @@ async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_reque
     assert waiting.output is None
     assert waiting.error is None
     assert waiting.finished_at is None
-    assert isinstance(waiting.conversation, dict)
+    assert waiting.conversation == EXPECTED_DELEGATION_HITL_CONVERSATION
+    assert waiting.usage.steps == 0
+    assert waiting.usage.input_tokens == 0
+    assert waiting.usage.output_tokens == 0
     assert len(script.seen_tools) == 1
     assert await harness.hitl.list_by_status(HitlStatus.PENDING) == []
     events = harness.audit_repository.events
