@@ -70,22 +70,27 @@ class SkillDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentProviderInfo:
+    """Provider metadata of an Agent Registry record."""
+
+    name: str | None = None
+    url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AgentRegistryMetadata:
     """Descriptive Agent metadata from the Nacos Agent Registry (admin view)."""
 
     display_name: str | None = None
     description: str | None = None
     icon_url: str | None = None
-    provider_name: str | None = None
-    provider_url: str | None = None
+    provider: AgentProviderInfo | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AgentCardRecord:
     """Published Agent Registry record backing one A2A Agent Card."""
 
-    agent_name: str
-    version: str
     metadata: AgentRegistryMetadata
     native_descriptor: JsonValue
 

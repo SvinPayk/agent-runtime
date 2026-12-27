@@ -2,6 +2,7 @@
 
 import httpx
 from a2a.server.tasks import InMemoryTaskStore
+from fastapi import FastAPI
 from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
@@ -15,7 +16,11 @@ from tests.support.fakes import (
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
-from agent_runtime.application.ports import AgentCardRecord, AgentRegistryMetadata
+from agent_runtime.application.ports import (
+    AgentCardRecord,
+    AgentProviderInfo,
+    AgentRegistryMetadata,
+)
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.infrastructure.a2a.app import create_a2a_app
@@ -62,13 +67,10 @@ def _record(
     skill_description: str = "Answer with the minimal schema.",
 ) -> AgentCardRecord:
     return AgentCardRecord(
-        agent_name="minimal",
-        version="1.0.0",
         metadata=AgentRegistryMetadata(
             display_name=display_name,
             description=description,
-            provider_name="Agent Runtime",
-            provider_url="https://example.test",
+            provider=AgentProviderInfo(name="Agent Runtime", url="https://example.test"),
         ),
         native_descriptor={
             "skills": [
@@ -84,7 +86,7 @@ def _record(
     )
 
 
-def _app(card_source: FakeCardSource):
+def _app(card_source: FakeCardSource) -> FastAPI:
     return create_a2a_app(
         service=_service(),
         task_store=InMemoryTaskStore(),
@@ -164,8 +166,6 @@ async def test_agent_card_returns_503_not_found_when_record_is_missing() -> None
 async def test_agent_card_returns_503_invalid_for_bad_native_descriptor() -> None:
     source = FakeCardSource()
     source.record = AgentCardRecord(
-        agent_name="minimal",
-        version="1.0.0",
         metadata=AgentRegistryMetadata(display_name="Agent", description="Description"),
         native_descriptor={"skills": []},
     )
@@ -190,9 +190,3 @@ async def test_agent_card_returns_503_nacos_unavailable_when_registry_fails() ->
         response = await client.get("/.well-known/agent-card.json")
 
     _assert_error(response, "nacos_unavailable")
-
-
-def test_no_profile_card_port_remains() -> None:
-    import agent_runtime.application.ports as ports
-
-    assert not hasattr(ports, "AgentCardProfile")

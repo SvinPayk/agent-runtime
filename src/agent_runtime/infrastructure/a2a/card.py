@@ -78,17 +78,13 @@ def _descriptor_provider(
 
 
 def _provider(record: AgentCardRecord, descriptor: Mapping[str, object]) -> AgentProvider | None:
+    metadata_provider = record.metadata.provider
+    if metadata_provider is not None:
+        name = _metadata_text(metadata_provider.name)
+        url = _metadata_text(metadata_provider.url)
+        if name is not None or url is not None:
+            return AgentProvider(organization=name or "", url=url or "")
     descriptor_provider = _descriptor_provider(descriptor)
-    name = _metadata_text(record.metadata.provider_name)
-    url = _metadata_text(record.metadata.provider_url)
-    if name is not None or url is not None:
-        if descriptor_provider is not None:
-            descriptor_name, descriptor_url = descriptor_provider
-            name = name if name is not None else descriptor_name
-            url = url if url is not None else descriptor_url
-        if name is None and url is None:
-            return None
-        return AgentProvider(organization=name or "", url=url or "")
     if descriptor_provider is None:
         return None
     descriptor_name, descriptor_url = descriptor_provider
@@ -128,6 +124,33 @@ def _skills(descriptor: Mapping[str, object]) -> list[AgentSkill]:
     return skills
 
 
+def _runtime_card(
+    *,
+    name: str,
+    description: str,
+    rpc_url: str,
+    version: str,
+    skills: list[AgentSkill] | None = None,
+) -> AgentCard:
+    """Assemble runtime-owned structural fields shared by served and placeholder cards."""
+    return AgentCard(
+        name=name,
+        description=description,
+        version=version,
+        supported_interfaces=[
+            AgentInterface(
+                url=rpc_url,
+                protocol_binding=TransportProtocol.JSONRPC.value,
+                protocol_version=PROTOCOL_VERSION_1_0,
+            )
+        ],
+        capabilities=AgentCapabilities(streaming=False, push_notifications=False),
+        default_input_modes=list(DEFAULT_INPUT_MODES),
+        default_output_modes=list(DEFAULT_OUTPUT_MODES),
+        skills=skills or [],
+    )
+
+
 def build_agent_card(record: AgentCardRecord, *, rpc_url: str, version: str) -> AgentCard:
     """Normalize Agent Registry metadata + runtime facts into the A2A 1.0 Agent Card.
 
@@ -156,20 +179,11 @@ def build_agent_card(record: AgentCardRecord, *, rpc_url: str, version: str) -> 
     provider = _provider(record, descriptor_map)
     skills = _skills(descriptor_map)
 
-    card = AgentCard(
+    card = _runtime_card(
         name=name,
         description=description,
+        rpc_url=rpc_url,
         version=version,
-        supported_interfaces=[
-            AgentInterface(
-                url=rpc_url,
-                protocol_binding=TransportProtocol.JSONRPC.value,
-                protocol_version=PROTOCOL_VERSION_1_0,
-            )
-        ],
-        capabilities=AgentCapabilities(streaming=False, push_notifications=False),
-        default_input_modes=list(DEFAULT_INPUT_MODES),
-        default_output_modes=list(DEFAULT_OUTPUT_MODES),
         skills=skills,
     )
     if provider is not None:
@@ -183,18 +197,9 @@ def build_agent_card(record: AgentCardRecord, *, rpc_url: str, version: str) -> 
 
 def build_placeholder_agent_card(agent_id: AgentId, *, rpc_url: str, version: str) -> AgentCard:
     """Build an internal handler card; never served at /.well-known/agent-card.json."""
-    return AgentCard(
+    return _runtime_card(
         name=str(agent_id),
         description=str(agent_id),
+        rpc_url=rpc_url,
         version=version,
-        supported_interfaces=[
-            AgentInterface(
-                url=rpc_url,
-                protocol_binding=TransportProtocol.JSONRPC.value,
-                protocol_version=PROTOCOL_VERSION_1_0,
-            )
-        ],
-        capabilities=AgentCapabilities(streaming=False, push_notifications=False),
-        default_input_modes=list(DEFAULT_INPUT_MODES),
-        default_output_modes=list(DEFAULT_OUTPUT_MODES),
     )
