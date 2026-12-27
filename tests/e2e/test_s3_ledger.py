@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
@@ -161,6 +162,33 @@ def _submit(
     assert response.status_code == 202, response.text
     body = cast(dict[str, object], response.json())
     return str(body["run_id"]), str(body["status"])
+
+
+def _wait_run_status(
+    client: httpx.Client, run_id: str, expected: set[str], timeout_s: float = 60.0
+) -> dict[str, object]:
+    """Poll GET /runs/{id} until one of the expected statuses is reached (HITL allowed)."""
+    deadline = time.monotonic() + timeout_s
+    last: dict[str, object] = {}
+    while time.monotonic() < deadline:
+        response = client.get(f"/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        body = cast(dict[str, object], response.json())
+        last = body
+        if str(body["status"]) in expected:
+            return body
+        time.sleep(0.2)
+    raise AssertionError(f"Run {run_id} did not reach {expected} in {timeout_s}s; last: {last}")
+
+
+def _pending_hitl_for_run(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
+    response = client.get("/hitl", params={"status": "pending"})
+    assert response.status_code == 200, response.text
+    return [
+        cast(dict[str, object], item)
+        for item in cast(list[object], response.json())
+        if cast(dict[str, object], item)["run_id"] == run_id
+    ]
 
 
 def _compose_s3(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -446,6 +474,91 @@ def test_crash_before_effect_retries_once_under_new_attempt(
         "effect_id": 1,
     }
     assert len(stub.state.snapshot()) == 2
+
+
+def test_unknown_read_back_escalates_to_uncertain_hitl_without_retry(
+    ledger_profile: None,
+    stub: RunningStub,
+    mcp_stub: RunningMcpStub,
+) -> None:
+    del ledger_profile, stub
+    key = f"e2e-s3-recovery-unknown-{uuid4().hex}"
+    expected_key = _seed_expired_ledger_row(key=key, args=S3_RECOVERY_ARGS)
+    mcp_stub.state.set_read_back_unknown(True)
+    task = "S3_WRITE_RECOVERY: recover a write with an ambiguous read-back after an expired Lease."
+    with api_client() as client:
+        run_id, _ = _submit(client, task=task, key=key)
+        run = _wait_run_status(client, run_id, {"waiting_hitl"}, timeout_s=60.0)
+        pending = _pending_hitl_for_run(client, run_id)
+        audit = run_audit(client, run_id)
+        replay = submit_run(client, task=task, idempotency_key=key, agent_id="default")
+        assert replay.status_code == 200, replay.text
+        time.sleep(0.5)
+        audit_after_replay = run_audit(client, run_id)
+
+    assert run["status"] == "waiting_hitl", run
+    assert run["error"] is None
+    assert mcp_stub.state.snapshot_calls() == []
+    assert mcp_stub.state.snapshot_side_effects() == []
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
+
+    assert len(pending) == 1, pending
+    hitl_request = pending[0]
+    assert hitl_request["kind"] == "verification"
+    assert hitl_request["status"] == "pending"
+    assert hitl_request["run_id"] == run_id
+    assert hitl_request["tool_name"] == STUB_TOOL_NAME
+    assert hitl_request["tool_call_id"] == "call_s3_recovery"
+    payload = cast(dict[str, object], hitl_request["payload"])
+    assert payload["tool"] == STUB_TOOL_NAME
+    assert payload["args"] == S3_RECOVERY_ARGS
+    assert payload["idempotency_key"] == expected_key
+    assert payload["error_code"] == "verification_unknown"
+    reason = payload["reason"]
+    assert isinstance(reason, str)
+    assert reason
+
+    rows = _ledger_rows(key)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["idempotency_key"] == expected_key
+    assert row["status"] == "uncertain"
+    assert row["attempt"] == 2
+    assert row["run_id"] == run_id
+    assert row["result"] is None
+    assert row["error"] == {"code": "verification_unknown"}
+
+    event_types = [str(event["event_type"]) for event in audit]
+    assert event_types == [
+        "run.created",
+        "ledger.claimed",
+        "ledger.uncertain",
+        "hitl.requested",
+    ]
+    ledger_events = [event for event in audit if str(event["event_type"]).startswith("ledger.")]
+    assert [event["payload"] for event in ledger_events] == [
+        {"idempotency_key": expected_key, "attempt": 2, "status": "claimed"},
+        {
+            "idempotency_key": expected_key,
+            "attempt": 2,
+            "status": "uncertain",
+            "error_code": "verification_unknown",
+        },
+    ]
+    hitl_event = audit[3]
+    assert hitl_event["tool_name"] == STUB_TOOL_NAME
+    assert hitl_event["hitl_request_id"] == hitl_request["id"]
+    hitl_payload = cast(dict[str, object], hitl_event["payload"])
+    assert hitl_payload["kind"] == "verification"
+    assert hitl_payload["tool_call_id"] == "call_s3_recovery"
+    assert "S3_RECOVERY_SECRET_VALUE" not in json.dumps(audit, ensure_ascii=False)
+
+    replay_body = cast(dict[str, object], replay.json())
+    assert replay_body["run_id"] == run_id
+    assert replay_body["status"] == "waiting_hitl"
+    assert len(audit_after_replay) == len(audit)
+    assert mcp_stub.state.snapshot_calls() == []
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
 
 
 def test_application_role_cannot_delete_tool_ledger_rows(
