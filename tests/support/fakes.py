@@ -23,6 +23,7 @@ from agent_runtime.domain.hitl import (
     HitlRequest,
     HitlRequestId,
     HitlStatus,
+    is_post_action_verification,
     require_hitl_transition,
 )
 from agent_runtime.domain.ledger import (
@@ -162,11 +163,7 @@ class InMemoryRunRepository:
                 continue
             if any(request.status is HitlStatus.EXPIRED for request in requests):
                 continue
-            if not any(
-                request.status is HitlStatus.RESOLVED
-                and (request.kind is not HitlKind.VERIFICATION or _verification_confirmed(request))
-                for request in requests
-            ):
+            if not any(_is_resumable_decision(request) for request in requests):
                 continue
             require_transition(current.status, RunStatus.RUNNING)
             claimed = replace(current, status=RunStatus.RUNNING, updated_at=now)
@@ -244,6 +241,44 @@ class InMemoryRunRepository:
         self.runs_by_id[run_id] = failed
         return failed
 
+    async def resolve_rejected_verification(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+        error: RunError,
+        finished_at: datetime,
+    ) -> HitlRequest | None:
+        current = self.hitl_repository.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is not None and current.expires_at <= now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.RESOLVED)
+        resolved = replace(
+            current,
+            status=HitlStatus.RESOLVED,
+            response=response,
+            decided_by=decided_by,
+            resolved_at=resolved_at,
+        )
+        run = self.runs_by_id.get(current.run_id)
+        if run is not None and run.status is RunStatus.WAITING_HITL:
+            require_transition(run.status, RunStatus.FAILED)
+            self.runs_by_id[run.id] = replace(
+                run,
+                status=RunStatus.FAILED,
+                output=None,
+                error=error,
+                updated_at=finished_at,
+                finished_at=finished_at,
+            )
+        self.hitl_repository.requests[hitl_id] = resolved
+        return resolved
+
     async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
         current = self._require_running(run_id)
         require_transition(current.status, RunStatus.WAITING_HITL)
@@ -312,6 +347,14 @@ class InMemoryRunRepository:
 def _verification_confirmed(request: HitlRequest) -> bool:
     response = request.response
     return isinstance(response, dict) and response.get("confirmed") is True
+
+
+def _is_resumable_decision(request: HitlRequest) -> bool:
+    if request.status is not HitlStatus.RESOLVED:
+        return False
+    if request.kind is not HitlKind.VERIFICATION:
+        return True
+    return _verification_confirmed(request) and is_post_action_verification(request)
 
 
 class InMemoryAuditRepository:

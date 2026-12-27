@@ -398,6 +398,7 @@ OPERATOR_PROFILE_YAML = build_profile_yaml(
         "search_nodes",
         "open_nodes",
         "read_graph",
+        "ask_human",
     ],
 )
 

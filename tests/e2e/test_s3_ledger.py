@@ -26,7 +26,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from tests.support.e2e import api_client, psql_as_app, run_audit, submit_run, wait_terminal
+from tests.support.e2e import api_client, psql_as_app, run_audit, submit_run
 from tests.support.fixtures import (
     DEMO_AGENT_ID,
     DEMO_PROMPT_KEY,
@@ -191,6 +191,35 @@ def _pending_hitl_for_run(client: httpx.Client, run_id: str) -> list[dict[str, o
     ]
 
 
+def _complete_run(
+    client: httpx.Client,
+    run_id: str,
+    *,
+    timeout_s: float = 60.0,
+) -> tuple[dict[str, object], int]:
+    """Wait for a terminal Run, confirming each post-action verification receipt."""
+    deadline = time.monotonic() + timeout_s
+    last: dict[str, object] = {}
+    confirmations = 0
+    while time.monotonic() < deadline:
+        response = client.get(f"/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        body = cast(dict[str, object], response.json())
+        last = body
+        status = str(body["status"])
+        if status in {"completed", "failed"}:
+            return body, confirmations
+        if status == "waiting_hitl":
+            for item in _pending_hitl_for_run(client, run_id):
+                if item["kind"] != "verification":
+                    continue
+                resolved = client.post(f"/hitl/{item['id']}/resolve", json={"confirmed": True})
+                assert resolved.status_code == 200, resolved.text
+                confirmations += 1
+        time.sleep(0.2)
+    raise AssertionError(f"Run {run_id} did not finish in {timeout_s}s; last: {last}")
+
+
 def _compose_s3(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", "compose", "--profile", "s3", *args],
@@ -228,11 +257,12 @@ def test_repeated_write_replays_stored_result_without_second_mcp_effect(
     with api_client() as client:
         run_id, status = _submit(client, task=task, key=key)
         assert status == "queued"
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
         audit = run_audit(client, run_id)
     cli = _run_cli("audit", run_id)
 
     assert run["status"] == "completed", run
+    assert confirmations == 2
     assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
     assert mcp_stub.state.snapshot_calls() == [S3_REPEAT_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_REPEAT_ARGS]
@@ -243,15 +273,13 @@ def test_repeated_write_replays_stored_result_without_second_mcp_effect(
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
+        "hitl.requested",
+        "hitl.resolved",
         "ledger.replayed",
+        "hitl.requested",
+        "hitl.resolved",
     ]
-    assert [event["tool_name"] for event in audit] == [
-        None,
-        "stub_write",
-        "stub_write",
-        "stub_write",
-        "stub_write",
-    ]
+    assert [event["tool_name"] for event in audit] == [None, *([STUB_TOOL_NAME] * 8)]
     expected_key = compute_idempotency_key(
         task_id=key, tool_name=STUB_TOOL_NAME, args=S3_REPEAT_ARGS
     )
@@ -270,7 +298,7 @@ def test_repeated_write_replays_stored_result_without_second_mcp_effect(
     tool_called = next(event for event in audit if event["event_type"] == "tool.called")
     assert tool_called["payload"] == {
         "decision": "allow",
-        "risk_tier": "idempotent_write",
+        "risk_tier": "non_idempotent_write",
     }
     audit_text = json.dumps(audit, ensure_ascii=False)
     assert "S3_REPEAT_SECRET_VALUE" not in audit_text
@@ -313,10 +341,11 @@ def test_parallel_write_calls_share_one_lease_and_one_mcp_side_effect(
     task = "S3_WRITE_PARALLEL: write the same entity twice in one model turn."
     with api_client() as client:
         run_id, _ = _submit(client, task=task, key=key)
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
         audit = run_audit(client, run_id)
 
     assert run["status"] == "completed", run
+    assert confirmations == 1
     assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
     assert mcp_stub.state.snapshot_calls() == [S3_PARALLEL_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_PARALLEL_ARGS]
@@ -327,6 +356,8 @@ def test_parallel_write_calls_share_one_lease_and_one_mcp_side_effect(
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
+        "hitl.requested",
+        "hitl.resolved",
     ]
     assert "S3_PARALLEL_SECRET_VALUE" not in json.dumps(audit, ensure_ascii=False)
 
@@ -362,10 +393,11 @@ def test_write_args_with_nul_use_escaped_key_and_sanitized_jsonb_result(
     task = "S3_NUL_WRITE: write an entity whose argument contains a NUL byte."
     with api_client() as client:
         run_id, _ = _submit(client, task=task, key=key)
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
         audit = run_audit(client, run_id)
 
     assert run["status"] == "completed", run
+    assert confirmations == 1
     assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
     assert mcp_stub.state.snapshot_calls() == [S3_NUL_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_NUL_ARGS]
@@ -397,17 +429,25 @@ def test_crash_after_effect_is_recovered_via_read_back_without_second_write(
     task = "S3_WRITE_RECOVERY: recover an already applied write after an expired Lease."
     with api_client() as client:
         run_id, _ = _submit(client, task=task, key=key)
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
         audit = run_audit(client, run_id)
 
     assert run["status"] == "completed", run
+    assert confirmations == 1
     assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
     assert mcp_stub.state.snapshot_calls() == []
-    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
+    # One read-back for recovery, then one for the post-action verification receipt.
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS, S3_RECOVERY_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_RECOVERY_ARGS]
 
     event_types = [str(event["event_type"]) for event in audit]
-    assert event_types == ["run.created", "ledger.claimed", "ledger.completed"]
+    assert event_types == [
+        "run.created",
+        "ledger.claimed",
+        "ledger.completed",
+        "hitl.requested",
+        "hitl.resolved",
+    ]
     ledger_events = [event for event in audit if str(event["event_type"]).startswith("ledger.")]
     assert [event["payload"] for event in ledger_events] == [
         {"idempotency_key": expected_key, "attempt": 2, "status": "claimed"},
@@ -440,13 +480,15 @@ def test_crash_before_effect_retries_once_under_new_attempt(
     task = "S3_WRITE_RECOVERY: retry a write that did not apply before an expired Lease."
     with api_client() as client:
         run_id, _ = _submit(client, task=task, key=key)
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
         audit = run_audit(client, run_id)
 
     assert run["status"] == "completed", run
+    assert confirmations == 1
     assert_valid_output(NOTES_OUTPUT_SCHEMA, run["output"])
     assert mcp_stub.state.snapshot_calls() == [S3_RECOVERY_ARGS]
-    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS]
+    # One read-back for recovery, then one for the post-action verification receipt.
+    assert mcp_stub.state.snapshot_read_calls() == [S3_RECOVERY_ARGS, S3_RECOVERY_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_RECOVERY_ARGS]
 
     event_types = [str(event["event_type"]) for event in audit]
@@ -455,6 +497,8 @@ def test_crash_before_effect_retries_once_under_new_attempt(
         "ledger.claimed",
         "ledger.completed",
         "tool.called",
+        "hitl.requested",
+        "hitl.resolved",
     ]
     ledger_events = [event for event in audit if str(event["event_type"]).startswith("ledger.")]
     assert [event["payload"] for event in ledger_events] == [
@@ -490,12 +534,20 @@ def test_unknown_read_back_escalates_to_uncertain_hitl_without_retry(
         run_id, _ = _submit(client, task=task, key=key)
         run = _wait_run_status(client, run_id, {"waiting_hitl"}, timeout_s=60.0)
         pending = _pending_hitl_for_run(client, run_id)
+        assert len(pending) == 1, pending
+        pending_id = str(pending[0]["id"])
         audit = run_audit(client, run_id)
         replay = submit_run(client, task=task, idempotency_key=key, agent_id="default")
         assert replay.status_code == 200, replay.text
+        unsupported = client.post(f"/hitl/{pending_id}/resolve", json={"confirmed": True})
         time.sleep(0.5)
         audit_after_replay = run_audit(client, run_id)
+        pending_after_resolve = _pending_hitl_for_run(client, run_id)
+        run_after_resolve = client.get(f"/runs/{run_id}")
 
+    assert unsupported.status_code == 422, unsupported.text
+    assert [entry["id"] for entry in pending_after_resolve] == [pending_id]
+    assert run_after_resolve.json()["status"] == "waiting_hitl"
     assert run["status"] == "waiting_hitl", run
     assert run["error"] is None
     assert mcp_stub.state.snapshot_calls() == []
@@ -571,7 +623,8 @@ def test_application_role_cannot_delete_tool_ledger_rows(
     task = "S3_WRITE_ONCE: write once via the controlled MCP server."
     with api_client() as client:
         run_id, _ = _submit(client, task=task, key=key)
-        run = wait_terminal(client, run_id, timeout_s=60.0)
+        run, confirmations = _complete_run(client, run_id)
+    assert confirmations == 1
     assert run["status"] == "completed", run
     rows = _ledger_rows(key)
     assert len(rows) == 1
@@ -621,7 +674,7 @@ def test_same_business_task_replays_across_different_run_ids_and_agents(
     try:
         with api_client() as client:
             first_run_id, _ = _submit(client, task=task, key=key)
-            first_run = wait_terminal(client, first_run_id, timeout_s=60.0)
+            first_run, first_confirmations = _complete_run(client, first_run_id)
 
             stack_env = {
                 "MCP_SERVERS": os.environ.get(
@@ -657,7 +710,7 @@ def test_same_business_task_replays_across_different_run_ids_and_agents(
 
             second_run_id, _ = _submit(client, task=task, key=key, agent_id=SECOND_AGENT_ID)
             assert second_run_id != first_run_id
-            second_run = wait_terminal(client, second_run_id, timeout_s=60.0)
+            second_run, second_confirmations = _complete_run(client, second_run_id)
             second_audit = run_audit(client, second_run_id)
     finally:
         with contextlib.suppress(Exception):
@@ -673,13 +726,20 @@ def test_same_business_task_replays_across_different_run_ids_and_agents(
             nacos_api.delete_config(f"agent.profile.{SECOND_AGENT_ID}")
 
     assert first_run["status"] == "completed", first_run
+    assert first_confirmations == 1
     assert second_run["status"] == "completed", second_run
+    assert second_confirmations == 1
     assert_valid_output(NOTES_OUTPUT_SCHEMA, second_run["output"])
     assert mcp_stub.state.snapshot_calls() == [S3_ONCE_ARGS]
     assert mcp_stub.state.snapshot_side_effects() == [S3_ONCE_ARGS]
 
     event_types = [str(event["event_type"]) for event in second_audit]
-    assert event_types == ["run.created", "ledger.replayed"]
+    assert event_types == [
+        "run.created",
+        "ledger.replayed",
+        "hitl.requested",
+        "hitl.resolved",
+    ]
     replayed = second_audit[1]
     expected_key = compute_idempotency_key(task_id=key, tool_name=STUB_TOOL_NAME, args=S3_ONCE_ARGS)
     assert replayed["actor"] == "runtime"

@@ -14,7 +14,7 @@ from agent_runtime.domain.audit import (
     AuditEventDraft,
     AuditEventType,
 )
-from agent_runtime.domain.hitl import HitlRequest, HitlRequestId, HitlStatus
+from agent_runtime.domain.hitl import HitlDecision, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
 from agent_runtime.domain.runs import Run, RunId
@@ -153,7 +153,7 @@ class AuditService:
         run_id: RunId,
         task_id: str | None,
         request: HitlRequest,
-        decision: str,
+        decision: HitlDecision,
         decided_by: str | None,
     ) -> AuditEvent:
         """Record that a human resolved a pending HITL request without its content."""
@@ -167,7 +167,7 @@ class AuditService:
             payload={
                 "kind": request.kind.value,
                 "status": HitlStatus.RESOLVED.value,
-                "decision": decision,
+                "decision": decision.value,
                 "tool_name": request.tool_name,
                 "tool_call_id": request.tool_call_id,
                 "decided_by": decided_by,

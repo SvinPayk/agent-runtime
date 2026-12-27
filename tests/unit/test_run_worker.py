@@ -701,6 +701,52 @@ async def test_worker_keeps_uncertain_verification_pause_waiting_without_resumin
     assert harness.runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
 
 
+async def test_worker_does_not_claim_marker_only_run_with_resolved_legacy_verification() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    run_id = await _enqueue(harness.runs, clock, "legacy-uncertain-resolved-key")
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    marker: JsonValue = {
+        "ledger_uncertain": {
+            "tool_name": "write_tool",
+            "idempotency_key": "a" * 64,
+            "error_code": "verification_unknown",
+            "hitl_request_id": None,
+            "message": "uncertain",
+        }
+    }
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=marker,
+        message_history=[],
+        usage=RunUsage(started_at=clock.now()),
+        updated_at=clock.now(),
+    )
+    request, _ = await harness.hitl.request_verification(
+        run_id=run_id,
+        tool_name="write_tool",
+        args={"name": "Dune"},
+        reason="uncertain",
+        error_code="verification_unknown",
+        idempotency_key=LedgerKey("a" * 64),
+    )
+    harness.hitl_repository.requests[request.id] = replace(
+        request,
+        status=HitlStatus.RESOLVED,
+        response={"confirmed": True, "comment": None},
+        decided_by="user",
+        resolved_at=clock.now(),
+    )
+    runner = ScriptedRunner(error=AssertionError("must not run"))
+    worker = _worker(harness.runs, runner, clock, hitl=harness.hitl)
+
+    claimed = await harness.runs.claim_next_resumable(agent_id=TEST_AGENT_ID, now=clock.now())
+    assert claimed is None
+    assert await worker.process_next() is False
+    assert runner.resumes == []
+    assert harness.runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+
+
 async def test_cancelled_resume_returns_run_to_waiting_hitl() -> None:
     clock = FakeClock()
     harness = _HitlHarness(clock)

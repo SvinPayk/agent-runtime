@@ -34,6 +34,7 @@ from agent_runtime.domain.tools import (
     RiskTier,
     ToolRefusal,
     ToolSelection,
+    ToolSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,8 +57,7 @@ class ToolExecution:
 
     result: JsonValue
     invoked: bool
-    idempotency_key: LedgerKey | None = None
-    completed: bool = False
+    completed_idempotency_key: LedgerKey | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,21 +131,19 @@ class ToolGate:
         """
         if self._ledger is None:
             return False
-        evaluation = self._policy.evaluate(tool_name)
-        spec = evaluation.spec
-        if spec is None or spec.runtime:
-            return False
-        return spec.risk_tier in WRITE_RISK_TIERS
+        spec = self._mcp_tool_spec(tool_name)
+        return spec is not None and spec.risk_tier in WRITE_RISK_TIERS
 
     def requires_post_action_verification(self, tool_name: str) -> bool:
         """Whether a successful Tool call must pause for human receipt verification."""
-        evaluation = self._policy.evaluate(tool_name)
-        spec = evaluation.spec
-        return (
-            spec is not None
-            and not spec.runtime
-            and spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
-        )
+        spec = self._mcp_tool_spec(tool_name)
+        return spec is not None and spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+
+    def _mcp_tool_spec(self, tool_name: str) -> ToolSpec | None:
+        spec = self._policy.evaluate(tool_name).spec
+        if spec is None or spec.runtime:
+            return None
+        return spec
 
     async def execute_write(
         self,
@@ -183,7 +181,7 @@ class ToolGate:
             )
             try:
                 if claim.recovering:
-                    verification = await self._verify_recovery(
+                    verification = await self._verify_read_back(
                         run_id=run_id, tool_name=tool_name, args=args
                     )
                     if verification.outcome is VerificationOutcome.APPLIED:
@@ -195,8 +193,7 @@ class ToolGate:
                         return ToolExecution(
                             result=verification.result,
                             invoked=False,
-                            idempotency_key=key,
-                            completed=True,
+                            completed_idempotency_key=key,
                         )
                     if verification.outcome is VerificationOutcome.UNKNOWN:
                         error = await self._escalate_uncertain(
@@ -272,8 +269,7 @@ class ToolGate:
                 return ToolExecution(
                     result=result_value,
                     invoked=True,
-                    idempotency_key=key,
-                    completed=True,
+                    completed_idempotency_key=key,
                 )
             finally:
                 await _stop_heartbeat(heartbeat_task)
@@ -281,8 +277,7 @@ class ToolGate:
             return ToolExecution(
                 result=claim.entry.result,
                 invoked=False,
-                idempotency_key=claim.entry.idempotency_key,
-                completed=True,
+                completed_idempotency_key=claim.entry.idempotency_key,
             )
         if claim.kind is LedgerClaimKind.IN_PROGRESS:
             return ToolExecution(
@@ -315,15 +310,6 @@ class ToolGate:
                     "Ledger heartbeat failed",
                     extra={"idempotency_key": key},
                 )
-
-    async def _verify_recovery(
-        self,
-        *,
-        run_id: RunId,
-        tool_name: str,
-        args: Mapping[str, object],
-    ) -> VerificationResult:
-        return await self._verify_read_back(run_id=run_id, tool_name=tool_name, args=args)
 
     async def _verify_read_back(
         self,

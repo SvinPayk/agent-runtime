@@ -61,11 +61,13 @@ ADR 0013 довёл Approval до durable-цикла, но явно остави
   (`completed`, `attempt=1`), пока человек проверяет receipt.
 - **Решение по verification.** API принимает `{"confirmed": bool, "comment": str | null}`,
   CLI — `runtime confirm <hitl_id> [--comment <text>]` (и `--reject` для `confirmed=false`).
-  `HitlService.resolve_verification` атомарно переводит pending в `resolved`
-  (`response={"confirmed": bool, "comment": ...}`, audit `hitl.resolved` с
-  `decision="confirmed"|"rejected"`, без comment/аргументов). `confirmed: false` сразу
-  переводит ожидающий Run в `failed` с `error.code="verification_rejected"` и причиной
-  (`comment`, по умолчанию «Post-action verification rejected by human»). `confirmed: true`
+  `HitlService.resolve_verification`: `confirmed: true` атомарно переводит pending в
+  `resolved` (`response={"confirmed": bool, "comment": ...}`, audit `hitl.resolved` с
+  `decision="confirmed"|"rejected"`, без comment/аргументов). `confirmed: false` одной
+  транзакцией резолвит pending в `resolved` и переводит ожидающий Run в `failed` с
+  `error.code="verification_rejected"` и причиной (`comment`, по умолчанию «Post-action
+  verification rejected by human»), чтобы воркер не мог забрать Run между двумя
+  изменениями. `confirmed: true`
   оставляет Run `waiting_hitl`; воркер забирает его через обобщённый `claim_next_resumable`,
   а `PydanticAIAgentRunner.resume` передаёт модели результат read-back как
   `DeferredToolResults.calls[tool_call_id]` и продолжает беседу до финального `output` и
@@ -77,7 +79,10 @@ ADR 0013 довёл Approval до durable-цикла, но явно остави
   быть решена; sweep воркера переводит её в `expired` и завершает Run.
 - **Resume и восстановление.** `claim_next_resumable` забирает `waiting_hitl` Run своего
   агента, у которого есть хотя бы одна `resolved` HITL-заявка и нет `pending`/`expired`
-  заявок. `HitlService.resolved_approval_decisions` и `resolved_call_decisions` разделяют
+  заявок; для `verification` resumable считается только подтверждённая (`confirmed: true`)
+  Post-action verification (`reason=post_action_verification`) с receipt, поэтому
+  унаследованные `uncertain`-эскалации без `deferred_tool_requests` не забираются воркером.
+  `HitlService.resolved_approval_decisions` и `resolved_call_decisions` разделяют
   approvals и deferred calls; `PydanticAIAgentRunner.resume` валидирует сохранённую беседу,
   строит `DeferredToolResults.approvals` (`ToolApproved`/`ToolDenied`) и `.calls` (ответ
   input или результат read-back подтверждённой verification), заполняет `answered_by` и
@@ -95,8 +100,10 @@ ADR 0013 довёл Approval до durable-цикла, но явно остави
   "comment"}` и CLI `approve`/`reject` сохранены; API валидирует ровно одну форму решения
   (`approved`, `text` или `confirmed`, с `comment` только для approval/verification),
   неподходящая форма/kind → `422`, неизвестный id → `404`, повтор/истечение → `409`.
-  Обычные queued Runs, pause-сценарии `delegation_hitl` и `ledger_uncertain` не меняются;
-  resume родителя при HITL-делегировании остаётся вне тикета #8.
+  Обычные queued Runs, pause-сценарии `delegation_hitl` и `ledger_uncertain` не меняются:
+  унаследованная `uncertain`-эскалация (`kind=verification` без receipt) остаётся на паузе и
+  на `confirmed` возвращает `422`; resume родителя при HITL-делегировании остаётся вне
+  тикета #8.
 
 ## Последствия
 
@@ -107,9 +114,9 @@ ADR 0013 довёл Approval до durable-цикла, но явно остави
   `confirmed: false` завершает Run `failed`/`verification_rejected` с причиной.
 - Рестарт в ожидании verification не создаёт дубль HITL и не повторяет запись; Ledger
   сохраняет `attempt=1`/`completed`, а повторный resume остаётся идемпотентным.
-- Проверки: unit-тесты доменных правил (`input_resolution_verdict`,
-  `verification_resolution_verdict`, `input_response`, `verification_response`),
-  `HitlService` (input/verification resolve, TTL, audit, `resolved_call_decisions`),
+- Проверки: unit-тесты доменных правил (`resolution_verdict`, `is_post_action_verification`,
+  `input_response`, `verification_response`), `HitlService` (input/verification resolve,
+  атомарный reject, `uncertain` 422, TTL, audit, `resolved_call_decisions`),
   runtime Tool `ask_human` и resume через `DeferredToolResults.calls`, `ToolGateToolset` +
   Ledger (receipt verification, replay без дубля HITL), `RunWorker` (resume после ответа и
   подтверждения, pending не забирается), API/CLI (`answer`/`confirm`, `409`/`422`), e2e

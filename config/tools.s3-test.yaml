@@ -57,9 +57,7 @@ servers:
 
   - id: ledgerstub
     tools:
-      # S3 Ledger e2e focuses on claim/replay/recovery; S4 post-action verification is
-      # covered end-to-end on the real non_idempotent_write mcp-memory tools.
       - name: stub_write
-        risk_tier: idempotent_write
+        risk_tier: non_idempotent_write
         policy: allow
         verify: ledgerstub.read_back
