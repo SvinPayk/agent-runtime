@@ -11,6 +11,7 @@ from tests.support.fakes import (
     FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    InMemoryLedgerRepository,
     InMemoryRunRepository,
     RecordingA2AClient,
     SequentialIdGenerator,
@@ -27,6 +28,7 @@ from tests.support.fixtures import (
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ledger_service import LedgerService
 from agent_runtime.application.ports import (
     A2ADelegationResult,
     AgentOutcome,
@@ -132,7 +134,16 @@ class CoordinatorHarness:
                 ),
             ]
         )
-        self.gate = ToolGate(policy=PolicyEngine(registry), audit=audit, hitl=hitl)
+        self.ledger_repository = InMemoryLedgerRepository()
+        self.ledger = LedgerService(
+            repository=self.ledger_repository,
+            audit=audit,
+            clock=self.clock,
+            ids=ids,
+        )
+        self.gate = ToolGate(
+            policy=PolicyEngine(registry), audit=audit, hitl=hitl, ledger=self.ledger
+        )
         source = FakeConfigSource()
         source.configs["agent.profile.minimal"] = make_profile_document(
             "minimal",
@@ -229,6 +240,8 @@ async def test_selected_delegate_tool_executes_without_mcp_and_audits_child_link
     assert call["message_id"] == derive_delegation_key(
         parent_run_id=RUN_ID, agent_id=AgentId("minimal"), idempotency_key="call_delegate"
     )
+    # Runtime-owned delegation keeps its own A2A idempotency and is not wrapped in tool_ledger.
+    assert harness.ledger_repository.entries == {}
     tool_return = script.tool_returns[1][0]
     assert tool_return.tool_name == "delegate_to_agent"
     content = tool_return.content

@@ -1,13 +1,18 @@
 """ToolGate: the single application gate every Tool call must pass before MCP execution."""
 
-from collections.abc import Mapping
+import contextlib
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import PolicyViolationError
+from agent_runtime.application.errors import LedgerLeaseConflictError, PolicyViolationError
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ledger_service import LedgerClaimKind, LedgerService
 from agent_runtime.domain.hitl import HitlRequest
-from agent_runtime.domain.runs import JsonValue, RunId
+from agent_runtime.domain.json import JsonValue, to_json_value
+from agent_runtime.domain.runs import RunId
 from agent_runtime.domain.tools import (
+    WRITE_RISK_TIERS,
     PolicyDecision,
     PolicyEngine,
     PolicyEvaluation,
@@ -17,13 +22,28 @@ from agent_runtime.domain.tools import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+    """Result of executing a write Tool through the Ledger plus whether MCP was invoked."""
+
+    result: object
+    invoked: bool
+
+
 class ToolGate:
     """Evaluates Policy for each Tool call, audits decisions and defers writes for Approval."""
 
-    def __init__(self, policy: PolicyEngine, audit: AuditService, hitl: HitlService) -> None:
+    def __init__(
+        self,
+        policy: PolicyEngine,
+        audit: AuditService,
+        hitl: HitlService,
+        ledger: LedgerService | None = None,
+    ) -> None:
         self._policy = policy
         self._audit = audit
         self._hitl = hitl
+        self._ledger = ledger
 
     def scoped(self, selection: ToolSelection) -> "ToolGate":
         """Return a ToolGate narrowed to one Agent Profile's Tool selection."""
@@ -31,6 +51,79 @@ class ToolGate:
             policy=self._policy.with_selection(selection),
             audit=self._audit,
             hitl=self._hitl,
+            ledger=self._ledger,
+        )
+
+    def uses_ledger(self, tool_name: str) -> bool:
+        """Whether a Tool call goes through the Ledger.
+
+        Ledger covers MCP-backed write Tools after Policy allows execution. Runtime-owned Tools
+        keep their own idempotency semantics (for example A2A delegation keys).
+        """
+        if self._ledger is None:
+            return False
+        evaluation = self._policy.evaluate(tool_name)
+        spec = evaluation.spec
+        if spec is None or spec.runtime:
+            return False
+        return spec.risk_tier in WRITE_RISK_TIERS
+
+    async def execute_write(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args: Mapping[str, object],
+        invoke: Callable[[], Awaitable[object]],
+    ) -> ToolExecution:
+        """Execute an authorized write Tool: claim -> invoke -> complete/fail, or replay.
+
+        A completed key returns the stored result without calling invoke; an active Lease returns
+        a structured refusal without calling invoke; failed/uncertain keys are never retried.
+        """
+        ledger = self._ledger
+        if ledger is None:
+            raise RuntimeError("Ledger is not configured for this ToolGate")
+        claim = await ledger.claim(run_id=run_id, task_id=task_id, tool_name=tool_name, args=args)
+        if claim.kind is LedgerClaimKind.CLAIMED:
+            owner_id = claim.owner_id
+            if owner_id is None:
+                raise RuntimeError("Claimed Ledger row has no Lease owner")
+            try:
+                raw_result = await invoke()
+                result_value = to_json_value(raw_result)
+            except Exception as exc:
+                error: dict[str, object] = {
+                    "code": "tool_execution_failed",
+                    "error_type": type(exc).__name__,
+                }
+                with contextlib.suppress(LedgerLeaseConflictError):
+                    await ledger.fail(
+                        idempotency_key=claim.entry.idempotency_key,
+                        owner_id=owner_id,
+                        error=error,
+                    )
+                raise
+            await self.record_tool_called(run_id=run_id, task_id=task_id, tool_name=tool_name)
+            await ledger.complete(
+                idempotency_key=claim.entry.idempotency_key,
+                owner_id=owner_id,
+                result=result_value,
+            )
+            return ToolExecution(result=raw_result, invoked=True)
+        if claim.kind is LedgerClaimKind.REPLAYED:
+            return ToolExecution(result=claim.entry.result, invoked=False)
+        if claim.kind is LedgerClaimKind.IN_PROGRESS:
+            return ToolExecution(
+                result=_ledger_refusal(tool_name, RefusalCode.LEDGER_IN_PROGRESS), invoked=False
+            )
+        if claim.kind is LedgerClaimKind.FAILED:
+            return ToolExecution(
+                result=_ledger_refusal(tool_name, RefusalCode.LEDGER_FAILED), invoked=False
+            )
+        return ToolExecution(
+            result=_ledger_refusal(tool_name, RefusalCode.LEDGER_UNCERTAIN), invoked=False
         )
 
     def evaluate(self, tool_name: str) -> PolicyEvaluation:
@@ -165,3 +258,21 @@ class ToolGate:
             )
             await self._audit.record_hitl_requested(run_id=run_id, task_id=task_id, request=request)
         return request
+
+
+def _ledger_refusal(tool_name: str, code: RefusalCode) -> dict[str, JsonValue]:
+    messages = {
+        RefusalCode.LEDGER_IN_PROGRESS: (
+            f"Tool {tool_name!r} is already in progress for the same idempotency key; "
+            "do not execute it again while the Lease is active."
+        ),
+        RefusalCode.LEDGER_FAILED: (
+            f"Tool {tool_name!r} previously failed for the same idempotency key and is not "
+            "executed again."
+        ),
+        RefusalCode.LEDGER_UNCERTAIN: (
+            f"Tool {tool_name!r} has an uncertain outcome for the same idempotency key; "
+            "human confirmation is required before any retry."
+        ),
+    }
+    return ToolRefusal(tool_name=tool_name, code=code, message=messages[code]).to_json()

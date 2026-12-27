@@ -62,6 +62,20 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
         )
         if refusal is not None:
             return refusal.to_json()
+        if self.gate.uses_ledger(name):
+            inner_call = super().call_tool
+
+            async def invoke() -> object:
+                return await inner_call(name, tool_args, ctx, tool)
+
+            execution = await self.gate.execute_write(
+                run_id=ctx.deps.run_id,
+                task_id=ctx.deps.task_id,
+                tool_name=name,
+                args=tool_args,
+                invoke=invoke,
+            )
+            return execution.result
         result = await super().call_tool(name, tool_args, ctx, tool)
         await self.gate.record_tool_called(
             run_id=ctx.deps.run_id,
