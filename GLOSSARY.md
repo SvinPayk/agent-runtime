@@ -111,15 +111,19 @@ Approval, пауза и решение которого хранятся в Post
 _Avoid_: in-memory approval, повторное решение, approve без Ledger
 
 **Expired HITL**:
-Терминальный статус HITL-запроса `expired`: TTL (`expires_at`, по умолчанию 24 часа) истёк раньше решения; переход атомарный `pending → expired`, Run в `waiting_hitl` завершается `failed` с кодом `hitl_expired`, пишется audit `hitl.expired`, позднее решение отклоняется `409`.
+Терминальный статус HITL-запроса `expired`: TTL (`expires_at`, по умолчанию 24 часа) истёк раньше решения; переход атомарный `pending → expired`, Run в `waiting_hitl` завершается `failed` с кодом `hitl_expired`, пишется audit `hitl.expired`, позднее решение отклоняется `409`. Действует для всех видов HITL (`approval`, `input`, `verification`).
 _Avoid_: timeout, rejected, cancelled
 
+**Input-required**:
+Остановка Run в `waiting_hitl` в ожидании ответа человека на уточняющий вопрос встроенного runtime-Tool `ask_human(question)` (external deferred tool Pydantic AI): создаётся HITL `kind=input` с payload `{question}`, ответ `{"text": …}` через `POST /hitl/{id}/resolve` или CLI `answer` возобновляет Run из сохранённой беседы, ожидание переживает рестарт, повторный ответ → `409`, TTL общий. См. ADR 0014.
+_Avoid_: авто-ответ, ожидание в памяти
+
 **Post-action verification**:
-Проверка человеком receipt (применённые аргументы и read-back) после `NON_IDEMPOTENT_WRITE`; отдельный вид HITL, не заменяется Approval до вызова.
-_Avoid_: постпроверка, подтверждение результата
+Проверка человеком receipt (Tool, аргументы и результат read-back) после успешного `NON_IDEMPOTENT_WRITE`; отдельный вид HITL `kind=verification`, не заменяется Approval до вызова и не является `Read-after-crash`: Run остаётся `waiting_hitl`, пока `confirmed: true` (API/CLI `confirm`) не возобновит его до `completed`, а `confirmed: false` завершает Run `failed` с причиной (`verification_rejected`); повтор решения → `409`, TTL работает, рестарт не дублирует запрос и не повторяет запись. См. ADR 0014.
+_Avoid_: постпроверка, подтверждение до вызова, автоматическое подтверждение
 
 **HITL**:
-Остановка Run в ожидании человека: Approval вызова, ответ на уточняющий вопрос или проверка после вызова. Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`).
+Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`).
 _Avoid_: пауза, interrupt
 
 **HITL-делегирование**:
@@ -143,5 +147,5 @@ _Avoid_: run key
 _Avoid_: лог, трейс
 
 **Read-after-crash**:
-Recovery-шаг Ledger после падения воркера с истёкшим Lease — до повтора write-вызова: application-порт `WriteVerifier` (реализация `McpWriteVerifier` читает состояние через read-инструмент) возвращает `applied | not_applied | unknown`. `applied` завершает ключ с read-back без повтора, `not_applied` повторяет под тем же ключом с новым `attempt`/Lease, `unknown` переводит ключ в `uncertain` и эскалирует человеку через pending HITL `verification` и паузу Run в `waiting_hitl`; автоматического повтора при `unknown` нет. Это не `Post-action verification` после `NON_IDEMPOTENT_WRITE`.
+Recovery-шаг Ledger после падения воркера с истёкшим Lease — до повтора write-вызова: application-порт `WriteVerifier` (реализация `McpWriteVerifier` читает состояние через read-инструмент) возвращает `applied | not_applied | unknown`. `applied` завершает ключ с read-back без повтора, `not_applied` повторяет под тем же ключом с новым `attempt`/Lease, `unknown` переводит ключ в `uncertain` и эскалирует человеку через pending HITL `verification` и паузу Run в `waiting_hitl`; автоматического повтора при `unknown` нет. Это не `Post-action verification` после `NON_IDEMPOTENT_WRITE` (для неё read-back результат входит в receipt, а решение человека подтверждает или отклоняет уже выполненную запись).
 _Avoid_: reconciliation, слепой повтор

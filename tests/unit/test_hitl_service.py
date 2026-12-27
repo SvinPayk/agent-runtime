@@ -22,10 +22,10 @@ from agent_runtime.application.errors import (
     HitlUnsupportedKindError,
 )
 from agent_runtime.application.hitl_service import HitlService
-from agent_runtime.application.ports import DeferredDecision
+from agent_runtime.application.ports import DeferredCallDecision, DeferredDecision
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlRequestId, HitlStatus
-from agent_runtime.domain.ledger import LedgerKey
+from agent_runtime.domain.ledger import LedgerKey, VerificationOutcome, VerificationResult
 from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
 
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000c1")
@@ -353,4 +353,275 @@ async def test_resolved_approval_decisions_parses_only_resolved_approvals() -> N
         DeferredDecision(tool_call_id="call_2", approved=False, comment="no", decided_by="bob"),
     )
     assert pending.id in hitl_repository.requests
+    assert hitl_repository.requests[pending.id].status is HitlStatus.PENDING
+
+
+async def test_request_input_creates_pending_question_with_24h_ttl_and_is_idempotent() -> None:
+    clock = FakeClock(tick_s=0)
+    repository = InMemoryHitlRepository()
+    service = make_hitl_service(clock, hitl_repository=repository)
+
+    request, created = await service.request_input(
+        run_id=RUN_ID,
+        tool_call_id="call_ask_1",
+        question="Which token?\x00 please",
+    )
+
+    assert created is True
+    assert request.kind is HitlKind.INPUT
+    assert request.status is HitlStatus.PENDING
+    assert request.tool_name == "ask_human"
+    assert request.tool_call_id == "call_ask_1"
+    assert request.payload == {"question": "Which token? please"}
+    assert request.expires_at is not None
+    assert request.expires_at - request.created_at == timedelta(hours=24)
+
+    repeat, created_again = await service.request_input(
+        run_id=RUN_ID,
+        tool_call_id="call_ask_1",
+        question="Another question",
+    )
+    assert created_again is False
+    assert repeat.id == request.id
+    assert len(repository.requests) == 1
+
+
+async def test_resolve_input_decides_once_stores_text_and_audits_without_answer() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_input(
+        run_id=run_id, tool_call_id="call_ask_1", question="Which token?"
+    )
+
+    resolved = await service.resolve_input(
+        request.id, text="  secret-answer\x00 ", decided_by="user"
+    )
+
+    assert resolved.status is HitlStatus.RESOLVED
+    assert resolved.response == {"text": "secret-answer"}
+    assert resolved.decided_by == "user"
+    events = audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.HITL_RESOLVED]
+    event = events[0]
+    assert event.actor == "user"
+    assert event.payload["kind"] == "input"
+    assert event.payload["decision"] == "answered"
+    assert event.payload["tool_call_id"] == "call_ask_1"
+    assert "secret-answer" not in str(event.payload)
+    assert "Which token" not in str(event.payload)
+
+    with pytest.raises(HitlConflictError):
+        await service.resolve_input(request.id, text="again")
+    assert len(audit_repository.events) == 1
+
+
+async def test_resolve_input_rejects_wrong_kind_and_ttl_expiry_fails_run() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    approval, _ = await service.request_approval(
+        run_id=run_id, tool_call_id="call_write", tool_name="create_entities", args=ARGS
+    )
+    with pytest.raises(HitlUnsupportedKindError):
+        await service.resolve_input(approval.id, text="not an answer")
+    assert hitl_repository.requests[approval.id].status is HitlStatus.PENDING
+
+    question, _ = await service.request_input(
+        run_id=run_id, tool_call_id="call_ask_ttl", question="Which token?"
+    )
+    clock.advance(timedelta(hours=24))
+    with pytest.raises(HitlExpiredError):
+        await service.resolve_input(question.id, text="late")
+    assert hitl_repository.requests[question.id].status is HitlStatus.EXPIRED
+    failed = runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "hitl_expired"
+
+
+async def test_request_post_action_verification_stores_receipt_and_is_idempotent() -> None:
+    clock = FakeClock(tick_s=0)
+    repository = InMemoryHitlRepository()
+    service = make_hitl_service(clock, hitl_repository=repository)
+    read_back = VerificationResult(
+        outcome=VerificationOutcome.APPLIED,
+        result={"entities": [{"name": "Dune"}]},
+    )
+
+    request, created = await service.request_post_action_verification(
+        run_id=RUN_ID,
+        tool_call_id="call_write_1",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=read_back,
+    )
+
+    assert created is True
+    assert request.kind is HitlKind.VERIFICATION
+    assert request.status is HitlStatus.PENDING
+    assert request.tool_name == "create_entities"
+    assert request.tool_call_id == "call_write_1"
+    assert request.payload == {
+        "tool": "create_entities",
+        "args": {"entity": "Dune", "note": "secret-notecontent"},
+        "read_back": {"outcome": "applied", "result": {"entities": [{"name": "Dune"}]}},
+        "reason": "post_action_verification",
+        "idempotency_key": str(KEY),
+    }
+    assert request.expires_at is not None
+    assert request.expires_at - request.created_at == timedelta(hours=24)
+
+    repeat, created_again = await service.request_post_action_verification(
+        run_id=RUN_ID,
+        tool_call_id="call_write_1",
+        tool_name="create_entities",
+        args={"other": "args"},
+        idempotency_key=KEY,
+        read_back=VerificationResult(outcome=VerificationOutcome.UNKNOWN),
+    )
+    assert created_again is False
+    assert repeat.id == request.id
+    assert len(repository.requests) == 1
+
+
+async def test_resolve_verification_confirmed_false_fails_waiting_run_with_reason() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write_1",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=VerificationResult(outcome=VerificationOutcome.APPLIED, result={"ok": True}),
+    )
+
+    resolved = await service.resolve_verification(
+        request.id, confirmed=False, comment="  wrong entity\x00 ", decided_by="user"
+    )
+
+    assert resolved.status is HitlStatus.RESOLVED
+    assert resolved.response == {"confirmed": False, "comment": "wrong entity"}
+    failed = runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "verification_rejected"
+    assert "wrong entity" in failed.error.message
+    assert failed.finished_at is not None
+    events = audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.HITL_RESOLVED]
+    assert events[0].payload["kind"] == "verification"
+    assert events[0].payload["decision"] == "rejected"
+    assert "wrong entity" not in str(events[0].payload)
+
+    with pytest.raises(HitlConflictError):
+        await service.resolve_verification(request.id, confirmed=True, comment=None)
+    assert len(audit_repository.events) == 1
+
+
+async def test_resolve_verification_confirmed_true_keeps_waiting_run_for_resume() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    request, _ = await service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write_1",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=VerificationResult(outcome=VerificationOutcome.APPLIED, result={"ok": True}),
+    )
+
+    resolved = await service.resolve_verification(
+        request.id, confirmed=True, comment="looks good", decided_by="user"
+    )
+
+    assert resolved.status is HitlStatus.RESOLVED
+    assert resolved.response == {"confirmed": True, "comment": "looks good"}
+    assert runs.runs_by_id[run_id].status is RunStatus.WAITING_HITL
+    events = audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.HITL_RESOLVED]
+    assert events[0].payload["decision"] == "confirmed"
+    assert "looks good" not in str(events[0].payload)
+
+
+async def test_resolve_verification_wrong_kind_and_ttl_expiry_fail_run() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    approval, _ = await service.request_approval(
+        run_id=run_id, tool_call_id="call_write", tool_name="create_entities", args=ARGS
+    )
+    with pytest.raises(HitlUnsupportedKindError):
+        await service.resolve_verification(approval.id, confirmed=True, comment=None)
+    assert hitl_repository.requests[approval.id].status is HitlStatus.PENDING
+
+    verification, _ = await service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write_ttl",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=VerificationResult(outcome=VerificationOutcome.APPLIED),
+    )
+    clock.advance(timedelta(hours=24))
+    with pytest.raises(HitlExpiredError):
+        await service.resolve_verification(verification.id, confirmed=True, comment=None)
+    assert hitl_repository.requests[verification.id].status is HitlStatus.EXPIRED
+    failed = runs.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "hitl_expired"
+
+
+async def test_resolved_call_decisions_parses_input_answers_and_confirmed_verifications() -> None:
+    clock = FakeClock(tick_s=0)
+    hitl_repository = InMemoryHitlRepository()
+    runs, run_id = await _waiting_run(clock, hitl_repository)
+    audit_repository = InMemoryAuditRepository()
+    service = _service(clock, hitl_repository, runs, audit_repository)
+    question, _ = await service.request_input(
+        run_id=run_id, tool_call_id="call_ask", question="Which token?"
+    )
+    verification, _ = await service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write",
+        tool_name="create_entities",
+        args=ARGS,
+        idempotency_key=KEY,
+        read_back=VerificationResult(
+            outcome=VerificationOutcome.APPLIED, result={"entities": [{"name": "Dune"}]}
+        ),
+    )
+    pending, _ = await service.request_input(
+        run_id=run_id, tool_call_id="call_pending", question="Still waiting?"
+    )
+    await service.resolve_input(question.id, text="Dune", decided_by="alice")
+    await service.resolve_verification(
+        verification.id, confirmed=True, comment="ok", decided_by="bob"
+    )
+
+    decisions = await service.resolved_call_decisions(run_id)
+
+    assert decisions == (
+        DeferredCallDecision(tool_call_id="call_ask", result="Dune", decided_by="alice"),
+        DeferredCallDecision(
+            tool_call_id="call_write",
+            result={"entities": [{"name": "Dune"}]},
+            decided_by="bob",
+        ),
+    )
     assert hitl_repository.requests[pending.id].status is HitlStatus.PENDING

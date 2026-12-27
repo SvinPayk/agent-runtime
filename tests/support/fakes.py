@@ -163,7 +163,8 @@ class InMemoryRunRepository:
             if any(request.status is HitlStatus.EXPIRED for request in requests):
                 continue
             if not any(
-                request.kind is HitlKind.APPROVAL and request.status is HitlStatus.RESOLVED
+                request.status is HitlStatus.RESOLVED
+                and (request.kind is not HitlKind.VERIFICATION or _verification_confirmed(request))
                 for request in requests
             ):
                 continue
@@ -306,6 +307,11 @@ class InMemoryRunRepository:
         if current.status is not RunStatus.RUNNING:
             raise RunStateConflictError(f"run {run_id} is not running ({current.status})")
         return current
+
+
+def _verification_confirmed(request: HitlRequest) -> bool:
+    response = request.response
+    return isinstance(response, dict) and response.get("confirmed") is True
 
 
 class InMemoryAuditRepository:

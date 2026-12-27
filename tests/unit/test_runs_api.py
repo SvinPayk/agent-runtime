@@ -35,7 +35,11 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.ledger import LedgerKey
+from agent_runtime.domain.ledger import (
+    LedgerKey,
+    VerificationOutcome,
+    VerificationResult,
+)
 from agent_runtime.domain.runs import (
     InvalidParentRunError,
     JsonValue,
@@ -802,6 +806,9 @@ async def test_resolve_hitl_returns_404_422_and_rejects_unsupported_kind() -> No
             f"/hitl/{hitl_id}/resolve", json={"approved": True, "confirmed": True}
         )
         unsupported = await client.post(f"/hitl/{verification.id}/resolve", json={"approved": True})
+        text_with_comment = await client.post(
+            f"/hitl/{verification.id}/resolve", json={"text": "answer", "comment": "extra"}
+        )
 
     assert unknown.status_code == 404
     assert malformed.status_code == 422
@@ -809,4 +816,91 @@ async def test_resolve_hitl_returns_404_422_and_rejects_unsupported_kind() -> No
     assert wrong_type.status_code == 422
     assert extra_field.status_code == 422
     assert unsupported.status_code == 422
+    assert text_with_comment.status_code == 422
     assert harness.hitl_repository.requests[hitl_id].status.value == "pending"
+
+
+async def test_resolve_hitl_answers_input_request_once_and_returns_text() -> None:
+    harness = ApiHarness()
+    run_id, _approval_id = await _waiting_approval(harness, key="input-key")
+    question, _created = await harness.hitl_service.request_input(
+        run_id=run_id, tool_call_id="call_ask_1", question="Which token?"
+    )
+
+    async with harness.client() as client:
+        wrong = await client.post(f"/hitl/{question.id}/resolve", json={"approved": True})
+        response = await client.post(f"/hitl/{question.id}/resolve", json={"text": "  Dune  "})
+        repeat = await client.post(f"/hitl/{question.id}/resolve", json={"text": "again"})
+        pending_queue = await client.get("/hitl", params={"status": "pending"})
+
+    assert wrong.status_code == 422
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "input"
+    assert body["status"] == "resolved"
+    assert body["response"] == {"text": "Dune"}
+    assert body["decided_by"] == "user"
+    assert repeat.status_code == 409
+    assert all(item["id"] != question.id for item in pending_queue.json())
+    event = harness.audit_repository.events[-1]
+    assert event.event_type == AuditEventType.HITL_RESOLVED
+    assert event.payload["kind"] == "input"
+    assert event.payload["decision"] == "answered"
+
+
+async def test_resolve_hitl_confirms_or_rejects_verification_once() -> None:
+    harness = ApiHarness()
+    run_id, _approval_id = await _waiting_approval(harness, key="verification-key")
+    first, _ = await harness.hitl_service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write_verify_1",
+        tool_name="create_entities",
+        args={"entities": [{"name": "Dune"}]},
+        idempotency_key=LedgerKey("b" * 64),
+        read_back=VerificationResult(
+            outcome=VerificationOutcome.APPLIED, result={"entities": [{"name": "Dune"}]}
+        ),
+    )
+    second, _ = await harness.hitl_service.request_post_action_verification(
+        run_id=run_id,
+        tool_call_id="call_write_verify_2",
+        tool_name="add_observations",
+        args={"observations": []},
+        idempotency_key=LedgerKey("c" * 64),
+        read_back=VerificationResult(outcome=VerificationOutcome.UNKNOWN),
+    )
+
+    async with harness.client() as client:
+        wrong_kind = await client.post(f"/hitl/{first.id}/resolve", json={"approved": True})
+        confirmed = await client.post(
+            f"/hitl/{first.id}/resolve", json={"confirmed": True, "comment": "ok"}
+        )
+        repeat = await client.post(f"/hitl/{first.id}/resolve", json={"confirmed": False})
+        rejected = await client.post(
+            f"/hitl/{second.id}/resolve",
+            json={"confirmed": False, "comment": "wrong graph"},
+        )
+        run_response = await client.get(f"/runs/{run_id}")
+
+    assert wrong_kind.status_code == 422
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["kind"] == "verification"
+    assert confirmed.json()["response"] == {"confirmed": True, "comment": "ok"}
+    assert repeat.status_code == 409
+    assert rejected.status_code == 200, rejected.text
+    rejected_body = rejected.json()
+    assert rejected_body["response"] == {"confirmed": False, "comment": "wrong graph"}
+    run = run_response.json()
+    assert run["status"] == "failed"
+    assert run["error"]["code"] == "verification_rejected"
+    assert "wrong graph" in run["error"]["message"]
+    decisions_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type == AuditEventType.HITL_RESOLVED
+    ]
+    assert [event.payload["decision"] for event in decisions_events] == [
+        "confirmed",
+        "rejected",
+    ]
+    assert all("wrong graph" not in str(event.payload) for event in decisions_events)

@@ -17,7 +17,7 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_from_json,
     profile_snapshot_to_json,
 )
-from agent_runtime.domain.hitl import HitlKind, HitlStatus
+from agent_runtime.domain.hitl import HitlStatus
 from agent_runtime.domain.json import sanitize_json_value, to_json_object
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -280,12 +280,11 @@ class PostgresRunRepository:
         return None if row is None else _row_to_run(row)
 
     async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
-        """Atomically claim the oldest Run whose pending approvals are all decided."""
-        has_resolved_approval = (
+        """Atomically claim the oldest Run whose pending human decisions are all resolved."""
+        has_resolved_decision = (
             select(hitl_requests_table.c.id)
             .where(
                 hitl_requests_table.c.run_id == runs_table.c.id,
-                hitl_requests_table.c.kind == HitlKind.APPROVAL.value,
                 hitl_requests_table.c.status == HitlStatus.RESOLVED.value,
             )
             .correlate(runs_table)
@@ -307,7 +306,7 @@ class PostgresRunRepository:
             .where(
                 runs_table.c.status == RunStatus.WAITING_HITL.value,
                 runs_table.c.agent_id == str(agent_id),
-                has_resolved_approval,
+                has_resolved_decision,
                 ~has_blocking_hitl,
             )
             .order_by(runs_table.c.updated_at, runs_table.c.id)

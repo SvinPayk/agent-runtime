@@ -50,14 +50,22 @@ class HitlExpiredError(HitlConflictError):
 
 
 class HitlUnsupportedKindError(ValueError):
-    """Raised when a HITL request kind cannot be resolved through the approval contract."""
+    """Raised when a HITL request kind cannot be resolved through the requested decision."""
 
     def __init__(self, hitl_id: HitlRequestId, kind: HitlKind) -> None:
         super().__init__(
-            f"HITL request {hitl_id} of kind {kind.value!r} cannot be resolved as approval"
+            f"HITL request {hitl_id} of kind {kind.value!r} cannot be resolved with this decision"
         )
         self.hitl_id = hitl_id
         self.kind = kind
+
+
+class HitlInvalidResolutionError(ValueError):
+    """Raised when a resolution body does not match the HITL request kind or constraints."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 class ConfirmedToolFailure(RuntimeError):

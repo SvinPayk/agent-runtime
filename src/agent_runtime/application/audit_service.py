@@ -153,10 +153,10 @@ class AuditService:
         run_id: RunId,
         task_id: str | None,
         request: HitlRequest,
-        approved: bool,
+        decision: str,
         decided_by: str | None,
     ) -> AuditEvent:
-        """Record that a human approved or rejected a pending HITL request."""
+        """Record that a human resolved a pending HITL request without its content."""
         return await self.record_event(
             event_type=AuditEventType.HITL_RESOLVED,
             actor=ACTOR_USER,
@@ -167,7 +167,7 @@ class AuditService:
             payload={
                 "kind": request.kind.value,
                 "status": HitlStatus.RESOLVED.value,
-                "decision": "approved" if approved else "rejected",
+                "decision": decision,
                 "tool_name": request.tool_name,
                 "tool_call_id": request.tool_call_id,
                 "decided_by": decided_by,

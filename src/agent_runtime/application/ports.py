@@ -191,6 +191,15 @@ class DeferredApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class DeferredCall:
+    """One external/question Tool call deferred by Pydantic AI for a human or runtime answer."""
+
+    tool_call_id: str
+    tool_name: str
+    args: JsonValue
+
+
+@dataclass(frozen=True, slots=True)
 class DeferredDecision:
     """One recorded human decision for a deferred approval Tool call."""
 
@@ -201,22 +210,33 @@ class DeferredDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class DeferredCallDecision:
+    """One recorded human answer for a deferred external/question Tool call."""
+
+    tool_call_id: str
+    result: JsonValue
+    decided_by: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AgentResume:
-    """Persisted conversation state and approval decisions needed to resume a paused Run."""
+    """Persisted conversation state and human decisions needed to resume a paused Run."""
 
     conversation: JsonValue | None
     message_history: JsonValue
     decisions: tuple[DeferredDecision, ...] = ()
+    call_decisions: tuple[DeferredCallDecision, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class AgentPausedOutcome:
-    """Paused result of the agent run awaiting human Approval decisions."""
+    """Paused result of the agent run awaiting human Approval or deferred Tool answers."""
 
     approvals: tuple[DeferredApproval, ...]
     message_history: JsonValue
     conversation: JsonValue
     usage: RunUsage
+    calls: tuple[DeferredCall, ...] = ()
 
 
 type AgentResult = AgentOutcome | AgentPausedOutcome

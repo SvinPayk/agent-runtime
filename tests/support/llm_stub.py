@@ -212,6 +212,7 @@ def tool_messages_text(body: JsonObject) -> list[str]:
 
 
 _S4_WRITE_PATTERN = re.compile(r"S4_WRITE(?::(?P<token>[A-Za-z0-9_-]+))?")
+_S4_ASK_PATTERN = re.compile(r"S4_ASK(?::(?P<token>[A-Za-z0-9_-]+))?")
 
 
 def _s4_write_request(body: JsonObject) -> str | None:
@@ -227,6 +228,48 @@ def _s4_write_request(body: JsonObject) -> str | None:
         match = _S4_WRITE_PATTERN.search(_message_text(message))
         if match is not None:
             return match.group("token") or "default"
+    return None
+
+
+def _s4_ask_request(body: JsonObject) -> str | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for item in cast(list[object], messages):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "user":
+            continue
+        match = _S4_ASK_PATTERN.search(_message_text(message))
+        if match is not None:
+            return match.group("token") or "default"
+    return None
+
+
+def _last_tool_text(body: JsonObject) -> str | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for item in reversed(cast(list[object], messages)):
+        if not isinstance(item, dict):
+            continue
+        message = cast(JsonObject, item)
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, dict):
+            return json.dumps(cast(JsonObject, content), ensure_ascii=False)
+        text = _message_text(message)
+        if not text:
+            continue
+        try:
+            parsed: object = json.loads(text)
+        except json.JSONDecodeError:
+            return text
+        if isinstance(parsed, str):
+            return parsed
+        return text
     return None
 
 
@@ -353,6 +396,34 @@ def _completion_text(text: str, model: str) -> JsonObject:
     }
 
 
+def _s4_ask_completion(body: JsonObject, token: str, model: str) -> JsonObject:
+    """Script an input-required scenario: ask_human, then finish with the human answer."""
+    if _assistant_turns(body) == 0:
+        return _completion_with_tool_calls(
+            [
+                (
+                    "call_s4_ask",
+                    "ask_human",
+                    {"question": f"Which value should be recorded for {token}?"},
+                )
+            ],
+            model,
+        )
+    answer = _last_tool_text(body) or ""
+    report: JsonObject = {
+        "summary": f"Human answered {token}: {answer}",
+        "entities": [token],
+        "observations": [f"Human answer for {token}: {answer}"],
+        "sources": [
+            {
+                "file": "/data/books.md",
+                "quote": "Dune by Frank Herbert is a landmark of science fiction.",
+            }
+        ],
+    }
+    return _completion_with_tool_calls([("call_s4_ask_final", "final_result", report)], model)
+
+
 def _s4_write_completion(body: JsonObject, token: str, model: str) -> JsonObject:
     """Script the S4 approval/rejection scenario for one entity token."""
     entity_name = f"S4Entity-{token}"
@@ -443,6 +514,9 @@ def scripted_completion(body: JsonObject) -> JsonObject:
                 [("call_final", "final_result", INVALID_FINAL_ARGS)], model
             )
         return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
+    s4_ask_token = _s4_ask_request(body)
+    if s4_ask_token is not None:
+        return _s4_ask_completion(body, s4_ask_token, model)
     s4_token = _s4_write_request(body)
     if s4_token is not None:
         return _s4_write_completion(body, s4_token, model)

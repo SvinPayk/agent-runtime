@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from agent_runtime.domain.audit import AuditEvent
 from agent_runtime.domain.hitl import HitlKind, HitlRequest, HitlStatus
@@ -146,12 +146,27 @@ class AuditEventResponse(BaseModel):
 
 
 class ResolveHitlRequest(BaseModel):
-    """Request body for POST /hitl/{id}/resolve with an approval decision."""
+    """Request body for POST /hitl/{id}/resolve with one kind-specific resolution."""
 
     model_config = ConfigDict(extra="forbid")
 
-    approved: StrictBool
+    approved: StrictBool | None = None
+    confirmed: StrictBool | None = None
+    text: str | None = Field(default=None, min_length=1)
     comment: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_decision_shape(self) -> "ResolveHitlRequest":
+        provided = (
+            int(self.approved is not None)
+            + int(self.confirmed is not None)
+            + int(self.text is not None)
+        )
+        if provided != 1:
+            raise ValueError("provide exactly one of 'approved', 'text' or 'confirmed'")
+        if self.text is not None and self.comment is not None:
+            raise ValueError("'comment' is not allowed together with 'text'")
+        return self
 
 
 class HitlRequestResponse(BaseModel):

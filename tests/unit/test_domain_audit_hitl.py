@@ -15,8 +15,12 @@ from agent_runtime.domain.hitl import (
     approval_resolution_verdict,
     approval_response,
     can_transition_hitl,
+    input_resolution_verdict,
+    input_response,
     is_hitl_expired,
     require_hitl_transition,
+    verification_resolution_verdict,
+    verification_response,
 )
 from agent_runtime.domain.json import sanitize_json_value, strip_nul, to_json_value
 from agent_runtime.domain.runs import RunId
@@ -155,5 +159,43 @@ def test_approval_response_and_strip_nul_clean_operator_comment() -> None:
     }
     assert approval_response(approved=False, comment=None) == {
         "approved": False,
+        "comment": None,
+    }
+
+
+def test_input_and_verification_resolution_verdicts_and_responses() -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    expires = now + timedelta(hours=1)
+
+    assert (
+        input_resolution_verdict(_request(kind=HitlKind.INPUT, expires_at=expires), now=now)
+        is ApprovalResolutionVerdict.ALLOWED
+    )
+    assert (
+        input_resolution_verdict(_request(expires_at=expires), now=now)
+        is ApprovalResolutionVerdict.UNSUPPORTED_KIND
+    )
+    assert (
+        verification_resolution_verdict(
+            _request(kind=HitlKind.VERIFICATION, expires_at=expires), now=now
+        )
+        is ApprovalResolutionVerdict.ALLOWED
+    )
+    assert (
+        verification_resolution_verdict(_request(expires_at=expires), now=now)
+        is ApprovalResolutionVerdict.UNSUPPORTED_KIND
+    )
+    assert (
+        approval_resolution_verdict(_request(kind=HitlKind.INPUT, expires_at=expires), now=now)
+        is ApprovalResolutionVerdict.UNSUPPORTED_KIND
+    )
+
+    assert input_response(text="  hello\x00 world  ") == {"text": "hello world"}
+    assert verification_response(confirmed=True, comment="  checked\x00 ok  ") == {
+        "confirmed": True,
+        "comment": "checked ok",
+    }
+    assert verification_response(confirmed=False, comment=" \x00 ") == {
+        "confirmed": False,
         "comment": None,
     }

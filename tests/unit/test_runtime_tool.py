@@ -35,14 +35,17 @@ from agent_runtime.application.ports import (
     AgentOutcome,
     AgentPausedOutcome,
     AgentResult,
+    AgentResume,
     AgentTask,
+    DeferredCall,
+    DeferredCallDecision,
 )
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.a2a import A2ATaskState, derive_delegation_key
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.hitl import HitlStatus
+from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     RunBudget,
@@ -135,6 +138,13 @@ class CoordinatorHarness:
                     runtime=True,
                 ),
                 ToolSpec(
+                    name="ask_human",
+                    server_id="runtime",
+                    risk_tier=RiskTier.READ_ONLY,
+                    policy=PolicyDecision.ALLOW,
+                    runtime=True,
+                ),
+                ToolSpec(
                     name="read_text_file",
                     server_id="filesystem",
                     risk_tier=RiskTier.READ_ONLY,
@@ -200,6 +210,23 @@ class CoordinatorHarness:
         result = await self.run_result()
         assert isinstance(result, AgentOutcome)
         return result
+
+    def task(self) -> AgentTask:
+        return AgentTask(
+            run_id=RUN_ID,
+            idempotency_key=TASK_ID,
+            input="Ask the human",
+            budget=RunBudget(),
+            agent_id=AgentId("coordinator"),
+            instructions="COORDINATOR_INSTRUCTIONS_MARKER",
+            output_schema=MINIMAL_OUTPUT_SCHEMA,
+            model=ModelConfig(name="deepseek-flash"),
+            tool_selection=self.selection,
+            required_servers=(),
+        )
+
+    async def resume_result(self, resume: AgentResume) -> AgentResult:
+        return await self.runner.resume(self.task(), resume)
 
 
 def _waiting_child_harness() -> tuple[CoordinatorHarness, ScriptedModel]:
@@ -482,6 +509,77 @@ async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_reque
     assert [event.event_type for event in events] == [AuditEventType.TOOL_CALLED]
     assert events[0].payload["error_code"] == "child_waiting_hitl"
     assert events[0].payload["child_status"] == "waiting_hitl"
+
+
+async def test_ask_human_pauses_into_input_hitl_and_resumes_with_answer() -> None:
+    script = ScriptedModel(
+        [[("call_ask", "ask_human", {"question": "Which token should be saved?"})]]
+    )
+    harness = CoordinatorHarness(script, selected_tools=("ask_human",))
+
+    paused = await harness.run_result()
+
+    assert isinstance(paused, AgentPausedOutcome)
+    assert paused.approvals == ()
+    assert paused.calls == (
+        DeferredCall(
+            tool_call_id="call_ask",
+            tool_name="ask_human",
+            args={"question": "Which token should be saved?"},
+        ),
+    )
+    assert script.seen_tools == [{"ask_human"}]
+    pending = await harness.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    request = pending[0]
+    assert request.kind is HitlKind.INPUT
+    assert request.tool_name == "ask_human"
+    assert request.tool_call_id == "call_ask"
+    assert request.payload == {"question": "Which token should be saved?"}
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.HITL_REQUESTED
+    ]
+
+    await harness.hitl.resolve_input(request.id, text="Dune", decided_by="user")
+    decisions = await harness.hitl.resolved_call_decisions(RUN_ID)
+    assert decisions == (
+        DeferredCallDecision(tool_call_id="call_ask", result="Dune", decided_by="user"),
+    )
+    resumed = await harness.resume_result(
+        AgentResume(
+            conversation=paused.conversation,
+            message_history=paused.message_history,
+            call_decisions=decisions,
+        )
+    )
+
+    assert isinstance(resumed, AgentOutcome)
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, resumed.output)
+    assert len(script.seen_tools) == 2
+    tool_return = script.tool_returns[-1][0]
+    assert tool_return.tool_name == "ask_human"
+    assert tool_return.content == "Dune"
+    assert tool_return.answered_by == "user"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.HITL_REQUESTED,
+        AuditEventType.HITL_RESOLVED,
+    ]
+
+
+async def test_unselected_ask_human_is_hidden_and_refused_without_hitl() -> None:
+    script = ScriptedModel(
+        [[("call_ask", "ask_human", {"question": "Which token should be saved?"})]]
+    )
+    harness = CoordinatorHarness(script, selected_tools=())
+
+    result = await harness.run()
+
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, result.output)
+    assert script.seen_tools == [set(), set()]
+    assert await harness.hitl.list_by_status(HitlStatus.PENDING) == []
+    refusal = script.tool_returns[1][0].content
+    assert isinstance(refusal, dict)
+    assert cast(dict[str, object], refusal)["code"] == "tool_unavailable"
 
 
 async def test_child_failed_delegation_still_returns_error_result_and_parent_completes() -> None:
