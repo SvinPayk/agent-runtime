@@ -1,6 +1,8 @@
 """MCP read-back verifier used by ToolGate for read-after-crash Lease takeover recovery."""
 
+import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from typing import Protocol, cast
 
@@ -13,6 +15,10 @@ from agent_runtime.domain.ledger import (
     VerificationResult,
     classify_presence,
 )
+from agent_runtime.domain.runs import RunId
+
+DEFAULT_MCP_READ_TIMEOUT_S = 10.0
+logger = logging.getLogger(__name__)
 
 
 class McpReadCaller(Protocol):
@@ -28,12 +34,21 @@ class McpReadCaller(Protocol):
 class PydanticAIMcpReadCaller:
     """Calls a configured MCP Server read Tool through a short-lived Pydantic AI toolset."""
 
-    def __init__(self, mcp_servers: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        mcp_servers: Mapping[str, str],
+        *,
+        timeout_s: float = DEFAULT_MCP_READ_TIMEOUT_S,
+    ) -> None:
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
         self._mcp_servers = dict(mcp_servers)
+        self._timeout_s = timeout_s
 
     async def call_tool(
         self, *, server_id: str, tool_name: str, args: Mapping[str, object]
     ) -> object:
+        """Call one MCP read Tool on the named server within a bounded timeout."""
         url = self._mcp_servers.get(server_id, "").strip()
         if not url:
             raise LookupError(f"MCP server {server_id!r} has no configured endpoint")
@@ -43,8 +58,9 @@ class PydanticAIMcpReadCaller:
             include_instructions=False,
             tool_error_behavior="error",
         )
-        async with toolset:
-            result = await toolset.direct_call_tool(tool_name, dict(args))
+        async with asyncio.timeout(self._timeout_s):
+            async with toolset:
+                result = await toolset.direct_call_tool(tool_name, dict(args))
         if isinstance(result, ToolReturn):
             return result.return_value
         return result
@@ -59,6 +75,7 @@ class McpWriteVerifier:
     async def verify(
         self,
         *,
+        run_id: RunId,
         tool_name: str,
         verifier: str | None,
         args: Mapping[str, object],
@@ -95,7 +112,16 @@ class McpWriteVerifier:
                 server_id=server_id, tool_name=read_tool, args=dict(args)
             )
             return _classify_found(response)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "MCP write verification failed; treating read-after-crash outcome as unknown",
+                extra={
+                    "run_id": run_id,
+                    "tool_name": tool_name,
+                    "verifier": verifier,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return _unknown()
 
 

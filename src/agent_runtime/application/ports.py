@@ -243,6 +243,7 @@ class WriteVerifier(Protocol):
     async def verify(
         self,
         *,
+        run_id: RunId,
         tool_name: str,
         verifier: str | None,
         args: Mapping[str, object],

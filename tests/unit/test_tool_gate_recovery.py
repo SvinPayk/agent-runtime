@@ -1,7 +1,9 @@
 """ToolGate read-after-crash recovery, uncertain escalation and audit transitions."""
 
+import asyncio
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import timedelta
 from typing import cast
 
@@ -15,19 +17,23 @@ from tests.support.fakes import (
 )
 
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import LedgerUncertainError
+from agent_runtime.application.errors import LedgerLeaseConflictError, LedgerUncertainError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import DEFAULT_LEASE_TTL, LedgerService
+from agent_runtime.application.ports import Clock, WriteVerifier
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.audit import AuditEventType
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.ledger import (
     LeaseOwnerId,
+    LedgerDraft,
     LedgerKey,
     LedgerStatus,
     VerificationOutcome,
     VerificationResult,
+    compute_args_hash,
+    compute_idempotency_key,
 )
 from agent_runtime.domain.runs import RunId
 from agent_runtime.domain.tools import (
@@ -37,6 +43,7 @@ from agent_runtime.domain.tools import (
     ToolRegistry,
     ToolSpec,
 )
+from agent_runtime.infrastructure.system import SystemClock
 
 RUN_A = RunId("00000000-0000-4000-8000-0000000000a1")
 RUN_B = RunId("00000000-0000-4000-8000-0000000000b2")
@@ -70,19 +77,28 @@ class FakeVerifier:
     async def verify(
         self,
         *,
+        run_id: RunId,
         tool_name: str,
         verifier: str | None,
         args: Mapping[str, object],
     ) -> VerificationResult:
-        self.calls.append({"tool_name": tool_name, "verifier": verifier, "args": dict(args)})
+        self.calls.append(
+            {"run_id": run_id, "tool_name": tool_name, "verifier": verifier, "args": dict(args)}
+        )
         if self.error is not None:
             raise self.error
         return self.result
 
 
 class RecoveryHarness:
-    def __init__(self, *, verifier: FakeVerifier | None = None) -> None:
-        self.clock = FakeClock(tick_s=0)
+    def __init__(
+        self,
+        *,
+        verifier: WriteVerifier | None = None,
+        clock: Clock | None = None,
+        lease_ttl: timedelta = DEFAULT_LEASE_TTL,
+    ) -> None:
+        self.clock: Clock = clock if clock is not None else FakeClock(tick_s=0)
         ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
         self.hitl_repository = InMemoryHitlRepository()
@@ -94,9 +110,9 @@ class RecoveryHarness:
             audit=self.audit,
             clock=self.clock,
             ids=ids,
-            lease_ttl=DEFAULT_LEASE_TTL,
+            lease_ttl=lease_ttl,
         )
-        self.verifier = verifier if verifier is not None else FakeVerifier()
+        self.verifier: WriteVerifier = verifier if verifier is not None else FakeVerifier()
         self.policy = PolicyEngine(
             ToolRegistry(
                 [
@@ -131,9 +147,31 @@ class RecoveryHarness:
         claim = await self.ledger.claim(
             run_id=run_id, task_id=TASK_ID, tool_name=tool_name, args=ARGS
         )
-        self.clock.advance(DEFAULT_LEASE_TTL + timedelta(seconds=1))
+        if isinstance(self.clock, FakeClock):
+            self.clock.advance(DEFAULT_LEASE_TTL + timedelta(seconds=1))
         assert claim.owner_id is not None
         return claim.entry.idempotency_key, claim.owner_id
+
+    async def seed_expired_claim_direct(
+        self, *, tool_name: str = TOOL_NAME, run_id: RunId = RUN_A
+    ) -> tuple[LedgerKey, LeaseOwnerId]:
+        key = compute_idempotency_key(task_id=TASK_ID, tool_name=tool_name, args=ARGS)
+        owner_id = LeaseOwnerId("00000000-0000-4000-8000-000000000099")
+        now = self.clock.now()
+        inserted = await self.ledger_repository.insert_claim(
+            LedgerDraft(
+                idempotency_key=key,
+                run_id=run_id,
+                task_id=TASK_ID,
+                tool_name=tool_name,
+                args_hash=compute_args_hash(ARGS),
+                owner_id=owner_id,
+                lease_expires_at=now - timedelta(seconds=1),
+                claimed_at=now - timedelta(seconds=2),
+            )
+        )
+        assert inserted is not None
+        return key, owner_id
 
 
 async def test_recovery_applied_completes_with_read_back_and_never_invokes_mcp() -> None:
@@ -164,7 +202,12 @@ async def test_recovery_applied_completes_with_read_back_and_never_invokes_mcp()
     assert invocations == 0
     assert side_effects == 1
     assert verifier.calls == [
-        {"tool_name": TOOL_NAME, "verifier": "memory.open_nodes", "args": ARGS}
+        {
+            "run_id": RUN_B,
+            "tool_name": TOOL_NAME,
+            "verifier": "memory.open_nodes",
+            "args": ARGS,
+        }
     ]
     row = h.ledger_repository.entries[key]  # type: ignore[index]
     assert row.status is LedgerStatus.COMPLETED
@@ -386,7 +429,7 @@ async def test_request_verification_is_idempotent_and_audited_once() -> None:
         args=ARGS,
         reason="ambiguous",
         error_code="verification_unknown",
-        idempotency_key="key-1",
+        idempotency_key=LedgerKey("key-1"),
         tool_call_id="call_1",
     )
     second = await h.gate.request_verification(
@@ -396,7 +439,7 @@ async def test_request_verification_is_idempotent_and_audited_once() -> None:
         args=ARGS,
         reason="ambiguous",
         error_code="verification_unknown",
-        idempotency_key="key-1",
+        idempotency_key=LedgerKey("key-1"),
         tool_call_id="call_1",
     )
 
@@ -409,3 +452,109 @@ async def test_request_verification_is_idempotent_and_audited_once() -> None:
     assert events[0].hitl_request_id == first.id
     assert events[0].payload["kind"] == "verification"
     assert "secret-note" not in json.dumps(events[0].payload, ensure_ascii=False)
+
+
+async def test_uncertain_escalation_lease_conflict_propagates_without_hitl() -> None:
+    verifier = FakeVerifier(VerificationResult(outcome=VerificationOutcome.NOT_APPLIED))
+    h = RecoveryHarness(verifier=verifier)
+    key, _first_owner = await h.seed_expired_claim()
+
+    async def invoke_and_lose_lease() -> object:
+        row = h.ledger_repository.entries[key]  # type: ignore[index]
+        h.ledger_repository.entries[key] = replace(row, owner_id=LeaseOwnerId("other-owner"))
+        raise TimeoutError("ambiguous invocation after lease loss")
+
+    with pytest.raises(LedgerLeaseConflictError):
+        await h.gate.execute_write(
+            run_id=RUN_B,
+            task_id=TASK_ID,
+            tool_name=TOOL_NAME,
+            args=ARGS,
+            invoke=invoke_and_lose_lease,
+        )
+
+    assert h.hitl_repository.requests == {}
+    row = h.ledger_repository.entries[key]  # type: ignore[index]
+    assert row.status is LedgerStatus.CLAIMED
+    assert row.owner_id == LeaseOwnerId("other-owner")
+    events = await h.audit.list_for_run(RUN_B)
+    assert [event.event_type for event in events] == [AuditEventType.LEDGER_CLAIMED]
+    assert events[0].payload["attempt"] == 2
+
+
+async def test_heartbeat_keeps_lease_owned_during_slow_recovery_verification() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    verifications = 0
+
+    class SlowVerifier:
+        async def verify(
+            self,
+            *,
+            run_id: RunId,
+            tool_name: str,
+            verifier: str | None,
+            args: Mapping[str, object],
+        ) -> VerificationResult:
+            nonlocal verifications
+            del run_id, tool_name, verifier, args
+            verifications += 1
+            if verifications == 1:
+                started.set()
+                await release.wait()
+                return VerificationResult(outcome=VerificationOutcome.APPLIED, result=READ_BACK)
+            return VerificationResult(outcome=VerificationOutcome.NOT_APPLIED)
+
+    h = RecoveryHarness(
+        verifier=SlowVerifier(),
+        clock=SystemClock(),
+        lease_ttl=timedelta(seconds=0.6),
+    )
+    key, _first_owner = await h.seed_expired_claim_direct()
+    invocations = 0
+
+    async def invoke() -> object:
+        nonlocal invocations
+        invocations += 1
+        return dict(RESULT)
+
+    first_task = asyncio.create_task(
+        h.gate.execute_write(
+            run_id=RUN_B,
+            task_id=TASK_ID,
+            tool_name=TOOL_NAME,
+            args=ARGS,
+            invoke=invoke,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        # Wait longer than the Lease TTL: heartbeat starts before verification, so the Lease stays
+        # owned by RUN_B and a second worker must see an active Lease, not take over.
+        await asyncio.sleep(0.9)
+        second = await asyncio.wait_for(
+            h.gate.execute_write(
+                run_id=RUN_C,
+                task_id=TASK_ID,
+                tool_name=TOOL_NAME,
+                args=ARGS,
+                invoke=invoke,
+            ),
+            timeout=5.0,
+        )
+    finally:
+        release.set()
+    first = await asyncio.wait_for(first_task, timeout=5.0)
+
+    assert second.invoked is False
+    refusal = cast(dict[str, JsonValue], second.result)
+    assert refusal["code"] == "ledger_in_progress"
+    assert first.invoked is False
+    assert first.result == READ_BACK
+    assert invocations == 0
+    assert verifications == 1
+    row = h.ledger_repository.entries[key]  # type: ignore[index]
+    assert row.status is LedgerStatus.COMPLETED
+    assert row.attempt == 2
+    assert row.run_id == RUN_B
+    assert row.result == READ_BACK
