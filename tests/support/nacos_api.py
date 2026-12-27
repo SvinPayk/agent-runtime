@@ -14,6 +14,10 @@ import httpx
 
 from agent_runtime.domain.agent_config import AgentId, PromptVariable
 from tests.support.fixtures import (
+    COORDINATOR_PROMPT_KEY,
+    COORDINATOR_PROMPT_TEMPLATE,
+    COORDINATOR_PROMPT_VARIABLES,
+    COORDINATOR_PROMPT_VERSION,
     DEMO_AGENT_CARDS,
     DEMO_PROFILE_YAMLS,
     DEMO_PROMPT_KEY,
@@ -881,6 +885,13 @@ class NacosConsoleApi:
             MINIMAL_PROMPT_VARIABLES,
             version=MINIMAL_PROMPT_VERSION,
             description="Minimal schema agent prompt",
+        )
+        self._ensure_prompt(
+            COORDINATOR_PROMPT_KEY,
+            COORDINATOR_PROMPT_TEMPLATE,
+            COORDINATOR_PROMPT_VARIABLES,
+            version=COORDINATOR_PROMPT_VERSION,
+            description="Coordinator agent prompt",
         )
         for name, description, body in DEMO_SKILLS:
             self._ensure_skill(
