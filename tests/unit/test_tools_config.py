@@ -5,7 +5,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from agent_runtime.domain.tools import PolicyDecision, PolicyEngine, RiskTier
+from agent_runtime.domain.tools import (
+    PolicyDecision,
+    PolicyEngine,
+    RiskTier,
+    ToolRegistry,
+    ToolSelection,
+    ToolSpec,
+    required_server_ids,
+)
 from agent_runtime.infrastructure.tools_config import ToolsConfig, load_tools_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -25,11 +33,26 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
     config = load_tools_config(REPO_ROOT / "config" / "tools.yaml")
     engine = PolicyEngine(config.to_registry())
 
-    assert [server.id for server in config.servers] == ["filesystem", "memory"]
+    assert [server.id for server in config.servers] == ["filesystem", "memory", "runtime"]
     assert engine.exposed_tool_names("filesystem") == EXPECTED_FILESYSTEM_TOOLS
     assert engine.exposed_tool_names("memory") == EXPECTED_MEMORY_READS | EXPECTED_MEMORY_WRITES
+    assert engine.exposed_tool_names("runtime") == frozenset({"delegate_to_agent", "ask_human"})
 
     registry = config.to_registry()
+    delegate = registry.get("delegate_to_agent")
+    assert delegate is not None
+    assert delegate.server_id == "runtime"
+    assert delegate.runtime is True
+    assert delegate.risk_tier is RiskTier.IDEMPOTENT_WRITE
+    assert delegate.policy is PolicyDecision.ALLOW
+    assert delegate.verifier == "delegate_to_agent"
+    ask_human = registry.get("ask_human")
+    assert ask_human is not None
+    assert ask_human.server_id == "runtime"
+    assert ask_human.runtime is True
+    assert ask_human.risk_tier is RiskTier.READ_ONLY
+    assert ask_human.policy is PolicyDecision.ALLOW
+    assert ask_human.verifier is None
     for name in EXPECTED_FILESYSTEM_TOOLS | EXPECTED_MEMORY_READS:
         spec = registry.get(name)
         assert spec is not None
@@ -43,6 +66,34 @@ def test_repository_registry_declares_filesystem_and_memory_policies() -> None:
         assert spec.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
         assert spec.policy is PolicyDecision.REQUIRE_APPROVAL
         assert spec.verifier is not None
+
+
+def test_runtime_server_ids_follow_explicit_runtime_flag_only() -> None:
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                name="fake_runtime_tool",
+                server_id="runtime",
+                risk_tier=RiskTier.READ_ONLY,
+                policy=PolicyDecision.ALLOW,
+            ),
+            ToolSpec(
+                name="real_runtime_tool",
+                server_id="in-process",
+                risk_tier=RiskTier.READ_ONLY,
+                policy=PolicyDecision.ALLOW,
+                runtime=True,
+            ),
+        ]
+    )
+
+    assert registry.runtime_server_ids == frozenset({"in-process"})
+    assert required_server_ids(registry, ToolSelection(tools=frozenset({"fake_runtime_tool"}))) == (
+        "runtime",
+    )
+    assert (
+        required_server_ids(registry, ToolSelection(tools=frozenset({"real_runtime_tool"}))) == ()
+    )
 
 
 def test_repository_registry_hides_unregistered_filesystem_and_memory_tools() -> None:
@@ -266,6 +317,26 @@ def test_config_rejects_duplicate_tool_names_reserved_names_and_unknown_fields()
                 ]
             }
         )
+
+
+def test_s3_test_registry_keeps_production_policy_and_adds_allowed_stub_write() -> None:
+    config = load_tools_config(REPO_ROOT / "config" / "tools.s3-test.yaml")
+    engine = PolicyEngine(config.to_registry())
+
+    assert [server.id for server in config.servers] == [
+        "filesystem",
+        "memory",
+        "runtime",
+        "ledgerstub",
+    ]
+    stub = engine.evaluate("stub_write")
+    assert stub.decision is PolicyDecision.ALLOW
+    assert stub.risk_tier is RiskTier.NON_IDEMPOTENT_WRITE
+    assert stub.spec is not None
+    assert stub.spec.verifier is not None
+    assert engine.evaluate("create_entities").decision is PolicyDecision.REQUIRE_APPROVAL
+    assert engine.evaluate("add_observations").decision is PolicyDecision.REQUIRE_APPROVAL
+    assert engine.evaluate("delegate_to_agent").decision is PolicyDecision.ALLOW
 
 
 def test_load_tools_config_reports_missing_file(tmp_path: Path) -> None:

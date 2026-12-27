@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import NewType
+from uuid import UUID
 
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
 from agent_runtime.domain.json import JsonValue
@@ -68,6 +69,23 @@ class InvalidRunTransitionError(ValueError):
 
 class InvalidTaskError(ValueError):
     """Raised when a submitted Task violates the input contract."""
+
+
+class InvalidParentRunError(ValueError):
+    """Raised when a parent_run_id is malformed or names no existing Run."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def parse_parent_run_id(value: str) -> RunId:
+    """Validate a parent Run reference UUID and normalize it to canonical form."""
+    try:
+        parsed = UUID(value)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise InvalidParentRunError("parent_run_id must be a valid UUID") from exc
+    return RunId(str(parsed))
 
 
 def can_transition(current: RunStatus, target: RunStatus) -> bool:
@@ -146,6 +164,7 @@ class RunDraft:
     profile_snapshot: ProfileSnapshot
     budget: RunBudget
     created_at: datetime
+    parent_run_id: RunId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,3 +186,4 @@ class Run:
     finished_at: datetime | None
     profile_snapshot: ProfileSnapshot | None = None
     conversation: JsonValue | None = None
+    parent_run_id: RunId | None = None

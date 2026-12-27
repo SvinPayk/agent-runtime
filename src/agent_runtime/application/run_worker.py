@@ -9,15 +9,17 @@ from agent_runtime.application.errors import (
     AgentExecutionError,
     ConfigurationUnavailableError,
 )
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     AgentPausedOutcome,
+    AgentResume,
     AgentRunner,
     AgentTask,
     Clock,
     ConfigurationSource,
     RunRepository,
 )
-from agent_runtime.domain.agent_config import AgentId
+from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
 from agent_runtime.domain.runs import JsonValue, Run, RunError, RunUsage
 from agent_runtime.domain.tools import ToolSelection
 
@@ -43,6 +45,7 @@ class RunWorker:
         config_source: ConfigurationSource,
         *,
         agent_id: AgentId,
+        hitl: HitlService,
         poll_interval_s: float = 0.25,
     ) -> None:
         self._repository = repository
@@ -51,48 +54,68 @@ class RunWorker:
         self._config_source = config_source
         self._agent_id = agent_id
         self._poll_interval_s = poll_interval_s
+        self._hitl = hitl
+        self._recovered = False
+
+    async def recover_interrupted_runs(self) -> None:
+        """Recover Runs left running by a hard crash of this single-replica worker."""
+        await self._repository.recover_interrupted_runs(
+            agent_id=self._agent_id, updated_at=self._clock.now()
+        )
+        self._recovered = True
 
     async def process_next(self) -> bool:
-        """Claim and execute one queued Run of this worker's agent; False when none queued."""
+        """Expire overdue HITL, then claim and execute one queued or resumable Run."""
+        if not self._recovered:
+            await self.recover_interrupted_runs()
+        await self._hitl.expire_overdue()
         run = await self._repository.claim_next_queued(agent_id=self._agent_id)
+        resumed = False
+        if run is None:
+            run = await self._repository.claim_next_resumable(
+                agent_id=self._agent_id, now=self._clock.now()
+            )
+            resumed = run is not None
         if run is None:
             return False
 
         started_at = self._clock.now()
+        usage_started_at = (
+            run.usage.started_at if resumed and run.usage.started_at is not None else started_at
+        )
         try:
-            if run.profile_snapshot is None:
+            snapshot = run.profile_snapshot
+            if snapshot is None:
                 raise AgentExecutionError(
                     "run_snapshot_missing",
                     "Run has no Agent Profile snapshot; it cannot be executed without fallback",
                 )
             if not await self._config_source.check_available():
                 raise ConfigurationUnavailableError()
-            outcome = await self._runner.run(
-                AgentTask(
-                    run_id=run.id,
-                    idempotency_key=run.idempotency_key,
-                    input=run.input,
-                    budget=run.budget,
-                    agent_id=run.agent_id,
-                    instructions=run.profile_snapshot.instructions,
-                    output_schema=run.profile_snapshot.output_schema,
-                    model=run.profile_snapshot.model,
-                    tool_selection=ToolSelection(
-                        servers=frozenset(run.profile_snapshot.mcp_servers),
-                        tools=frozenset(run.profile_snapshot.tools),
+            task = self._task_for(run, snapshot)
+            if resumed:
+                decisions = await self._hitl.resolved_approval_decisions(run.id)
+                call_decisions = await self._hitl.resolved_call_decisions(run.id)
+                outcome = await self._runner.resume(
+                    task,
+                    AgentResume(
+                        conversation=run.conversation,
+                        message_history=run.message_history,
+                        decisions=decisions,
+                        call_decisions=call_decisions,
                     ),
-                    required_servers=run.profile_snapshot.required_servers,
                 )
-            )
+            else:
+                outcome = await self._runner.run(task)
         except asyncio.CancelledError:
-            await self._requeue_after_cancel(run)
+            await self._requeue_after_cancel(run, resumed=resumed)
             raise
         except (AgentExecutionError, ConfigurationUnavailableError) as exc:
             message_history, usage = _execution_error_details(exc)
             await self._fail(
                 run,
                 error=RunError(code=exc.code, message=exc.message),
-                started_at=started_at,
+                started_at=usage_started_at,
                 message_history=message_history,
                 usage=usage,
             )
@@ -105,7 +128,7 @@ class RunWorker:
                     code="internal_error",
                     message=f"Unexpected runtime error: {type(exc).__name__}",
                 ),
-                started_at=started_at,
+                started_at=usage_started_at,
             )
             return True
 
@@ -114,7 +137,7 @@ class RunWorker:
                 run.id,
                 conversation=outcome.conversation,
                 message_history=outcome.message_history,
-                usage=replace(outcome.usage, started_at=started_at),
+                usage=replace(outcome.usage, started_at=usage_started_at),
                 updated_at=self._clock.now(),
             )
             return True
@@ -124,10 +147,27 @@ class RunWorker:
             run.id,
             output=outcome.output,
             message_history=outcome.message_history,
-            usage=replace(outcome.usage, started_at=started_at),
+            usage=replace(outcome.usage, started_at=usage_started_at),
             finished_at=finished_at,
         )
         return True
+
+    def _task_for(self, run: Run, snapshot: ProfileSnapshot) -> AgentTask:
+        return AgentTask(
+            run_id=run.id,
+            idempotency_key=run.idempotency_key,
+            input=run.input,
+            budget=run.budget,
+            agent_id=run.agent_id,
+            instructions=snapshot.instructions,
+            output_schema=snapshot.output_schema,
+            model=snapshot.model,
+            tool_selection=ToolSelection(
+                servers=frozenset(snapshot.mcp_servers),
+                tools=frozenset(snapshot.tools),
+            ),
+            required_servers=snapshot.required_servers,
+        )
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         """Poll queued Runs until stop_event is set, surviving transient poll errors."""
@@ -156,19 +196,23 @@ class RunWorker:
         usage: RunUsage | None = None,
     ) -> None:
         finished_at = self._clock.now()
-        base_usage = usage if usage is not None else RunUsage()
+        stored_started_at = run.usage.started_at
+        resolved_started_at = stored_started_at if stored_started_at is not None else started_at
         await self._repository.fail(
             run.id,
             error=error,
-            message_history=[] if message_history is None else message_history,
-            usage=replace(base_usage, started_at=started_at),
+            message_history=run.message_history if message_history is None else message_history,
+            usage=replace(run.usage if usage is None else usage, started_at=resolved_started_at),
             finished_at=finished_at,
         )
 
-    async def _requeue_after_cancel(self, run: Run) -> None:
+    async def _requeue_after_cancel(self, run: Run, *, resumed: bool) -> None:
         try:
-            await self._repository.requeue(run.id, updated_at=self._clock.now())
+            if resumed:
+                await self._repository.release_resumed(run.id, updated_at=self._clock.now())
+            else:
+                await self._repository.requeue(run.id, updated_at=self._clock.now())
         except Exception:
             logger.exception(
-                "Failed to requeue Run after worker cancellation", extra={"run_id": run.id}
+                "Failed to release Run after worker cancellation", extra={"run_id": run.id}
             )

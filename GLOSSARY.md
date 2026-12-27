@@ -29,7 +29,7 @@ _Avoid_: шаг, модуль, фаза
 ### Конфигурация агента
 
 **Agent Profile**:
-Декларативное описание исполнения агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели; поля `name`/`description` могут присутствовать для читаемости, но на Agent Card больше не влияют. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией; A2A-полей (Agent Card, A2A AgentSkill, URL/version/capabilities) в профиле нет.
+Декларативное описание исполнения агента в Nacos-конфиге с предсказуемым dataId `agent.profile.<agent_id>`: ссылка на Prompt, упорядоченный список Skills, обязательная JSON Schema результата (`output_schema`), выбранные MCP-серверы (`mcp_servers`) и/или Tool (`tools`), модель и несекретные настройки модели; поля `name`/`description` могут присутствовать для читаемости, но на Agent Card больше не влияют. Опциональный `agent_card_url` (абсолютный http(s)-URL) — единственное A2A-поле профиля: он задаёт адрес Agent Card внешнего A2A-агента для делегирования; для локальных агентов URL вычисляется из `agent_id` и `A2A_PORT` по шаблону env `A2A_LOCAL_CARD_URL_TEMPLATE` (дефолт `http://agent-{agent_id}:{a2a_port}/.well-known/agent-card.json`), а содержимое их Agent Card по-прежнему берётся из Agent Registry (ADR 0009/0010). Runtime-owned серверы (`runtime: true`) нельзя выбирать через `mcp_servers` — только их Tool по явному имени в `tools`. Секреты, включая `LLM_API_KEY`, в профиль не входят и отклоняются валидацией; других A2A-полей (A2A AgentSkill, version/capabilities, содержимое карточки) в профиле нет.
 _Avoid_: конфиг агента в коде, манифест агента, источник Agent Card
 
 **Agent Registry**:
@@ -45,8 +45,12 @@ _Avoid_: манифест в git, карточка на публичном по�
 _Avoid_: Skill из Nacos как A2A AgentSkill, синтез A2A AgentSkill из Agent Profile, смешение терминов
 
 **Coordinator Agent**:
-Agent Profile/контейнер, которому рантайм даёт служебный Tool `delegate_to_agent(agent_id, task)` для вызова других агентов по A2A-клиенту; прямой доступ к чужим MCP-инструментам у него отсутствует, а Policy/Audit/HITL дочернего агента применяются как для обычного Run (реализация делегирования — S2.5b-7).
-_Avoid_: in-process вызов агента, обход A2A
+Agent Profile/контейнер (`AGENT_ID=coordinator`), которому рантайм даёт служебный runtime-Tool `delegate_to_agent(agent_id, task, idempotency_key=None)`, включаемый только явным выбором в профиле (`tools: [delegate_to_agent]`); прямой доступ к чужим MCP-инструментам у него отсутствует. Целевой агент и его Agent Card URL определяются из Agent Profiles в Nacos (`agent_card_url` для внешнего или локальный URL по шаблону env `A2A_LOCAL_CARD_URL_TEMPLATE`), вызов всегда идёт по A2A (`SendMessage`) с детерминированным `messageId`/idempotency key из parent Run, `agent_id` и idempotency key вызывающей стороны (явного `idempotency_key` или `ctx.tool_call_id` инструмента) и с metadata `parent_run_id`; текст задачи не хэшируется и передаётся без переписывания (только trim). Результат/структурированная ошибка возвращается модели Tool-result'ом; Policy/Audit/HITL дочернего агента применяются как для обычного Run, а цепочка parent → child видна в `GET /runs/{id}` (`parent_run_id`) и аудите. Исключение — `child_waiting_hitl`: Tool не возвращает результат модели, а переводит родительский Run в `waiting_hitl` (см. **HITL-делегирование**). Неизвестный агент/недоступный A2A-эндпоинт не роняют родительский Run (S2.5b-7, ADR 0010).
+_Avoid_: in-process вызов агента, обход A2A, захардкоженные адреса агентов
+
+**Parent/child Run (`parent_run_id`)**:
+Связь делегированного Run с родительским: дочерний Run создаётся целевым агентом через A2A `SendMessage` с metadata `parent_run_id` и хранит `runs.parent_run_id` (nullable FK на `runs.id`). Видна в `GET /runs/{id}` (`parent_run_id`, `agent_id`), в `run.created` дочернего Run и в `tool.called` родителя (`target_agent_id`, `child_run_id`/`task_id`); повторный вызов делегирования с тем же idempotency key (parent Run + target `agent_id` + ключ) переиспользует того же ребёнка (тот же `taskId`/`run_id`), а не создаёт дубль; разные ключи создают разные дочерние Runs даже при одинаковом тексте задачи.
+_Avoid_: копирование Run, отдельный от родителя жизненный цикл, дубль при повторе
 
 **Tool selection**:
 Выбор Agent Profile в виде списка MCP-серверов и/или отдельных Tool. Эффективные Tool агента — пересечение Tool selection с git Policy из `config/tools.yaml`: профиль не ослабляет `deny`/`human_only`/`require_approval`, неизвестный или невыбранный Tool не показывается модели и не исполняется, а попытка вызова получает структурированный отказ и `policy.denied` в аудите.
@@ -79,8 +83,8 @@ _Avoid_: кэш конфигурации
 _Avoid_: плагин, адаптер, тул
 
 **Tool**:
-Именованная операция, которую MCP Server предоставляет агенту.
-_Avoid_: функция, действие, команда
+Именованная операция, которую агенту предоставляет MCP Server или сам рантайм (runtime-owned Tool, например `delegate_to_agent` в сервере `runtime` из `config/tools.yaml`); для обоих действуют Risk tier, Policy и ToolGate, но runtime-owned Tool не требует MCP-эндпоинта и readiness-проверки.
+_Avoid_: функция, действие, команда, только MCP-инструмент
 
 **Risk tier**:
 Класс риска инструмента, определяющий политику рантайма: `READ_ONLY`, `IDEMPOTENT_WRITE`, `NON_IDEMPOTENT_WRITE`, `HUMAN_ONLY`.
@@ -102,24 +106,40 @@ _Avoid_: ошибка валидации, исключение
 Явное решение человека разрешить или отклонить вызов инструмента до его выполнения.
 _Avoid_: подтверждение (когда речь о решении до вызова), согласование
 
+**Durable Approval**:
+Approval, пауза и решение которого хранятся в Postgres (`runs.conversation`/`runs.message_history` и `hitl_requests`) и переживают рестарт процесса: Run в `waiting_hitl` не держится в памяти воркера, `POST /hitl/{id}/resolve` (CLI `approve`/`reject`) принимает однократное решение (повтор → `409`), approve возобновляет Run из сохранённой беседы через ToolGate/Ledger (`ledger.replayed` при повторном resume), reject не вызывает MCP и возвращает модели «Отклонено человеком…», а TTL 24 часа переводит заявку в `expired`, Run — в `failed` (`hitl_expired`). См. ADR 0013.
+_Avoid_: in-memory approval, повторное решение, approve без Ledger
+
+**Expired HITL**:
+Терминальный статус HITL-запроса `expired`: TTL (`expires_at`, по умолчанию 24 часа) истёк раньше решения; переход атомарный `pending → expired`, Run в `waiting_hitl` завершается `failed` с кодом `hitl_expired`, пишется audit `hitl.expired`, позднее решение отклоняется `409`. Действует для всех видов HITL (`approval`, `input`, `verification`).
+_Avoid_: timeout, rejected, cancelled
+
+**Input-required**:
+Остановка Run в `waiting_hitl` в ожидании ответа человека на уточняющий вопрос встроенного runtime-Tool `ask_human(question)` (external deferred tool Pydantic AI): создаётся HITL `kind=input` с payload `{question}`, ответ `{"text": …}` через `POST /hitl/{id}/resolve` или CLI `answer` возобновляет Run из сохранённой беседы, ожидание переживает рестарт, повторный ответ → `409`, TTL общий. См. ADR 0014.
+_Avoid_: авто-ответ, ожидание в памяти
+
 **Post-action verification**:
-Проверка человеком receipt (применённые аргументы и read-back) после `NON_IDEMPOTENT_WRITE`; отдельный вид HITL, не заменяется Approval до вызова.
-_Avoid_: постпроверка, подтверждение результата
+Проверка человеком receipt (Tool, аргументы и результат read-back) после успешного `NON_IDEMPOTENT_WRITE`; отдельный вид HITL `kind=verification`, не заменяется Approval до вызова и не является `Read-after-crash`: Run остаётся `waiting_hitl`, пока `confirmed: true` (API/CLI `confirm`) не возобновит его до `completed`, а `confirmed: false` завершает Run `failed` с причиной (`verification_rejected`); повтор решения → `409`, TTL работает, рестарт не дублирует запрос и не повторяет запись. См. ADR 0014.
+_Avoid_: постпроверка, подтверждение до вызова, автоматическое подтверждение
 
 **HITL**:
-Остановка Run в ожидании человека: Approval вызова, ответ на уточняющий вопрос или проверка после вызова. Ожидание хранится в Postgres и переживает рестарт процесса.
+Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`).
 _Avoid_: пауза, interrupt
 
+**HITL-делегирование**:
+Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (типизированный `DelegationOutcome` → runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели с маркером `conversation` `delegation_hitl` и нулевым `usage`: частичное usage прерванного хода не сохраняется) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval ребёнка остаётся человеческим; решение и resume ребёнка выполняются durable-механизмом Approval (ADR 0013), а родитель с маркером `delegation_hitl` не возобновляется автоматически (resume родителя — вне тикета #7); повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
+_Avoid_: авто-одобрение родителем, обход Approval, успешный Run родителя при waiting_hitl ребёнка
+
 **Ledger**:
-Журнал идемпотентности побочных эффектов: для каждого write-вызова хранит ключ, статус, Lease и результат; повторный вызов с тем же ключом не выполняется повторно.
+Журнал идемпотентности побочных эффектов: для каждого MCP-backed write-вызова после разрешения Policy хранит ключ, статус (`claimed | completed | failed | uncertain`), Lease и результат; повторный вызов с тем же ключом после `completed` возвращает сохранённый результат без вызова MCP, активный чужой Lease получает структурированный отказ, а `failed`/`uncertain` не повторяются автоматически. `uncertain` эскалируется человеку через HITL `verification` и паузу Run в `waiting_hitl`. Runtime-owned Tool (например `delegate_to_agent`) сохраняют собственную идемпотентность и в Ledger не оборачиваются.
 _Avoid_: кэш, журнал вызовов, история
 
 **Lease**:
-Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger; истёкший Lease позволяет перехватить зависший вызов.
-_Avoid_: claim, блокировка
+Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger (`owner_id`, TTL, `attempt`): `complete`/`fail`/`mark_uncertain` и heartbeat возможны только от имени владельца, а истёкший Lease перехватывается атомарным `UPDATE` с `attempt+1`. Атомарный `claim` (`INSERT … ON CONFLICT DO NOTHING RETURNING`) переводит ключ в статус `claimed` и выдаёт Lease владельцу (термин тикета #5, см. ADR 0012).
+_Avoid_: блокировка; не путать операцию `claim` (получение Lease) с самим Lease
 
 **Idempotency key**:
-Бизнес-ключ побочного эффекта (задача + инструмент + канонические аргументы), не зависящий от номера Run.
+Бизнес-ключ побочного эффекта `sha256(canonical_json({task_id, tool_name, args}))` (тип `LedgerKey` в `domain/ledger.py`, не путать с бизнес-ключом задачи `IdempotencyKey`/`runs.task_id`), где `task_id` — бизнес-ключ задачи, а `run_id` в ключ не входит; канонический JSON сортирует ключи, использует компактные разделители, UTF-8, запрещает `NaN`/`Infinity` и экранирует NUL.
 _Avoid_: run key
 
 **Audit event**:
@@ -127,5 +147,5 @@ _Avoid_: run key
 _Avoid_: лог, трейс
 
 **Read-after-crash**:
-Проверка фактического состояния внешней системы после падения воркера с истёкшим Lease — до повтора write-вызова.
-_Avoid_: верификация, reconciliation
+Recovery-шаг Ledger после падения воркера с истёкшим Lease — до повтора write-вызова: application-порт `WriteVerifier` (реализация `McpWriteVerifier` читает состояние через read-инструмент) возвращает `applied | not_applied | unknown`. `applied` завершает ключ с read-back без повтора, `not_applied` повторяет под тем же ключом с новым `attempt`/Lease, `unknown` переводит ключ в `uncertain` и эскалирует человеку через pending HITL `verification` и паузу Run в `waiting_hitl`; автоматического повтора при `unknown` нет. Это не `Post-action verification` после `NON_IDEMPOTENT_WRITE` (для неё read-back результат входит в receipt, а решение человека подтверждает или отклоняет уже выполненную запись).
+_Avoid_: reconciliation, слепой повтор

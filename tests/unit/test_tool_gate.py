@@ -8,6 +8,7 @@ from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    InMemoryRunRepository,
     SequentialIdGenerator,
 )
 
@@ -37,7 +38,14 @@ class GateHarness:
         self.hitl_repository = InMemoryHitlRepository()
         self.ids = SequentialIdGenerator()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.hitl = HitlService(self.hitl_repository, self.clock, self.ids)
+        self.runs = InMemoryRunRepository(self.clock, hitl_repository=self.hitl_repository)
+        self.hitl = HitlService(
+            self.hitl_repository,
+            self.clock,
+            self.ids,
+            audit=self.audit,
+            runs=self.runs,
+        )
         self.policy = PolicyEngine(
             ToolRegistry(
                 [

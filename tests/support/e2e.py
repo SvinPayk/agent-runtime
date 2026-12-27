@@ -85,7 +85,7 @@ def instruction_text(request_body: Mapping[str, object]) -> str:
     return "\n".join(parts)
 
 
-def psql_as_app(sql: str) -> subprocess.CompletedProcess[str]:
+def psql_as_app(sql: str, *, profile: str = "s2.5") -> subprocess.CompletedProcess[str]:
     """Run a SQL query as the restricted application role inside the Postgres container."""
     script = (
         'PGPASSWORD="$POSTGRES_APP_PASSWORD" psql -v ON_ERROR_STOP=1 '
@@ -96,7 +96,7 @@ def psql_as_app(sql: str) -> subprocess.CompletedProcess[str]:
             "docker",
             "compose",
             "--profile",
-            "s2.5",
+            profile,
             "exec",
             "-T",
             "postgres",

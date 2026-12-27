@@ -440,7 +440,7 @@ def test_agent_card_comes_from_nacos_agent_registry_and_a2a_is_internal_only() -
     assert response.status_code == 404, response.text
 
     # Only the operator loopback HTTP API port is published; the A2A port never is.
-    agent_services = {"agent-operator", "agent-default", "agent-minimal"}
+    agent_services = {"agent-operator", "agent-default", "agent-minimal", "agent-coordinator"}
     agent_rows = [row for row in _compose_ps() if str(row.get("Service")) in agent_services]
     assert {str(row.get("Service")) for row in agent_rows} == agent_services
     for row in agent_rows:

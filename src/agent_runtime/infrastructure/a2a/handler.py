@@ -31,20 +31,29 @@ from agent_runtime.domain.runs import Run
 from agent_runtime.infrastructure.a2a.projection import project_run_to_task
 
 _IDEMPOTENCY_METADATA_KEYS = ("idempotency_key", "idempotencyKey", "idempotency-key")
+_PARENT_RUN_METADATA_KEYS = ("parent_run_id", "parentRunId", "parent-run-id")
 
 
 def _metadata_dict(metadata: Struct) -> dict[str, object]:
     return cast(dict[str, object], MessageToDict(metadata))
 
 
-def _metadata_idempotency_key(params: SendMessageRequest) -> str | None:
+def _metadata_string(params: SendMessageRequest, keys: tuple[str, ...]) -> str | None:
     for metadata in (params.metadata, params.message.metadata):
         values = _metadata_dict(metadata)
-        for key in _IDEMPOTENCY_METADATA_KEYS:
+        for key in keys:
             candidate = values.get(key)
             if isinstance(candidate, str) and candidate.strip():
                 return candidate
     return None
+
+
+def _metadata_idempotency_key(params: SendMessageRequest) -> str | None:
+    return _metadata_string(params, _IDEMPOTENCY_METADATA_KEYS)
+
+
+def _metadata_parent_run_id(params: SendMessageRequest) -> str | None:
+    return _metadata_string(params, _PARENT_RUN_METADATA_KEYS)
 
 
 class RunBackedRequestContextBuilder(RequestContextBuilder):
@@ -73,6 +82,7 @@ class RunBackedRequestContextBuilder(RequestContextBuilder):
                     message_id=message.message_id,
                     text=get_message_text(message),
                     metadata_key=_metadata_idempotency_key(params),
+                    parent_run_id=_metadata_parent_run_id(params),
                 )
             except InvalidA2AMessageError as exc:
                 raise InvalidParamsError(message=str(exc)) from exc

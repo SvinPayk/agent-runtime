@@ -3,10 +3,18 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from agent_runtime.domain.audit import AuditEvent
-from agent_runtime.domain.hitl import HitlKind, HitlRequest, HitlStatus
+from agent_runtime.domain.hitl import (
+    ApprovalResolution,
+    HitlKind,
+    HitlRequest,
+    HitlResolution,
+    HitlStatus,
+    InputAnswer,
+    VerificationResolution,
+)
 from agent_runtime.domain.runs import JsonValue, Run, RunStatus, RunUsage
 
 
@@ -84,6 +92,7 @@ class RunResponse(BaseModel):
 
     run_id: str
     agent_id: str
+    parent_run_id: str | None
     status: RunStatus
     output: dict[str, JsonValue] | None
     usage: RunUsageResponse
@@ -98,6 +107,7 @@ class RunResponse(BaseModel):
         return cls(
             run_id=str(run.id),
             agent_id=str(run.agent_id),
+            parent_run_id=str(run.parent_run_id) if run.parent_run_id is not None else None,
             status=run.status,
             output=run.output,
             usage=RunUsageResponse.from_usage(run.usage),
@@ -141,6 +151,40 @@ class AuditEventResponse(BaseModel):
             ),
             payload=event.payload,
         )
+
+
+class ResolveHitlRequest(BaseModel):
+    """Request body for POST /hitl/{id}/resolve with one kind-specific resolution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approved: StrictBool | None = None
+    confirmed: StrictBool | None = None
+    text: str | None = Field(default=None, min_length=1)
+    comment: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_decision_shape(self) -> "ResolveHitlRequest":
+        provided = (
+            int(self.approved is not None)
+            + int(self.confirmed is not None)
+            + int(self.text is not None)
+        )
+        if provided != 1:
+            raise ValueError("provide exactly one of 'approved', 'text' or 'confirmed'")
+        if self.text is not None and self.comment is not None:
+            raise ValueError("'comment' is not allowed together with 'text'")
+        return self
+
+    def to_resolution(self) -> HitlResolution:
+        """Convert the validated one-of body into its typed domain resolution."""
+        if self.approved is not None:
+            return ApprovalResolution(approved=self.approved, comment=self.comment)
+        if self.text is not None:
+            return InputAnswer(text=self.text)
+        if self.confirmed is not None:
+            return VerificationResolution(confirmed=self.confirmed, comment=self.comment)
+        raise ValueError("HITL resolution must contain exactly one decision")
 
 
 class HitlRequestResponse(BaseModel):

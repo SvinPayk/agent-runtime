@@ -5,15 +5,34 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from agent_runtime.application.agent_config import AgentConfigResolver
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
-from agent_runtime.application.ports import ConfigDocument, PromptDocument, SkillDocument
+from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ports import (
+    A2ADelegationResult,
+    Clock,
+    ConfigDocument,
+    PromptDocument,
+    SkillDocument,
+)
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import (
     HitlDraft,
+    HitlKind,
     HitlRequest,
     HitlRequestId,
     HitlStatus,
+    is_post_action_verification,
+    require_hitl_transition,
+)
+from agent_runtime.domain.ledger import (
+    ArgsHash,
+    LeaseOwnerId,
+    LedgerDraft,
+    LedgerEntry,
+    LedgerKey,
+    LedgerStatus,
 )
 from agent_runtime.domain.runs import (
     IdempotencyKey,
@@ -42,6 +61,10 @@ class FakeClock:
         self._now = self._now + self._tick
         return current
 
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock forward explicitly for Lease/heartbeat tests."""
+        self._now = self._now + delta
+
 
 class SequentialIdGenerator:
     """Deterministic UUID-like id generator."""
@@ -57,9 +80,17 @@ class SequentialIdGenerator:
 class InMemoryRunRepository:
     """In-memory RunRepository fake preserving idempotency and status invariants."""
 
-    def __init__(self, clock: FakeClock | None = None) -> None:
+    def __init__(
+        self,
+        clock: Clock | None = None,
+        *,
+        hitl_repository: "InMemoryHitlRepository | None" = None,
+    ) -> None:
         self.runs_by_id: dict[str, Run] = {}
         self.runs_by_key: dict[tuple[str, str], str] = {}
+        self.hitl_repository = (
+            hitl_repository if hitl_repository is not None else InMemoryHitlRepository()
+        )
         self._clock = clock or FakeClock()
 
     async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
@@ -82,6 +113,7 @@ class InMemoryRunRepository:
             updated_at=draft.created_at,
             finished_at=None,
             profile_snapshot=draft.profile_snapshot,
+            parent_run_id=draft.parent_run_id,
         )
         self.runs_by_id[draft.id] = run
         self.runs_by_key[conflict_key] = draft.id
@@ -113,6 +145,57 @@ class InMemoryRunRepository:
         self.runs_by_id[claimed.id] = claimed
         return claimed
 
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        hitl = self.hitl_repository
+        candidates = sorted(
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.WAITING_HITL and run.agent_id == agent_id
+            ),
+            key=lambda run: (run.updated_at, run.id),
+        )
+        for current in candidates:
+            requests = [
+                request for request in hitl.requests.values() if request.run_id == current.id
+            ]
+            if any(request.status is HitlStatus.PENDING for request in requests):
+                continue
+            if any(request.status is HitlStatus.EXPIRED for request in requests):
+                continue
+            if not any(_is_resumable_decision(request) for request in requests):
+                continue
+            require_transition(current.status, RunStatus.RUNNING)
+            claimed = replace(current, status=RunStatus.RUNNING, updated_at=now)
+            self.runs_by_id[claimed.id] = claimed
+            return claimed
+        return None
+
+    async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
+        for current in list(self.runs_by_id.values()):
+            if current.agent_id != agent_id or current.status is not RunStatus.RUNNING:
+                continue
+            target = (
+                RunStatus.WAITING_HITL if current.conversation is not None else RunStatus.QUEUED
+            )
+            require_transition(current.status, target)
+            self.runs_by_id[current.id] = replace(current, status=target, updated_at=updated_at)
+
+    async def list_waiting_hitl_with_expired_hitl(self) -> list[Run]:
+        expired_run_ids = {
+            request.run_id
+            for request in self.hitl_repository.requests.values()
+            if request.status is HitlStatus.EXPIRED
+        }
+        return sorted(
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.WAITING_HITL and run.id in expired_run_ids
+            ),
+            key=lambda run: (run.updated_at, run.id),
+        )
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -134,6 +217,73 @@ class InMemoryRunRepository:
             usage=usage,
             updated_at=updated_at,
             finished_at=None,
+        )
+
+    async def fail_waiting_hitl(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        finished_at: datetime,
+    ) -> Run | None:
+        current = self.runs_by_id.get(run_id)
+        if current is None or current.status is not RunStatus.WAITING_HITL:
+            return None
+        require_transition(current.status, RunStatus.FAILED)
+        failed = replace(
+            current,
+            status=RunStatus.FAILED,
+            output=None,
+            error=error,
+            updated_at=finished_at,
+            finished_at=finished_at,
+        )
+        self.runs_by_id[run_id] = failed
+        return failed
+
+    async def resolve_rejected_verification(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+        error: RunError,
+        finished_at: datetime,
+    ) -> HitlRequest | None:
+        current = self.hitl_repository.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is not None and current.expires_at <= now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.RESOLVED)
+        resolved = replace(
+            current,
+            status=HitlStatus.RESOLVED,
+            response=response,
+            decided_by=decided_by,
+            resolved_at=resolved_at,
+        )
+        run = self.runs_by_id.get(current.run_id)
+        if run is not None and run.status is RunStatus.WAITING_HITL:
+            require_transition(run.status, RunStatus.FAILED)
+            self.runs_by_id[run.id] = replace(
+                run,
+                status=RunStatus.FAILED,
+                output=None,
+                error=error,
+                updated_at=finished_at,
+                finished_at=finished_at,
+            )
+        self.hitl_repository.requests[hitl_id] = resolved
+        return resolved
+
+    async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
+        current = self._require_running(run_id)
+        require_transition(current.status, RunStatus.WAITING_HITL)
+        self.runs_by_id[run_id] = replace(
+            current, status=RunStatus.WAITING_HITL, updated_at=updated_at
         )
 
     async def complete(
@@ -192,6 +342,19 @@ class InMemoryRunRepository:
         if current.status is not RunStatus.RUNNING:
             raise RunStateConflictError(f"run {run_id} is not running ({current.status})")
         return current
+
+
+def _verification_confirmed(request: HitlRequest) -> bool:
+    response = request.response
+    return isinstance(response, dict) and response.get("confirmed") is True
+
+
+def _is_resumable_decision(request: HitlRequest) -> bool:
+    if request.status is not HitlStatus.RESOLVED:
+        return False
+    if request.kind is not HitlKind.VERIFICATION:
+        return True
+    return _verification_confirmed(request) and is_post_action_verification(request)
 
 
 class InMemoryAuditRepository:
@@ -253,11 +416,295 @@ class InMemoryHitlRepository:
         self.requests[draft.id] = request
         return request, True
 
+    async def get(self, hitl_id: HitlRequestId) -> HitlRequest | None:
+        return self.requests.get(hitl_id)
+
     async def list_by_status(self, status: HitlStatus) -> list[HitlRequest]:
         return sorted(
             (request for request in self.requests.values() if request.status is status),
             key=lambda request: (request.created_at, request.id),
         )
+
+    async def list_by_run(self, run_id: RunId) -> list[HitlRequest]:
+        return sorted(
+            (request for request in self.requests.values() if request.run_id == run_id),
+            key=lambda request: (request.created_at, request.id),
+        )
+
+    async def resolve_if_pending(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+    ) -> HitlRequest | None:
+        current = self.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is not None and current.expires_at <= now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.RESOLVED)
+        resolved = replace(
+            current,
+            status=HitlStatus.RESOLVED,
+            response=response,
+            decided_by=decided_by,
+            resolved_at=resolved_at,
+        )
+        self.requests[hitl_id] = resolved
+        return resolved
+
+    async def expire_if_pending(
+        self, hitl_id: HitlRequestId, *, now: datetime
+    ) -> HitlRequest | None:
+        current = self.requests.get(hitl_id)
+        if current is None or current.status is not HitlStatus.PENDING:
+            return None
+        if current.expires_at is None or current.expires_at > now:
+            return None
+        require_hitl_transition(current.status, HitlStatus.EXPIRED)
+        expired = replace(
+            current,
+            status=HitlStatus.EXPIRED,
+            response=None,
+            decided_by=None,
+            resolved_at=now,
+        )
+        self.requests[hitl_id] = expired
+        return expired
+
+    async def expire_due(self, *, now: datetime) -> list[HitlRequest]:
+        due = sorted(
+            (
+                request
+                for request in self.requests.values()
+                if request.status is HitlStatus.PENDING
+                and request.expires_at is not None
+                and request.expires_at <= now
+            ),
+            key=lambda request: (request.created_at, request.id),
+        )
+        expired: list[HitlRequest] = []
+        for current in due:
+            require_hitl_transition(current.status, HitlStatus.EXPIRED)
+            updated = replace(
+                current,
+                status=HitlStatus.EXPIRED,
+                response=None,
+                decided_by=None,
+                resolved_at=now,
+            )
+            self.requests[current.id] = updated
+            expired.append(updated)
+        return expired
+
+
+class InMemoryLedgerRepository:
+    """In-memory LedgerRepository fake mirroring atomic claim, takeover and owner checks."""
+
+    def __init__(self) -> None:
+        self.entries: dict[LedgerKey, LedgerEntry] = {}
+
+    async def insert_claim(self, draft: LedgerDraft) -> LedgerEntry | None:
+        if draft.idempotency_key in self.entries:
+            return None
+        entry = LedgerEntry(
+            idempotency_key=draft.idempotency_key,
+            run_id=draft.run_id,
+            task_id=draft.task_id,
+            tool_name=draft.tool_name,
+            args_hash=draft.args_hash,
+            status=LedgerStatus.CLAIMED,
+            owner_id=draft.owner_id,
+            attempt=1,
+            lease_expires_at=draft.lease_expires_at,
+            result=None,
+            error=None,
+            claimed_at=draft.claimed_at,
+            completed_at=None,
+        )
+        self.entries[draft.idempotency_key] = entry
+        return entry
+
+    async def get(self, idempotency_key: LedgerKey) -> LedgerEntry | None:
+        return self.entries.get(idempotency_key)
+
+    async def takeover(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        args_hash: ArgsHash,
+        owner_id: LeaseOwnerId,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.lease_expires_at is None or not current.lease_expires_at < now:
+            return None
+        taken = replace(
+            current,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            args_hash=args_hash,
+            owner_id=owner_id,
+            attempt=current.attempt + 1,
+            lease_expires_at=lease_expires_at,
+            result=None,
+            error=None,
+            claimed_at=now,
+            completed_at=None,
+        )
+        self.entries[idempotency_key] = taken
+        return taken
+
+    async def heartbeat(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        lease_expires_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        renewed = replace(current, lease_expires_at=lease_expires_at)
+        self.entries[idempotency_key] = renewed
+        return renewed
+
+    async def complete(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        result: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.COMPLETED,
+            result=result,
+            error=None,
+            completed_at=completed_at,
+        )
+
+    async def fail(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.FAILED,
+            result=None,
+            error=error,
+            completed_at=completed_at,
+        )
+
+    async def mark_uncertain(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        return self._finish(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            status=LedgerStatus.UNCERTAIN,
+            result=None,
+            error=error,
+            completed_at=completed_at,
+        )
+
+    def _finish(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        status: LedgerStatus,
+        result: JsonValue,
+        error: JsonValue,
+        completed_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        finished = replace(
+            current,
+            status=status,
+            result=result,
+            error=error,
+            completed_at=completed_at,
+            lease_expires_at=None,
+        )
+        self.entries[idempotency_key] = finished
+        return finished
+
+
+class RecordingA2AClient:
+    """Fake A2ADelegationClient that records every outbound SendMessage call."""
+
+    def __init__(
+        self,
+        *,
+        result: A2ADelegationResult | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[dict[str, object]] = []
+
+    async def send_message(
+        self,
+        *,
+        agent_card_url: str,
+        message_id: str,
+        text: str,
+        metadata: Mapping[str, str],
+    ) -> A2ADelegationResult:
+        self.calls.append(
+            {
+                "agent_card_url": agent_card_url,
+                "message_id": message_id,
+                "text": text,
+                "metadata": dict(metadata),
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
+
+def make_profile_document(agent_id: str, content: str, *, md5: str | None = None) -> ConfigDocument:
+    """Build a Nacos Agent Profile ConfigDocument fixture."""
+    data_id = f"agent.profile.{agent_id}"
+    return ConfigDocument(
+        data_id=data_id,
+        group="DEFAULT_GROUP",
+        namespace="public",
+        content=content,
+        md5=md5,
+        config_type="yaml",
+    )
 
 
 class FakeConfigSource:
@@ -413,6 +860,30 @@ def make_test_config_source(*, available: bool = True) -> FakeConfigSource:
     return source
 
 
+def make_hitl_service(
+    clock: FakeClock,
+    *,
+    hitl_repository: InMemoryHitlRepository | None = None,
+    audit_repository: InMemoryAuditRepository | None = None,
+    run_repository: InMemoryRunRepository | None = None,
+) -> HitlService:
+    """Build a HitlService wired to in-memory audit, HITL and Run repositories."""
+    hitl = hitl_repository if hitl_repository is not None else InMemoryHitlRepository()
+    audit = audit_repository if audit_repository is not None else InMemoryAuditRepository()
+    runs = (
+        run_repository
+        if run_repository is not None
+        else InMemoryRunRepository(clock, hitl_repository=hitl)
+    )
+    return HitlService(
+        hitl,
+        clock,
+        SequentialIdGenerator(),
+        audit=AuditService(audit, clock),
+        runs=runs,
+    )
+
+
 def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunDraft:
     """Build a RunDraft for repository fakes in worker tests."""
     from tests.support.fixtures import TEST_AGENT_ID, make_test_snapshot
@@ -435,9 +906,13 @@ __all__ = [
     "HitlRequestId",
     "InMemoryAuditRepository",
     "InMemoryHitlRepository",
+    "InMemoryLedgerRepository",
     "InMemoryRunRepository",
+    "RecordingA2AClient",
     "SequentialIdGenerator",
+    "make_hitl_service",
     "make_keyed_draft",
+    "make_profile_document",
     "make_test_config_source",
     "make_test_resolver",
 ]

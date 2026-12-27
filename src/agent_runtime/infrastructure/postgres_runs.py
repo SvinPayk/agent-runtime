@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -16,6 +16,13 @@ from agent_runtime.domain.agent_config import (
     ProfileSnapshot,
     profile_snapshot_from_json,
     profile_snapshot_to_json,
+)
+from agent_runtime.domain.hitl import (
+    HitlKind,
+    HitlRequest,
+    HitlRequestId,
+    HitlStatus,
+    VerificationReason,
 )
 from agent_runtime.domain.json import sanitize_json_value, to_json_object
 from agent_runtime.domain.runs import (
@@ -30,7 +37,8 @@ from agent_runtime.domain.runs import (
     RunUsage,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
-from agent_runtime.infrastructure.postgres_tables import runs_table
+from agent_runtime.infrastructure.postgres_hitl import hitl_request_from_row
+from agent_runtime.infrastructure.postgres_tables import hitl_requests_table, runs_table
 
 _DEFAULT_MAX_STEPS = RunBudget().max_steps
 
@@ -152,9 +160,18 @@ def _parse_snapshot(value: object) -> ProfileSnapshot | None:
         return None
 
 
+def _optional_run_id(value: object, field: str) -> RunId | None:
+    if value is None:
+        return None
+    if isinstance(value, UUID):
+        return RunId(str(value))
+    return RunId(_require_str(value, field))
+
+
 def _row_to_run(values: RowMapping) -> Run:
     output = _parse_output(values["output"])
     conversation_raw = values["conversation"]
+    raw_parent = values.get("parent_run_id")
     return Run(
         id=_require_run_id(values["id"]),
         agent_id=AgentId(_require_str(values["agent_id"], "agent_id")),
@@ -171,6 +188,7 @@ def _row_to_run(values: RowMapping) -> Run:
         finished_at=_optional_datetime(values["finished_at"], "finished_at"),
         profile_snapshot=_parse_snapshot(values["profile_snapshot"]),
         conversation=as_json_value(conversation_raw) if conversation_raw is not None else None,
+        parent_run_id=_optional_run_id(raw_parent, "parent_run_id"),
     )
 
 
@@ -191,6 +209,9 @@ class PostgresRunRepository:
             .values(
                 id=_uuid(draft.id),
                 agent_id=str(draft.agent_id),
+                parent_run_id=(
+                    _uuid(draft.parent_run_id) if draft.parent_run_id is not None else None
+                ),
                 task_id=str(draft.idempotency_key),
                 input=draft.input,
                 status=RunStatus.QUEUED.value,
@@ -265,6 +286,108 @@ class PostgresRunRepository:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
 
+    async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
+        """Atomically claim the oldest Run whose pending human decisions are all resolved."""
+        confirmed_post_action_verification = and_(
+            hitl_requests_table.c.kind == HitlKind.VERIFICATION.value,
+            hitl_requests_table.c.response["confirmed"].astext == "true",
+            hitl_requests_table.c.payload["reason"].astext == VerificationReason.POST_ACTION.value,
+        )
+        has_resolved_decision = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.status == HitlStatus.RESOLVED.value,
+                or_(
+                    hitl_requests_table.c.kind != HitlKind.VERIFICATION.value,
+                    confirmed_post_action_verification,
+                ),
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        has_blocking_hitl = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.status.in_(
+                    (HitlStatus.PENDING.value, HitlStatus.EXPIRED.value)
+                ),
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        next_resumable = (
+            select(runs_table.c.id)
+            .where(
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+                runs_table.c.agent_id == str(agent_id),
+                has_resolved_decision,
+                ~has_blocking_hitl,
+            )
+            .order_by(runs_table.c.updated_at, runs_table.c.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        stmt = (
+            update(runs_table)
+            .where(runs_table.c.id == next_resumable)
+            .values(status=RunStatus.RUNNING.value, updated_at=now)
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
+    async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
+        """Recover Runs left running by a crash: resumed -> waiting_hitl, initial -> queued."""
+        resumed = (
+            update(runs_table)
+            .where(
+                runs_table.c.agent_id == str(agent_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+                runs_table.c.conversation.is_not(None),
+            )
+            .values(status=RunStatus.WAITING_HITL.value, updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        requeued = (
+            update(runs_table)
+            .where(
+                runs_table.c.agent_id == str(agent_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(status=RunStatus.QUEUED.value, updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            await connection.execute(resumed)
+            await connection.execute(requeued)
+
+    async def list_waiting_hitl_with_expired_hitl(self) -> list[Run]:
+        """Return waiting_hitl Runs that have an expired HITL request needing recovery."""
+        has_expired_hitl = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.status == HitlStatus.EXPIRED.value,
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        stmt = (
+            select(runs_table)
+            .where(
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+                has_expired_hitl,
+            )
+            .order_by(runs_table.c.updated_at, runs_table.c.id)
+        )
+        async with self._engine.connect() as connection:
+            rows = (await connection.execute(stmt)).mappings().all()
+        return [_row_to_run(row) for row in rows]
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -288,6 +411,98 @@ class PostgresRunRepository:
                 usage=_serialize_usage(usage),
                 updated_at=updated_at,
             )
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")
+
+    async def fail_waiting_hitl(
+        self,
+        run_id: RunId,
+        *,
+        error: RunError,
+        finished_at: datetime,
+    ) -> Run | None:
+        """Mark a waiting_hitl Run failed (for example on HITL TTL expiry)."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+            )
+            .values(
+                status=RunStatus.FAILED.value,
+                output=None,
+                error=_serialize_error(error),
+                updated_at=finished_at,
+                finished_at=finished_at,
+            )
+            .returning(runs_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_run(row)
+
+    async def resolve_rejected_verification(
+        self,
+        hitl_id: HitlRequestId,
+        *,
+        response: JsonValue,
+        decided_by: str | None,
+        resolved_at: datetime,
+        now: datetime,
+        error: RunError,
+        finished_at: datetime,
+    ) -> HitlRequest | None:
+        """Atomically resolve a pending verification as rejected and fail its waiting Run."""
+        resolve_stmt = (
+            update(hitl_requests_table)
+            .where(
+                hitl_requests_table.c.id == UUID(str(hitl_id)),
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+                or_(
+                    hitl_requests_table.c.expires_at.is_(None),
+                    hitl_requests_table.c.expires_at > now,
+                ),
+            )
+            .values(
+                status=HitlStatus.RESOLVED.value,
+                response=sanitize_json_value(response),
+                decided_by=decided_by,
+                resolved_at=resolved_at,
+            )
+            .returning(hitl_requests_table)
+        )
+        fail_stmt = update(runs_table)
+        async with self._engine.begin() as connection:
+            resolved_row = (await connection.execute(resolve_stmt)).mappings().one_or_none()
+            if resolved_row is None:
+                return None
+            await connection.execute(
+                fail_stmt.where(
+                    runs_table.c.id == resolved_row["run_id"],
+                    runs_table.c.status == RunStatus.WAITING_HITL.value,
+                ).values(
+                    status=RunStatus.FAILED.value,
+                    output=None,
+                    error=_serialize_error(error),
+                    updated_at=finished_at,
+                    finished_at=finished_at,
+                )
+            )
+        return hitl_request_from_row(resolved_row)
+
+    async def release_resumed(self, run_id: RunId, *, updated_at: datetime) -> None:
+        """Return a resumed running Run to waiting_hitl (graceful worker shutdown)."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(status=RunStatus.WAITING_HITL.value, updated_at=updated_at)
             .returning(runs_table.c.id)
         )
         async with self._engine.begin() as connection:

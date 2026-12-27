@@ -25,6 +25,7 @@ from agent_runtime.domain.agent_config import (
     SkillSnapshot,
     profile_data_id,
     sha256_text,
+    validate_agent_card_url,
 )
 from agent_runtime.domain.instructions import (
     PromptVariableError,
@@ -161,6 +162,7 @@ class _AgentProfileModel(BaseModel):
     mcp_servers: list[str] = Field(default_factory=list[str])
     tools: list[str] = Field(default_factory=list[str])
     model: _ModelModel | None = None
+    agent_card_url: str | None = Field(default=None, min_length=1, max_length=2048)
 
     @field_validator("id", "name", "description")
     @classmethod
@@ -168,6 +170,13 @@ class _AgentProfileModel(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("must not be blank")
         return value
+
+    @field_validator("agent_card_url")
+    @classmethod
+    def _valid_agent_card_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_agent_card_url(value)
 
     @field_validator("mcp_servers")
     @classmethod
@@ -224,6 +233,26 @@ def _resolve_model(model: _ModelModel | None, default_model: ModelConfig) -> Mod
     )
 
 
+def _load_yaml_mapping(
+    content: str,
+    *,
+    data_id: str,
+    error_code: str,
+    expected_description: str,
+) -> dict[object, object]:
+    try:
+        raw: object = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        raise AgentConfigurationError(
+            error_code, f"Agent Profile '{data_id}' is not valid YAML: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise AgentConfigurationError(
+            error_code, f"Agent Profile '{data_id}' must be {expected_description}"
+        )
+    return cast(dict[object, object], raw)
+
+
 def parse_agent_profile(
     content: str,
     *,
@@ -233,18 +262,12 @@ def parse_agent_profile(
     default_model: ModelConfig,
 ) -> AgentProfile:
     """Parse and validate an Agent Profile YAML config into a typed domain profile."""
-    try:
-        raw: object = yaml.safe_load(content)
-    except yaml.YAMLError as exc:
-        raise AgentConfigurationError(
-            "agent_profile_invalid", f"Agent Profile '{data_id}' is not valid YAML: {exc}"
-        ) from exc
-    if not isinstance(raw, dict):
-        raise AgentConfigurationError(
-            "agent_profile_invalid",
-            f"Agent Profile '{data_id}' must be a YAML mapping with id, prompt and skills",
-        )
-    raw_mapping = cast(dict[object, object], raw)
+    raw_mapping = _load_yaml_mapping(
+        content,
+        data_id=data_id,
+        error_code="agent_profile_invalid",
+        expected_description="a YAML mapping with id, prompt and skills",
+    )
     secret_field = _find_secret_field(raw_mapping)
     if secret_field is not None:
         raise AgentConfigurationError(
@@ -268,6 +291,14 @@ def parse_agent_profile(
             f"Agent Profile '{data_id}' id '{model.id}' does not match requested "
             f"agent_id '{requested_agent_id}'",
         )
+    runtime_servers = registry.runtime_server_ids
+    for server_id in model.mcp_servers:
+        if server_id in runtime_servers:
+            raise AgentConfigurationError(
+                "agent_profile_invalid",
+                f"Agent Profile '{data_id}' must not select runtime-owned server '{server_id}'"
+                " in mcp_servers; select its Tools explicitly in tools",
+            )
     known_servers = set(registry.server_ids)
     for server_id in model.mcp_servers:
         if server_id not in known_servers:
@@ -308,7 +339,37 @@ def parse_agent_profile(
         skills=skills,
         mcp_servers=tuple(model.mcp_servers),
         tools=tuple(model.tools),
+        agent_card_url=model.agent_card_url,
     )
+
+
+def parse_agent_card_url(content: str, *, data_id: str) -> str | None:
+    """Read the optional external Agent Card URL from an Agent Profile config.
+
+    This is the lightweight Agent Profile registry check used by delegation: it only needs
+    the profile to exist and its optional ``agent_card_url`` to be a valid http(s) URL.
+    """
+    raw_mapping = _load_yaml_mapping(
+        content,
+        data_id=data_id,
+        error_code="agent_config_invalid",
+        expected_description="a YAML mapping",
+    )
+    if "agent_card_url" not in raw_mapping or raw_mapping["agent_card_url"] is None:
+        return None
+    value = raw_mapping["agent_card_url"]
+    if not isinstance(value, str):
+        raise AgentConfigurationError(
+            "agent_config_invalid",
+            f"Agent Profile '{data_id}' agent_card_url must be a string",
+        )
+    try:
+        return validate_agent_card_url(value)
+    except ValueError as exc:
+        raise AgentConfigurationError(
+            "agent_config_invalid",
+            f"Agent Profile '{data_id}' agent_card_url is invalid: {exc}",
+        ) from exc
 
 
 def _prompt_reference_text(ref: PromptReference) -> str:

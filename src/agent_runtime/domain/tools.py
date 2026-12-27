@@ -32,6 +32,9 @@ class RefusalCode(StrEnum):
     POLICY_DENIED = "policy_denied"
     HUMAN_ONLY = "human_only"
     TOOL_UNAVAILABLE = "tool_unavailable"
+    LEDGER_IN_PROGRESS = "ledger_in_progress"
+    LEDGER_FAILED = "ledger_failed"
+    LEDGER_UNCERTAIN = "ledger_uncertain"
 
 
 class DecisionReason(StrEnum):
@@ -64,6 +67,7 @@ class ToolSpec:
     risk_tier: RiskTier
     policy: PolicyDecision
     verifier: str | None = None
+    runtime: bool = False
 
 
 class ToolRegistry:
@@ -83,6 +87,11 @@ class ToolRegistry:
         self._by_name = by_name
         self._by_server = {server: tuple(items) for server, items in by_server.items()}
         self._server_ids = tuple(by_server)
+        self._runtime_server_ids = frozenset(
+            server
+            for server, items in self._by_server.items()
+            if any(item.runtime for item in items)
+        )
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
@@ -91,8 +100,13 @@ class ToolRegistry:
 
     @property
     def server_ids(self) -> tuple[str, ...]:
-        """MCP Server ids present in the registry, in registration order."""
+        """Server ids present in the registry, in registration order."""
         return self._server_ids
+
+    @property
+    def runtime_server_ids(self) -> frozenset[str]:
+        """Server ids whose Tools are provided in-process by the runtime, not MCP."""
+        return self._runtime_server_ids
 
     def get(self, tool_name: str) -> ToolSpec | None:
         """Return the spec of a registered tool, or None for an unknown tool."""
@@ -111,7 +125,12 @@ class ToolSelection:
     tools: frozenset[str] = frozenset()
 
     def selects(self, spec: ToolSpec) -> bool:
-        """Whether this selection includes the given Tool (by server or by explicit name)."""
+        """Whether this selection includes the given Tool.
+
+        Runtime-owned Tools are selected only by explicit tool name, never by server id.
+        """
+        if spec.runtime:
+            return spec.name in self.tools
         return spec.server_id in self.servers or spec.name in self.tools
 
 
@@ -142,9 +161,15 @@ class PolicyEvaluation:
 
 
 def required_server_ids(registry: ToolRegistry, selection: ToolSelection) -> tuple[str, ...]:
-    """Return MCP Server ids needed to serve the selection, in registry order."""
+    """Return MCP Server ids needed to serve the selection, in registry order.
+
+    Runtime-owned servers (such as the in-process delegation Tool) never need an MCP
+    endpoint or readiness probe, so they are excluded.
+    """
     required: list[str] = []
     for server_id in registry.server_ids:
+        if server_id in registry.runtime_server_ids:
+            continue
         if server_id in selection.servers or any(
             spec.name in selection.tools for spec in registry.for_server(server_id)
         ):

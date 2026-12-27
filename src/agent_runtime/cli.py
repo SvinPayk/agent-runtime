@@ -145,6 +145,90 @@ def inbox(base_url: UrlOption = DEFAULT_BASE_URL) -> None:
     typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
 
 
+def _resolve_hitl(
+    hitl_id: str,
+    *,
+    payload: dict[str, object],
+    base_url: str,
+) -> None:
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.post(f"/hitl/{hitl_id}/resolve", json=payload)
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("resolve HITL request", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
+@app.command()
+def approve(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Optional comment shown to the model.")
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Approve a pending HITL approval request via POST /hitl/{id}/resolve."""
+    payload: dict[str, object] = {"approved": True}
+    if comment is not None:
+        payload["comment"] = comment
+    _resolve_hitl(hitl_id, payload=payload, base_url=base_url)
+
+
+@app.command()
+def reject(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Optional rejection comment.")
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Reject a pending HITL approval request via POST /hitl/{id}/resolve."""
+    payload: dict[str, object] = {"approved": False}
+    if comment is not None:
+        payload["comment"] = comment
+    _resolve_hitl(hitl_id, payload=payload, base_url=base_url)
+
+
+@app.command()
+def answer(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    text: Annotated[str, typer.Argument(help="Answer to the agent's question.")],
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Answer a pending input-required HITL request via POST /hitl/{id}/resolve."""
+    _resolve_hitl(hitl_id, payload={"text": text}, base_url=base_url)
+
+
+@app.command()
+def confirm(
+    hitl_id: Annotated[str, typer.Argument(help="HITL request id from `runtime inbox`.")],
+    reject_verification: Annotated[
+        bool,
+        typer.Option(
+            "--reject",
+            help="Confirm that the receipt is wrong (confirmed=false) and fail the Run.",
+        ),
+    ] = False,
+    comment: Annotated[
+        str | None,
+        typer.Option("--comment", help="Optional verification comment or rejection reason."),
+    ] = None,
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Confirm or reject a pending verification receipt via POST /hitl/{id}/resolve."""
+    payload: dict[str, object] = {"confirmed": not reject_verification}
+    if comment is not None:
+        payload["comment"] = comment
+    _resolve_hitl(hitl_id, payload=payload, base_url=base_url)
+
+
 def main() -> None:
     """Console script entry point."""
     app()

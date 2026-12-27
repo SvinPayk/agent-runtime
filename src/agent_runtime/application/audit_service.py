@@ -14,8 +14,9 @@ from agent_runtime.domain.audit import (
     AuditEventDraft,
     AuditEventType,
 )
-from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
+from agent_runtime.domain.hitl import HitlDecision, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
+from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
 from agent_runtime.domain.runs import Run, RunId
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
@@ -57,6 +58,8 @@ class AuditService:
             "status": run.status.value,
             "agent_id": str(run.agent_id),
         }
+        if run.parent_run_id is not None:
+            payload["parent_run_id"] = str(run.parent_run_id)
         if run.profile_snapshot is not None:
             payload["model"] = model_config_to_json(run.profile_snapshot.model)
             payload["profile_snapshot"] = profile_snapshot_audit_summary(run.profile_snapshot)
@@ -144,6 +147,59 @@ class AuditService:
             },
         )
 
+    async def record_hitl_resolved(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str | None,
+        request: HitlRequest,
+        decision: HitlDecision,
+        decided_by: str | None,
+    ) -> AuditEvent:
+        """Record that a human resolved a pending HITL request without its content."""
+        return await self.record_event(
+            event_type=AuditEventType.HITL_RESOLVED,
+            actor=ACTOR_USER,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=request.tool_name,
+            hitl_request_id=request.id,
+            payload={
+                "kind": request.kind.value,
+                "status": HitlStatus.RESOLVED.value,
+                "decision": decision.value,
+                "tool_name": request.tool_name,
+                "tool_call_id": request.tool_call_id,
+                "decided_by": decided_by,
+            },
+        )
+
+    async def record_hitl_expired(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str | None,
+        request: HitlRequest,
+    ) -> AuditEvent:
+        """Record that a pending HITL request exceeded its TTL and was expired."""
+        return await self.record_event(
+            event_type=AuditEventType.HITL_EXPIRED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=request.tool_name,
+            hitl_request_id=request.id,
+            payload={
+                "kind": request.kind.value,
+                "status": HitlStatus.EXPIRED.value,
+                "tool_name": request.tool_name,
+                "tool_call_id": request.tool_call_id,
+                "expires_at": (
+                    request.expires_at.isoformat() if request.expires_at is not None else None
+                ),
+            },
+        )
+
     async def record_tool_called(
         self,
         *,
@@ -151,18 +207,154 @@ class AuditService:
         task_id: str,
         tool_name: str,
         risk_tier: RiskTier | None,
+        details: Mapping[str, object] | None = None,
     ) -> AuditEvent:
         """Record that an allowed Tool was actually invoked through ToolGate."""
+        payload: dict[str, JsonValue] = {
+            "decision": PolicyDecision.ALLOW.value,
+            "risk_tier": _risk_tier_value(risk_tier),
+        }
+        if details is not None:
+            payload.update(sanitize_json_object(details))
         return await self.record_event(
             event_type=AuditEventType.TOOL_CALLED,
             actor=tool_name,
             run_id=run_id,
             task_id=task_id,
             tool_name=tool_name,
-            payload={
-                "decision": PolicyDecision.ALLOW.value,
-                "risk_tier": _risk_tier_value(risk_tier),
-            },
+            payload=payload,
+        )
+
+    async def record_ledger_claimed(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+    ) -> AuditEvent:
+        """Record that a write Tool call atomically claimed a Ledger key with a Lease."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_CLAIMED,
+            status=LedgerStatus.CLAIMED,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+        )
+
+    async def record_ledger_completed(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+    ) -> AuditEvent:
+        """Record that a claimed write Tool call completed and stored its result."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_COMPLETED,
+            status=LedgerStatus.COMPLETED,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+        )
+
+    async def record_ledger_failed(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+        error_code: str | None,
+    ) -> AuditEvent:
+        """Record that a claimed write Tool call failed with a confirmed error."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_FAILED,
+            status=LedgerStatus.FAILED,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+            error_code=error_code,
+        )
+
+    async def record_ledger_uncertain(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+        error_code: str | None,
+    ) -> AuditEvent:
+        """Record that a claimed write Tool call has an ambiguous, non-retryable outcome."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_UNCERTAIN,
+            status=LedgerStatus.UNCERTAIN,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+            error_code=error_code,
+        )
+
+    async def record_ledger_replayed(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+    ) -> AuditEvent:
+        """Record that a repeated write Tool call returned a completed stored result."""
+        return await self._record_ledger_event(
+            event_type=AuditEventType.LEDGER_REPLAYED,
+            status=LedgerStatus.COMPLETED,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+        )
+
+    async def _record_ledger_event(
+        self,
+        *,
+        event_type: AuditEventType,
+        status: LedgerStatus,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        idempotency_key: LedgerKey,
+        attempt: int,
+        error_code: str | None = None,
+    ) -> AuditEvent:
+        payload: dict[str, JsonValue] = {
+            "idempotency_key": idempotency_key,
+            "attempt": attempt,
+            "status": status.value,
+        }
+        if error_code is not None:
+            payload["error_code"] = error_code
+        return await self.record_event(
+            event_type=event_type,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            payload=payload,
         )
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:

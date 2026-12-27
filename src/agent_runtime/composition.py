@@ -13,7 +13,9 @@ from agent_runtime.api.app import Lifespan, build_app
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ledger_service import LedgerService
 from agent_runtime.application.ports import AgentRunner, Clock, IdGenerator
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
@@ -21,6 +23,7 @@ from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, parse_agent_id
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.a2a.app import create_a2a_app
+from agent_runtime.infrastructure.a2a.client import SdkA2AClient
 from agent_runtime.infrastructure.a2a.task_store import PostgresA2ATaskStore
 from agent_runtime.infrastructure.agent_runner import (
     PydanticAIAgentRunner,
@@ -39,10 +42,15 @@ from agent_runtime.infrastructure.nacos import (
 )
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
+from agent_runtime.infrastructure.postgres_ledger import PostgresLedgerRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
 from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
+from agent_runtime.infrastructure.write_verifier import (
+    McpWriteVerifier,
+    PydanticAIMcpReadCaller,
+)
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
 A2A_RPC_PATH = "/a2a"
@@ -131,10 +139,23 @@ def build_runtime(resolved: Settings) -> Runtime:
     repository = PostgresRunRepository(engine)
     audit_repository = PostgresAuditRepository(engine)
     hitl_repository = PostgresHitlRepository(engine)
+    ledger_repository = PostgresLedgerRepository(engine)
     clock = SystemClock()
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
-    hitl_service = HitlService(hitl_repository, clock, ids)
+    hitl_service = HitlService(
+        hitl_repository,
+        clock,
+        ids,
+        audit=audit_service,
+        runs=repository,
+    )
+    ledger_service = LedgerService(
+        repository=ledger_repository,
+        audit=audit_service,
+        clock=clock,
+        ids=ids,
+    )
     nacos_password = resolved.nacos_password.get_secret_value()
     nacos_source = NacosConfigClient(
         url=resolved.nacos_url,
@@ -161,7 +182,14 @@ def build_runtime(resolved: Settings) -> Runtime:
     )
     mcp_server_urls = resolved.mcp_server_urls()
     policy_engine = PolicyEngine(registry)
-    tool_gate = ToolGate(policy=policy_engine, audit=audit_service, hitl=hitl_service)
+    write_verifier = McpWriteVerifier(PydanticAIMcpReadCaller(mcp_server_urls))
+    tool_gate = ToolGate(
+        policy=policy_engine,
+        audit=audit_service,
+        hitl=hitl_service,
+        ledger=ledger_service,
+        verifier=write_verifier,
+    )
     agent_config = AgentConfigResolver(
         nacos_source,
         registry=registry,
@@ -169,6 +197,14 @@ def build_runtime(resolved: Settings) -> Runtime:
         mcp_servers=mcp_server_urls,
     )
     default_agent_id = parse_agent_id(resolved.agent_id)
+    delegation = DelegationService(
+        resolver=DelegationTargetResolver(
+            nacos_source,
+            a2a_port=resolved.a2a_port,
+            card_url_template=resolved.a2a_local_card_url_template,
+        ),
+        client=SdkA2AClient(timeout_s=resolved.a2a_client_timeout_s),
+    )
     runner: AgentRunner = PydanticAIAgentRunner(
         gate=tool_gate,
         model_factory=build_deepseek_model_factory(resolved),
@@ -176,6 +212,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         toolset_factory=lambda server_id, url, gate: build_gated_toolset(
             server_id=server_id, url=url, gate=gate
         ),
+        delegation=delegation,
     )
 
     run_service = RunService(
@@ -205,6 +242,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         config_source=nacos_source,
         agent_id=default_agent_id,
         poll_interval_s=resolved.worker_poll_interval_s,
+        hitl=hitl_service,
     )
     database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)
     nacos_probe = NacosReadinessProbe(nacos_source)

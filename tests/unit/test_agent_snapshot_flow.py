@@ -8,6 +8,7 @@ from tests.support.fakes import (
     InMemoryAuditRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
+    make_hitl_service,
     make_test_config_source,
     make_test_resolver,
 )
@@ -27,6 +28,7 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.ports import (
     AgentOutcome,
     AgentResult,
+    AgentResume,
     AgentTask,
     ConfigDocument,
     PromptDocument,
@@ -57,6 +59,10 @@ class RecordingRunner:
             usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
         )
 
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        del task, resume
+        raise AssertionError("resume is not used in snapshot flow tests")
+
 
 async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use_new_config() -> (
     None
@@ -77,7 +83,14 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
         TEST_AGENT_ID,
     )
     runner = RecordingRunner()
-    worker = RunWorker(repository, runner, clock, source, agent_id=TEST_AGENT_ID)
+    worker = RunWorker(
+        repository,
+        runner,
+        clock,
+        source,
+        agent_id=TEST_AGENT_ID,
+        hitl=make_hitl_service(clock, run_repository=repository),
+    )
 
     first = await service.submit(task="First task", idempotency_key="snapshot-key-1")
     assert first.run.profile_snapshot is not None

@@ -123,6 +123,7 @@ def build_profile_yaml(
     mcp_servers: Sequence[str] | None = None,
     tools: Sequence[str] | None = None,
     model: Mapping[str, object] | str | None = None,
+    agent_card_url: str | None = None,
 ) -> str:
     """Render an Agent Profile YAML (Nacos dataId ``agent.profile.<agent_id>``)."""
     profile: dict[str, object] = {
@@ -140,6 +141,8 @@ def build_profile_yaml(
         profile["tools"] = list(tools)
     if model is not None:
         profile["model"] = dict(model) if isinstance(model, Mapping) else model
+    if agent_card_url is not None:
+        profile["agent_card_url"] = agent_card_url
     return str(
         yaml.safe_dump(profile, sort_keys=False, allow_unicode=True, default_flow_style=False)
     )
@@ -189,6 +192,21 @@ TEST_REGISTRY = ToolRegistry(
             risk_tier=RiskTier.NON_IDEMPOTENT_WRITE,
             policy=PolicyDecision.REQUIRE_APPROVAL,
             verifier="memory.open_nodes",
+        ),
+        ToolSpec(
+            name="delegate_to_agent",
+            server_id="runtime",
+            risk_tier=RiskTier.IDEMPOTENT_WRITE,
+            policy=PolicyDecision.ALLOW,
+            verifier="delegate_to_agent",
+            runtime=True,
+        ),
+        ToolSpec(
+            name="ask_human",
+            server_id="runtime",
+            risk_tier=RiskTier.READ_ONLY,
+            policy=PolicyDecision.ALLOW,
+            runtime=True,
         ),
     ]
 )
@@ -328,6 +346,7 @@ DEMO_PROFILE_YAML = build_profile_yaml(
     ],
     output_schema=DEMO_OUTPUT_SCHEMA,
     mcp_servers=["filesystem", "memory"],
+    tools=["ask_human"],
 )
 
 # Second agent served by its own compose container (AGENT_ID=minimal).
@@ -379,13 +398,66 @@ OPERATOR_PROFILE_YAML = build_profile_yaml(
         "search_nodes",
         "open_nodes",
         "read_graph",
+        "ask_human",
     ],
+)
+
+# Coordinator container profile: selects only the runtime delegate_to_agent Tool (no MCP tools).
+COORDINATOR_AGENT_ID = AgentId("coordinator")
+COORDINATOR_PROMPT_KEY = "coordinator-base"
+COORDINATOR_PROMPT_VERSION = "1.0.0"
+COORDINATOR_PROMPT_MARKER = "COORDINATOR_PROMPT_MARKER"
+COORDINATOR_PROMPT_TEMPLATE = (
+    f"{COORDINATOR_PROMPT_MARKER}: coordinate {{assignment}} by calling "
+    "delegate_to_agent(agent_id, task) and returning an aggregated result."
+)
+COORDINATOR_PROMPT_VARIABLES = (
+    PromptVariable(
+        name="assignment",
+        default_value="delegated tasks",
+        description="work coordinated in this Run",
+    ),
+)
+COORDINATOR_OUTPUT_SCHEMA_MARKER = "COORDINATOR_OUTPUT_SCHEMA_MARKER_V1"
+COORDINATOR_OUTPUT_SCHEMA: dict[str, JsonValue] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "CoordinatorReport",
+    "description": f"{COORDINATOR_OUTPUT_SCHEMA_MARKER}: aggregated delegation result.",
+    "type": "object",
+    "properties": {
+        "delegated_agent_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "ok": {"type": "boolean"},
+        "child_status": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "child_output": {
+            "type": "object",
+            "properties": {
+                "answer": {"type": "string", "minLength": 1, "pattern": r"\S"},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            },
+            "required": ["answer"],
+            "additionalProperties": False,
+        },
+        "error_code": {"type": "string", "minLength": 1, "pattern": r"\S"},
+        "summary": {"type": "string", "minLength": 1, "pattern": r"\S"},
+    },
+    "required": ["delegated_agent_id", "ok", "child_status", "summary"],
+    "additionalProperties": False,
+}
+COORDINATOR_PROFILE_YAML = build_profile_yaml(
+    agent_id=COORDINATOR_AGENT_ID,
+    name="Coordinator agent",
+    description="Coordinator that delegates tasks to other A2A agents via delegate_to_agent.",
+    prompt={"key": COORDINATOR_PROMPT_KEY, "label": "latest"},
+    skills=[],
+    output_schema=COORDINATOR_OUTPUT_SCHEMA,
+    tools=["delegate_to_agent"],
 )
 
 DEMO_PROFILE_YAMLS: dict[str, str] = {
     DEMO_AGENT_ID: DEMO_PROFILE_YAML,
     MINIMAL_AGENT_ID: MINIMAL_PROFILE_YAML,
     OPERATOR_AGENT_ID: OPERATOR_PROFILE_YAML,
+    COORDINATOR_AGENT_ID: COORDINATOR_PROFILE_YAML,
 }
 
 
@@ -501,6 +573,25 @@ DEMO_AGENT_CARDS: dict[str, DemoAgentCard] = {
                 "description": "Answer questions using the minimal output schema.",
                 "tags": ["minimal", "schema"],
                 "examples": ["MINIMAL_OUTPUT: answer through the A2A server."],
+            },
+        ),
+    ),
+    COORDINATOR_AGENT_ID: DemoAgentCard(
+        version="1.0.0",
+        display_name="Coordinator agent",
+        description="Coordinator that delegates tasks to other A2A agents via delegate_to_agent.",
+        icon_url="https://agent-runtime.example/icons/coordinator.svg",
+        provider_name="Agent Runtime",
+        provider_url="https://agent-runtime.example",
+        tags=("coordinator", "delegation"),
+        documentation_url="https://agent-runtime.example/docs/coordinator",
+        skills=(
+            {
+                "id": "coordinate",
+                "name": "Task coordination",
+                "description": "Delegate tasks to target A2A agents and aggregate results.",
+                "tags": ["coordinator", "delegation"],
+                "examples": ["Delegate a MINIMAL_OUTPUT task to the minimal agent."],
             },
         ),
     ),

@@ -1,12 +1,16 @@
 """Domain vocabulary mapping A2A tasks onto Runs without importing the A2A SDK."""
 
+import json
 import re
 from enum import StrEnum
 
-from agent_runtime.domain.agent_config import sha256_text
-from agent_runtime.domain.runs import IdempotencyKey, RunStatus
+from agent_runtime.domain.agent_config import AgentId, sha256_text
+from agent_runtime.domain.runs import IdempotencyKey, RunId, RunStatus
+
+MAX_DELEGATION_TASK_LENGTH = 10_000
 
 _A2A_IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_DELEGATION_IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 class A2ATaskState(StrEnum):
@@ -97,3 +101,35 @@ def derive_a2a_idempotency_key(
     if _A2A_IDEMPOTENCY_KEY_PATTERN.fullmatch(raw):
         return IdempotencyKey(raw)
     return IdempotencyKey(f"a2a-{sha256_text(raw)}")
+
+
+def normalize_delegation_task(task: str) -> str:
+    """Trim leading/trailing whitespace of a delegated task, preserving internal formatting."""
+    normalized = task.strip()
+    if not normalized:
+        raise ValueError("delegation task must not be blank")
+    if len(normalized) > MAX_DELEGATION_TASK_LENGTH:
+        raise ValueError(f"delegation task must be at most {MAX_DELEGATION_TASK_LENGTH} characters")
+    return normalized
+
+
+def validate_delegation_idempotency_key(value: str) -> str:
+    """Validate a caller-supplied delegation idempotency key."""
+    if not _DELEGATION_IDEMPOTENCY_KEY_PATTERN.fullmatch(value):
+        raise ValueError(
+            "idempotency_key must be 1-128 characters of letters, digits, '.', '_', ':' or '-'"
+            " and start with a letter or digit"
+        )
+    return value
+
+
+def derive_delegation_key(
+    *, parent_run_id: RunId, agent_id: AgentId, idempotency_key: str
+) -> IdempotencyKey:
+    """Derive a deterministic A2A messageId from parent, target agent and caller key."""
+    canonical = json.dumps(
+        [str(parent_run_id), str(agent_id), idempotency_key],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return IdempotencyKey(f"delegate-{sha256_text(canonical)}")

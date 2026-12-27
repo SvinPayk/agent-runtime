@@ -3,6 +3,9 @@
 from dataclasses import replace
 
 import pytest
+from a2a.server.context import ServerCallContext
+from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest
+from a2a.utils.errors import InvalidParamsError
 from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
@@ -19,7 +22,13 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.runs import InvalidTaskError, RunId, RunStatus
+from agent_runtime.domain.runs import (
+    InvalidParentRunError,
+    InvalidTaskError,
+    RunId,
+    RunStatus,
+)
+from agent_runtime.infrastructure.a2a.handler import RunBackedRequestContextBuilder
 
 
 class _Harness:
@@ -29,7 +38,13 @@ class _Harness:
         self.ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.hitl = HitlService(InMemoryHitlRepository(), self.clock, self.ids)
+        self.hitl = HitlService(
+            InMemoryHitlRepository(),
+            self.clock,
+            self.ids,
+            audit=self.audit,
+            runs=self.repository,
+        )
         self.config_source = make_test_config_source()
         self.run_service = RunService(
             self.repository,
@@ -100,6 +115,95 @@ async def test_submit_message_rejects_blank_text_without_creating_run() -> None:
         await harness.service.submit_message(AgentId("default"), message_id="message-1", text="   ")
 
     assert harness.repository.runs_by_id == {}
+
+
+async def test_submit_message_links_child_run_to_existing_parent_run() -> None:
+    harness = _Harness()
+    parent = await harness.run_service.submit(
+        task="Parent task", idempotency_key="parent-key", agent_id="default"
+    )
+
+    child = await harness.service.submit_message(
+        AgentId("default"),
+        message_id="child-message-1",
+        text="Delegated task",
+        parent_run_id=str(parent.run.id),
+    )
+    replay = await harness.service.submit_message(
+        AgentId("default"),
+        message_id="child-message-1",
+        text="Delegated task",
+        parent_run_id=str(parent.run.id),
+    )
+
+    assert child.created is True
+    assert child.run.parent_run_id == parent.run.id
+    assert replay.created is False
+    assert replay.run.id == child.run.id
+    created_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.RUN_CREATED
+    ]
+    assert len(created_events) == 2
+    assert created_events[1].payload["parent_run_id"] == parent.run.id
+
+
+async def test_submit_message_rejects_invalid_or_missing_parent_run() -> None:
+    harness = _Harness()
+
+    with pytest.raises(InvalidParentRunError):
+        await harness.service.submit_message(
+            AgentId("default"),
+            message_id="child-bad-parent",
+            text="Delegated task",
+            parent_run_id="not-a-uuid",
+        )
+    with pytest.raises(InvalidParentRunError):
+        await harness.service.submit_message(
+            AgentId("default"),
+            message_id="child-missing-parent",
+            text="Delegated task",
+            parent_run_id="00000000-0000-4000-8000-999999999999",
+        )
+
+    assert harness.repository.runs_by_id == {}
+
+
+def _send_request(message_id: str, text: str, metadata: dict[str, str]) -> SendMessageRequest:
+    message = Message(
+        message_id=message_id,
+        role=Role.ROLE_USER,
+        parts=[Part(text=text)],
+    )
+    message.metadata.update(metadata)
+    return SendMessageRequest(message=message)
+
+
+async def test_request_context_builder_extracts_parent_run_id_metadata() -> None:
+    harness = _Harness()
+    parent = await harness.run_service.submit(
+        task="Parent task", idempotency_key="parent-key", agent_id="default"
+    )
+    builder = RunBackedRequestContextBuilder(service=harness.service, agent_id=AgentId("default"))
+    request = _send_request(
+        "child-message-1", "Delegated task", {"parentRunId": str(parent.run.id)}
+    )
+
+    context = await builder.build(ServerCallContext(), params=request)
+
+    child = harness.repository.runs_by_id[RunId(context.task_id or "")]
+    assert child.parent_run_id == parent.run.id
+    assert child.idempotency_key == "child-message-1"
+
+
+async def test_request_context_builder_maps_invalid_parent_run_to_invalid_params() -> None:
+    harness = _Harness()
+    builder = RunBackedRequestContextBuilder(service=harness.service, agent_id=AgentId("default"))
+    request = _send_request("child-message-bad", "Delegated task", {"parent_run_id": "not-a-uuid"})
+
+    with pytest.raises(InvalidParamsError, match="parent_run_id"):
+        await builder.build(ServerCallContext(), params=request)
 
 
 async def test_wait_for_outcome_stops_on_waiting_hitl_run() -> None:

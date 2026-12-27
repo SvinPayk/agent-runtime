@@ -4,15 +4,17 @@ import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pydantic_ai import ModelResponse, RunContext, ToolCallPart
+from pydantic_ai import CallDeferred, ModelResponse, RunContext, ToolCallPart
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 
+from agent_runtime.application.errors import ConfirmedToolFailure
 from agent_runtime.application.tool_gate import ToolGate
+from agent_runtime.domain.hitl import HitlKind, hitl_metadata
 from agent_runtime.domain.runs import JsonValue, RunId
 from agent_runtime.domain.tools import PolicyDecision
 
@@ -48,7 +50,7 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
         tool_args: dict[str, object],
         ctx: RunContext[AgentRunDeps],
         tool: ToolsetTool[AgentRunDeps],
-    ) -> object:
+    ) -> JsonValue:
         """Authorize the Tool through ToolGate, execute MCP on allow, audit the call."""
         evaluation = self.gate.evaluate(name)
         if evaluation.decision is PolicyDecision.REQUIRE_APPROVAL and not ctx.tool_call_approved:
@@ -62,6 +64,43 @@ class ToolGateToolset(WrapperToolset[AgentRunDeps]):
         )
         if refusal is not None:
             return refusal.to_json()
+        if self.gate.uses_ledger(name):
+            inner_call = super().call_tool
+
+            async def invoke() -> object:
+                try:
+                    return await inner_call(name, tool_args, ctx, tool)
+                except ToolFailed as exc:
+                    # MCP tool_error_behavior="failed" reports a completed Tool error result;
+                    # transport/protocol failures stay ambiguous and are never marked failed.
+                    raise ConfirmedToolFailure(error_type=type(exc).__name__) from exc
+
+            execution = await self.gate.execute_write(
+                run_id=ctx.deps.run_id,
+                task_id=ctx.deps.task_id,
+                tool_name=name,
+                args=tool_args,
+                invoke=invoke,
+                tool_call_id=ctx.tool_call_id,
+            )
+            completed_key = execution.completed_idempotency_key
+            if completed_key is not None and self.gate.requires_post_action_verification(name):
+                request = await self.gate.request_post_action_verification(
+                    run_id=ctx.deps.run_id,
+                    task_id=ctx.deps.task_id,
+                    tool_name=name,
+                    args=tool_args,
+                    idempotency_key=completed_key,
+                    tool_call_id=ctx.tool_call_id,
+                )
+                raise CallDeferred(
+                    metadata=hitl_metadata(
+                        kind=HitlKind.VERIFICATION,
+                        request_id=request.id,
+                    ),
+                    kind="external",
+                )
+            return execution.result
         result = await super().call_tool(name, tool_args, ctx, tool)
         await self.gate.record_tool_called(
             run_id=ctx.deps.run_id,

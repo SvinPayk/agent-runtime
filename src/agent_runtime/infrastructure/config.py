@@ -8,6 +8,11 @@ from typing import cast
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from agent_runtime.domain.agent_config import (
+    DEFAULT_LOCAL_AGENT_CARD_URL_TEMPLATE,
+    validate_agent_card_url_template,
+)
+
 _SERVER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
@@ -83,6 +88,10 @@ class Settings(BaseSettings):
     a2a_port: int = Field(default=8001, ge=1, le=65535)
     # Base URL (scheme://host[:port]) advertised in the Agent Card; computed from AGENT_ID if unset.
     a2a_public_url: str = ""
+    # Timeout for outbound coordinator delegation A2A calls (Agent Card fetch + SendMessage).
+    a2a_client_timeout_s: float = Field(default=60.0, gt=0.0, le=600.0)
+    # Template for local target Agent Card URLs resolved from Nacos Agent Profiles.
+    a2a_local_card_url_template: str = DEFAULT_LOCAL_AGENT_CARD_URL_TEMPLATE
 
     nacos_url: str = "http://nacos:8848"
     nacos_namespace: str = "public"
@@ -108,6 +117,11 @@ class Settings(BaseSettings):
     def _validate_mcp_servers(cls, value: str) -> str:
         parse_mcp_servers(value)
         return value
+
+    @field_validator("a2a_local_card_url_template")
+    @classmethod
+    def _validate_local_card_url_template(cls, value: str) -> str:
+        return validate_agent_card_url_template(value)
 
     def mcp_server_urls(self) -> dict[str, str]:
         """Return the validated MCP Server id -> endpoint URL mapping."""
