@@ -49,7 +49,7 @@ from agent_runtime.application.ports import (
 )
 from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
-from agent_runtime.domain.json import JsonValue, to_json_value
+from agent_runtime.domain.json import JsonValue, strip_nul, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
@@ -421,7 +421,7 @@ def _denial_message(comment: str | None) -> str:
     base = "Отклонено человеком"
     if comment is None:
         return base
-    cleaned = " ".join(comment.replace("\x00", "").split())
+    cleaned = " ".join(strip_nul(comment).split())
     if not cleaned:
         return base
     return f"{base}: {cleaned[:1000]}"

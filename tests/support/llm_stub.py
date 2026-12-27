@@ -59,6 +59,10 @@ class StubState:
 
     requests: list[JsonObject] = field(default_factory=list[JsonObject])
     lock: threading.Lock = field(default_factory=threading.Lock)
+    block_marker: str | None = None
+    block_min_turns: int = 0
+    block_entered: threading.Event = field(default_factory=threading.Event)
+    block_release: threading.Event = field(default_factory=threading.Event)
 
     def record(self, body: JsonObject) -> None:
         with self.lock:
@@ -71,6 +75,34 @@ class StubState:
     def reset(self) -> None:
         with self.lock:
             self.requests.clear()
+            self.block_marker = None
+            self.block_min_turns = 0
+            self.block_release.set()
+        self.block_entered.clear()
+
+    def block_next_response(self, *, marker: str, min_turns: int) -> None:
+        """Block the next completion containing marker with at least min_turns assistant turns."""
+        with self.lock:
+            self.block_entered.clear()
+            self.block_release.clear()
+            self.block_marker = marker
+            self.block_min_turns = min_turns
+
+    def release_blocked_response(self) -> None:
+        with self.lock:
+            self.block_marker = None
+            self.block_release.set()
+
+    def wait_if_blocked(self, body: JsonObject) -> None:
+        with self.lock:
+            marker = self.block_marker
+            min_turns = self.block_min_turns
+        if marker is None or _assistant_turns(body) < min_turns:
+            return
+        if not _conversation_contains(body, marker):
+            return
+        self.block_entered.set()
+        self.block_release.wait(timeout=30.0)
 
 
 @dataclass
@@ -157,7 +189,7 @@ def _coordination_request(body: JsonObject) -> tuple[str, str, bool] | None:
     return None
 
 
-def _tool_messages_text(body: JsonObject) -> list[str]:
+def tool_messages_text(body: JsonObject) -> list[str]:
     """Return the textual content of every tool-result message in the conversation."""
     messages = body.get("messages")
     if not isinstance(messages, list):
@@ -321,6 +353,52 @@ def _completion_text(text: str, model: str) -> JsonObject:
     }
 
 
+def _s4_write_completion(body: JsonObject, token: str, model: str) -> JsonObject:
+    """Script the S4 approval/rejection scenario for one entity token."""
+    entity_name = f"S4Entity-{token}"
+    create_args: JsonObject = {
+        "entities": [
+            {
+                "name": entity_name,
+                "entityType": "note",
+                "observations": [f"S4 observation {token}"],
+            }
+        ]
+    }
+    denied = any("Отклонено человеком" in text for text in tool_messages_text(body))
+    if denied:
+        refusal: JsonObject = {
+            "summary": f"Запись отклонена человеком; сущность {entity_name} не сохранена.",
+            "entities": [entity_name],
+            "observations": [f"Запись {entity_name} отклонена человеком и не сохранена."],
+            "sources": [
+                {
+                    "file": "/data/books.md",
+                    "quote": "Dune by Frank Herbert is a landmark of science fiction.",
+                }
+            ],
+        }
+        return _completion_with_tool_calls(
+            [("call_s4_final_refused", "final_result", refusal)], model
+        )
+    if _assistant_turns(body) == 0:
+        return _completion_with_tool_calls(
+            [("call_s4_create", "create_entities", create_args)], model
+        )
+    approved_report: JsonObject = {
+        "summary": f"Сущность {entity_name} одобрена и сохранена в графе знаний.",
+        "entities": [entity_name],
+        "observations": [f"S4 observation {token}"],
+        "sources": [
+            {
+                "file": "/data/books.md",
+                "quote": "Dune by Frank Herbert is a landmark of science fiction.",
+            }
+        ],
+    }
+    return _completion_with_tool_calls([("call_s4_final", "final_result", approved_report)], model)
+
+
 def scripted_completion(body: JsonObject) -> JsonObject:
     """Return a deterministic completion for the current conversation turn."""
     raw_model = body.get("model")
@@ -367,50 +445,7 @@ def scripted_completion(body: JsonObject) -> JsonObject:
         return _completion_with_tool_calls([("call_final", "final_result", REPORT_ARGS)], model)
     s4_token = _s4_write_request(body)
     if s4_token is not None:
-        entity_name = f"S4Entity-{s4_token}"
-        create_args: JsonObject = {
-            "entities": [
-                {
-                    "name": entity_name,
-                    "entityType": "note",
-                    "observations": [f"S4 observation {s4_token}"],
-                }
-            ]
-        }
-        denied = any("Отклонено человеком" in text for text in _tool_messages_text(body))
-        if denied:
-            refusal: JsonObject = {
-                "summary": f"Запись отклонена человеком; сущность {entity_name} не сохранена.",
-                "entities": [entity_name],
-                "observations": [f"Запись {entity_name} отклонена человеком и не сохранена."],
-                "sources": [
-                    {
-                        "file": "/data/books.md",
-                        "quote": "Dune by Frank Herbert is a landmark of science fiction.",
-                    }
-                ],
-            }
-            return _completion_with_tool_calls(
-                [("call_s4_final_refused", "final_result", refusal)], model
-            )
-        if turns == 0:
-            return _completion_with_tool_calls(
-                [("call_s4_create", "create_entities", create_args)], model
-            )
-        approved_report: JsonObject = {
-            "summary": f"Сущность {entity_name} одобрена и сохранена в графе знаний.",
-            "entities": [entity_name],
-            "observations": [f"S4 observation {s4_token}"],
-            "sources": [
-                {
-                    "file": "/data/books.md",
-                    "quote": "Dune by Frank Herbert is a landmark of science fiction.",
-                }
-            ],
-        }
-        return _completion_with_tool_calls(
-            [("call_s4_final", "final_result", approved_report)], model
-        )
+        return _s4_write_completion(body, s4_token, model)
     if _conversation_contains(body, "S2_WRITE_APPROVAL"):
         if turns == 0:
             return _completion_with_tool_calls(
@@ -561,7 +596,11 @@ def make_handler(state: StubState) -> type[BaseHTTPRequestHandler]:
             body = cast(JsonObject, parsed)
             if self.path in ("/chat/completions", "/v1/chat/completions"):
                 state.record(body)
-                _send_json(self, 200, scripted_completion(body))
+                state.wait_if_blocked(body)
+                try:
+                    _send_json(self, 200, scripted_completion(body))
+                except OSError:
+                    return
                 return
             _send_json(self, 404, {"error": f"unknown path {self.path}"})
 

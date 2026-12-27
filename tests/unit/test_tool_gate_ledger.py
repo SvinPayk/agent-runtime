@@ -12,6 +12,7 @@ from tests.support.fakes import (
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryLedgerRepository,
+    InMemoryRunRepository,
     SequentialIdGenerator,
 )
 
@@ -63,7 +64,14 @@ class LedgerGateHarness:
         self.hitl_repository = InMemoryHitlRepository()
         self.ledger_repository = InMemoryLedgerRepository()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.hitl = HitlService(self.hitl_repository, self.clock, ids)
+        self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
+        self.hitl = HitlService(
+            self.hitl_repository,
+            self.clock,
+            ids,
+            audit=self.audit,
+            runs=self.runs,
+        )
         self.ledger = LedgerService(
             repository=self.ledger_repository,
             audit=self.audit,

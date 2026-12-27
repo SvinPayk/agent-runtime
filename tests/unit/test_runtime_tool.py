@@ -15,6 +15,7 @@ from tests.support.fakes import (
     InMemoryRunRepository,
     RecordingA2AClient,
     SequentialIdGenerator,
+    make_hitl_service,
     make_profile_document,
 )
 from tests.support.fixtures import (
@@ -114,7 +115,14 @@ class CoordinatorHarness:
         ids = SequentialIdGenerator()
         audit = AuditService(self.audit_repository, self.clock)
         self.hitl_repository = InMemoryHitlRepository()
-        self.hitl = HitlService(self.hitl_repository, self.clock, ids)
+        self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
+        self.hitl = HitlService(
+            self.hitl_repository,
+            self.clock,
+            ids,
+            audit=audit,
+            runs=self.runs,
+        )
         hitl = self.hitl
         registry = ToolRegistry(
             [
@@ -454,6 +462,7 @@ async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_reque
         clock,
         FakeConfigSource(),
         agent_id=AgentId("coordinator"),
+        hitl=make_hitl_service(clock, run_repository=repository),
     )
 
     assert await worker.process_next() is True

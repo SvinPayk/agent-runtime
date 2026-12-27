@@ -5,9 +5,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from agent_runtime.application.agent_config import AgentConfigResolver
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import HitlStateConflictError, RunStateConflictError
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     A2ADelegationResult,
+    Clock,
     ConfigDocument,
     PromptDocument,
     SkillDocument,
@@ -78,13 +81,15 @@ class InMemoryRunRepository:
 
     def __init__(
         self,
-        clock: FakeClock | None = None,
+        clock: Clock | None = None,
         *,
         hitl_repository: "InMemoryHitlRepository | None" = None,
     ) -> None:
         self.runs_by_id: dict[str, Run] = {}
         self.runs_by_key: dict[tuple[str, str], str] = {}
-        self.hitl_repository = hitl_repository
+        self.hitl_repository = (
+            hitl_repository if hitl_repository is not None else InMemoryHitlRepository()
+        )
         self._clock = clock or FakeClock()
 
     async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
@@ -141,8 +146,6 @@ class InMemoryRunRepository:
 
     async def claim_next_resumable(self, *, agent_id: AgentId, now: datetime) -> Run | None:
         hitl = self.hitl_repository
-        if hitl is None:
-            return None
         candidates = sorted(
             (
                 run
@@ -157,6 +160,8 @@ class InMemoryRunRepository:
             ]
             if any(request.status is HitlStatus.PENDING for request in requests):
                 continue
+            if any(request.status is HitlStatus.EXPIRED for request in requests):
+                continue
             if not any(
                 request.kind is HitlKind.APPROVAL and request.status is HitlStatus.RESOLVED
                 for request in requests
@@ -167,6 +172,31 @@ class InMemoryRunRepository:
             self.runs_by_id[claimed.id] = claimed
             return claimed
         return None
+
+    async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
+        for current in list(self.runs_by_id.values()):
+            if current.agent_id != agent_id or current.status is not RunStatus.RUNNING:
+                continue
+            target = (
+                RunStatus.WAITING_HITL if current.conversation is not None else RunStatus.QUEUED
+            )
+            require_transition(current.status, target)
+            self.runs_by_id[current.id] = replace(current, status=target, updated_at=updated_at)
+
+    async def list_waiting_hitl_with_expired_hitl(self) -> list[Run]:
+        expired_run_ids = {
+            request.run_id
+            for request in self.hitl_repository.requests.values()
+            if request.status is HitlStatus.EXPIRED
+        }
+        return sorted(
+            (
+                run
+                for run in self.runs_by_id.values()
+                if run.status is RunStatus.WAITING_HITL and run.id in expired_run_ids
+            ),
+            key=lambda run: (run.updated_at, run.id),
+        )
 
     async def pause_for_hitl(
         self,
@@ -781,6 +811,30 @@ def make_test_config_source(*, available: bool = True) -> FakeConfigSource:
     return source
 
 
+def make_hitl_service(
+    clock: FakeClock,
+    *,
+    hitl_repository: InMemoryHitlRepository | None = None,
+    audit_repository: InMemoryAuditRepository | None = None,
+    run_repository: InMemoryRunRepository | None = None,
+) -> HitlService:
+    """Build a HitlService wired to in-memory audit, HITL and Run repositories."""
+    hitl = hitl_repository if hitl_repository is not None else InMemoryHitlRepository()
+    audit = audit_repository if audit_repository is not None else InMemoryAuditRepository()
+    runs = (
+        run_repository
+        if run_repository is not None
+        else InMemoryRunRepository(clock, hitl_repository=hitl)
+    )
+    return HitlService(
+        hitl,
+        clock,
+        SequentialIdGenerator(),
+        audit=AuditService(audit, clock),
+        runs=runs,
+    )
+
+
 def make_keyed_draft(run_id: str, key: str, task: str, clock: FakeClock) -> RunDraft:
     """Build a RunDraft for repository fakes in worker tests."""
     from tests.support.fixtures import TEST_AGENT_ID, make_test_snapshot
@@ -807,6 +861,7 @@ __all__ = [
     "InMemoryRunRepository",
     "RecordingA2AClient",
     "SequentialIdGenerator",
+    "make_hitl_service",
     "make_keyed_draft",
     "make_profile_document",
     "make_test_config_source",

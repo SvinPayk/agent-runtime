@@ -14,7 +14,9 @@ from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    InMemoryRunRepository,
     SequentialIdGenerator,
+    make_hitl_service,
 )
 from tests.support.fixtures import (
     MINIMAL_OUTPUT_SCHEMA,
@@ -124,7 +126,14 @@ class RunnerHarness:
         self.hitl_repository = InMemoryHitlRepository()
         ids = SequentialIdGenerator()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.hitl = HitlService(self.hitl_repository, self.clock, ids)
+        self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
+        self.hitl = HitlService(
+            self.hitl_repository,
+            self.clock,
+            ids,
+            audit=self.audit,
+            runs=self.runs,
+        )
         self.policy = PolicyEngine(
             ToolRegistry(
                 [
@@ -368,6 +377,12 @@ async def test_resume_approved_write_executes_once_and_returns_final_output() ->
     paused = await harness.run()
     assert isinstance(paused, AgentPausedOutcome)
     assert harness.calls == []
+    assert paused.usage.steps == 1
+    assert paused.usage.input_tokens == 10
+    assert paused.usage.output_tokens == 2
+    assert isinstance(paused.message_history, list)
+    paused_history_len = len(paused.message_history)
+    assert paused_history_len >= 2
 
     result = await harness.resume(
         paused.conversation,
@@ -376,6 +391,11 @@ async def test_resume_approved_write_executes_once_and_returns_final_output() ->
 
     assert isinstance(result, AgentOutcome)
     assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert result.usage.steps == paused.usage.steps + 1
+    assert result.usage.input_tokens == paused.usage.input_tokens + 10
+    assert result.usage.output_tokens == paused.usage.output_tokens + 2
+    assert isinstance(result.message_history, list)
+    assert len(result.message_history) > paused_history_len
     assert harness.calls == [("write_tool", {"name": "Dune"})]
     assert len(await harness.hitl.list_by_status(HitlStatus.PENDING)) == 1
     last_returns = script.tool_returns[-1]
@@ -605,12 +625,9 @@ async def test_runner_passes_snapshot_model_to_factory_and_applies_settings() ->
     script = ScriptedModel([])
     clock = FakeClock()
     audit_repository = InMemoryAuditRepository()
-    ids = SequentialIdGenerator()
     policy = PolicyEngine(ToolRegistry([]))
     audit = AuditService(audit_repository, clock)
-    gate = ToolGate(
-        policy=policy, audit=audit, hitl=HitlService(InMemoryHitlRepository(), clock, ids)
-    )
+    gate = ToolGate(policy=policy, audit=audit, hitl=make_hitl_service(clock))
     seen_models: list[ModelConfig] = []
 
     def model_factory(config: ModelConfig) -> FunctionModel:
@@ -648,7 +665,7 @@ async def test_runner_fails_with_structured_error_when_selected_mcp_server_has_n
     gate = ToolGate(
         policy=PolicyEngine(ToolRegistry([])),
         audit=audit,
-        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+        hitl=make_hitl_service(clock),
     )
     runner = PydanticAIAgentRunner(
         gate=gate,
@@ -683,7 +700,7 @@ async def test_runner_reports_unreachable_mcp_server_as_mcp_server_unavailable()
     gate = ToolGate(
         policy=PolicyEngine(ToolRegistry([])),
         audit=audit,
-        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+        hitl=make_hitl_service(clock),
     )
     runner = PydanticAIAgentRunner(
         gate=gate,
@@ -719,7 +736,7 @@ async def test_runner_rejects_unsupported_mcp_endpoint_scheme_as_mcp_server_unav
     gate = ToolGate(
         policy=PolicyEngine(ToolRegistry([])),
         audit=audit,
-        hitl=HitlService(InMemoryHitlRepository(), clock, SequentialIdGenerator()),
+        hitl=make_hitl_service(clock),
     )
     runner = PydanticAIAgentRunner(
         gate=gate,

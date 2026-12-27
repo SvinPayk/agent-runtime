@@ -291,11 +291,13 @@ class PostgresRunRepository:
             .correlate(runs_table)
             .exists()
         )
-        has_pending_hitl = (
+        has_blocking_hitl = (
             select(hitl_requests_table.c.id)
             .where(
                 hitl_requests_table.c.run_id == runs_table.c.id,
-                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+                hitl_requests_table.c.status.in_(
+                    (HitlStatus.PENDING.value, HitlStatus.EXPIRED.value)
+                ),
             )
             .correlate(runs_table)
             .exists()
@@ -306,7 +308,7 @@ class PostgresRunRepository:
                 runs_table.c.status == RunStatus.WAITING_HITL.value,
                 runs_table.c.agent_id == str(agent_id),
                 has_resolved_approval,
-                ~has_pending_hitl,
+                ~has_blocking_hitl,
             )
             .order_by(runs_table.c.updated_at, runs_table.c.id)
             .limit(1)
@@ -322,6 +324,54 @@ class PostgresRunRepository:
         async with self._engine.begin() as connection:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
+
+    async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
+        """Recover Runs left running by a crash: resumed -> waiting_hitl, initial -> queued."""
+        resumed = (
+            update(runs_table)
+            .where(
+                runs_table.c.agent_id == str(agent_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+                runs_table.c.conversation.is_not(None),
+            )
+            .values(status=RunStatus.WAITING_HITL.value, updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        requeued = (
+            update(runs_table)
+            .where(
+                runs_table.c.agent_id == str(agent_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(status=RunStatus.QUEUED.value, updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            await connection.execute(resumed)
+            await connection.execute(requeued)
+
+    async def list_waiting_hitl_with_expired_hitl(self) -> list[Run]:
+        """Return waiting_hitl Runs that have an expired HITL request needing recovery."""
+        has_expired_hitl = (
+            select(hitl_requests_table.c.id)
+            .where(
+                hitl_requests_table.c.run_id == runs_table.c.id,
+                hitl_requests_table.c.status == HitlStatus.EXPIRED.value,
+            )
+            .correlate(runs_table)
+            .exists()
+        )
+        stmt = (
+            select(runs_table)
+            .where(
+                runs_table.c.status == RunStatus.WAITING_HITL.value,
+                has_expired_hitl,
+            )
+            .order_by(runs_table.c.updated_at, runs_table.c.id)
+        )
+        async with self._engine.connect() as connection:
+            rows = (await connection.execute(stmt)).mappings().all()
+        return [_row_to_run(row) for row in rows]
 
     async def pause_for_hitl(
         self,

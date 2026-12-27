@@ -300,6 +300,14 @@ class RunRepository(Protocol):
         """Atomically move the oldest waiting_hitl Run with decided approvals to running."""
         ...
 
+    async def recover_interrupted_runs(self, *, agent_id: AgentId, updated_at: datetime) -> None:
+        """Recover Runs left running by a crash: resumed -> waiting_hitl, initial -> queued."""
+        ...
+
+    async def list_waiting_hitl_with_expired_hitl(self) -> list[Run]:
+        """Return waiting_hitl Runs that have an expired HITL request needing recovery."""
+        ...
+
     async def pause_for_hitl(
         self,
         run_id: RunId,

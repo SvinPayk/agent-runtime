@@ -1,18 +1,25 @@
 """Domain tests for HITL status transitions, JSON sanitization and approval TTL."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from agent_runtime.domain.hitl import (
     DEFAULT_APPROVAL_TTL,
+    ApprovalResolutionVerdict,
     HitlKind,
+    HitlRequest,
+    HitlRequestId,
     HitlStatus,
     InvalidHitlTransitionError,
+    approval_resolution_verdict,
+    approval_response,
     can_transition_hitl,
+    is_hitl_expired,
     require_hitl_transition,
 )
-from agent_runtime.domain.json import sanitize_json_value, to_json_value
+from agent_runtime.domain.json import sanitize_json_value, strip_nul, to_json_value
+from agent_runtime.domain.runs import RunId
 
 
 def test_hitl_status_allows_only_pending_to_terminal_transitions() -> None:
@@ -75,3 +82,78 @@ def test_to_json_value_rejects_non_json_objects_and_accepts_nested_data() -> Non
 def test_utc_datetime_helper_is_timezone_aware() -> None:
     now = datetime.now(UTC)
     assert now.tzinfo is not None
+
+
+def _request(
+    *,
+    kind: HitlKind = HitlKind.APPROVAL,
+    status: HitlStatus = HitlStatus.PENDING,
+    expires_at: datetime | None = None,
+) -> HitlRequest:
+    created_at = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    return HitlRequest(
+        id=HitlRequestId("00000000-0000-4000-8000-000000000010"),
+        run_id=RunId("00000000-0000-4000-8000-000000000020"),
+        kind=kind,
+        tool_call_id="call_1",
+        tool_name="write_tool",
+        payload={},
+        status=status,
+        response=None,
+        decided_by=None,
+        expires_at=expires_at,
+        created_at=created_at,
+        resolved_at=None,
+    )
+
+
+def test_approval_resolution_verdict_enforces_kind_status_and_ttl_rules() -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    not_expired = now + timedelta(seconds=1)
+    expired_at = now
+
+    assert (
+        approval_resolution_verdict(_request(expires_at=not_expired), now=now)
+        is ApprovalResolutionVerdict.ALLOWED
+    )
+    assert (
+        approval_resolution_verdict(
+            _request(kind=HitlKind.VERIFICATION, expires_at=not_expired), now=now
+        )
+        is ApprovalResolutionVerdict.UNSUPPORTED_KIND
+    )
+    assert (
+        approval_resolution_verdict(
+            _request(status=HitlStatus.RESOLVED, expires_at=not_expired), now=now
+        )
+        is ApprovalResolutionVerdict.ALREADY_RESOLVED
+    )
+    assert (
+        approval_resolution_verdict(
+            _request(status=HitlStatus.EXPIRED, expires_at=not_expired), now=now
+        )
+        is ApprovalResolutionVerdict.EXPIRED
+    )
+    assert (
+        approval_resolution_verdict(_request(expires_at=expired_at), now=now)
+        is ApprovalResolutionVerdict.EXPIRED
+    )
+    assert is_hitl_expired(_request(expires_at=expired_at), now=now)
+    assert not is_hitl_expired(_request(expires_at=not_expired), now=now)
+    assert not is_hitl_expired(_request(expires_at=None), now=now)
+
+
+def test_approval_response_and_strip_nul_clean_operator_comment() -> None:
+    assert strip_nul("a\x00b") == "ab"
+    assert approval_response(approved=True, comment="  keep\x00 it  ") == {
+        "approved": True,
+        "comment": "keep it",
+    }
+    assert approval_response(approved=False, comment=" \x00 ") == {
+        "approved": False,
+        "comment": None,
+    }
+    assert approval_response(approved=False, comment=None) == {
+        "approved": False,
+        "comment": None,
+    }
