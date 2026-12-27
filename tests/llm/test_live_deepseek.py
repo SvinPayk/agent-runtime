@@ -16,8 +16,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-
-from agent_runtime.domain.reports import NotesReport
+from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, assert_valid_output
 
 pytestmark = pytest.mark.llm
 
@@ -87,13 +86,17 @@ def test_live_deepseek_produces_valid_notes_report_from_filesystem_notes() -> No
 
     assert final.get("status") == "completed", final
     assert final["error"] is None
-    report = NotesReport.model_validate(final["output"])
-    assert report.sources
-    for source in report.sources:
-        assert source.file.startswith("/data/")
-        note_path = REPO_ROOT / "notes" / source.file.removeprefix("/data/")
-        assert note_path.is_file(), f"source file {source.file!r} is not a demo note"
-        assert source.quote in note_path.read_text(encoding="utf-8")
+    output = cast(dict[str, object], final["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
+    sources = cast(list[dict[str, object]], output["sources"])
+    assert sources
+    for source in sources:
+        file_name = str(source["file"])
+        quote = str(source["quote"])
+        assert file_name.startswith("/data/")
+        note_path = REPO_ROOT / "notes" / file_name.removeprefix("/data/")
+        assert note_path.is_file(), f"source file {file_name!r} is not a demo note"
+        assert quote in note_path.read_text(encoding="utf-8")
 
     usage = cast(dict[str, object], final["usage"])
     steps = usage["steps"]

@@ -17,8 +17,7 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_from_json,
     profile_snapshot_to_json,
 )
-from agent_runtime.domain.json import sanitize_json_value
-from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.json import sanitize_json_value, to_json_object
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -118,8 +117,17 @@ def _serialize_usage(usage: RunUsage) -> dict[str, JsonValue]:
     }
 
 
-def _serialize_output(output: NotesReport) -> JsonValue:
-    return as_json_value(output.model_dump(mode="json"))
+def _serialize_output(output: dict[str, JsonValue]) -> JsonValue:
+    return sanitize_json_value(output)
+
+
+def _parse_output(value: object) -> dict[str, JsonValue] | None:
+    if value is None:
+        return None
+    try:
+        return to_json_object(value)
+    except ValueError as exc:
+        raise ValueError("runs.output must be a JSON object") from exc
 
 
 def _serialize_error(error: RunError) -> dict[str, JsonValue]:
@@ -135,12 +143,17 @@ def _require_run_id(value: object) -> RunId:
 def _parse_snapshot(value: object) -> ProfileSnapshot | None:
     if value is None:
         return None
-    return profile_snapshot_from_json(value)
+    try:
+        return profile_snapshot_from_json(value)
+    except ValueError:
+        # Legacy pre-#15 snapshots lack output_schema/output_schema_sha256 and other malformed
+        # JSON is unusable: treat them as absent so GET stays readable and the worker fails the
+        # Run with run_snapshot_missing instead of head-of-line blocking the queue.
+        return None
 
 
 def _row_to_run(values: RowMapping) -> Run:
-    output_raw = values["output"]
-    output = NotesReport.model_validate(output_raw) if output_raw is not None else None
+    output = _parse_output(values["output"])
     conversation_raw = values["conversation"]
     return Run(
         id=_require_run_id(values["id"]),
@@ -271,12 +284,12 @@ class PostgresRunRepository:
         self,
         run_id: RunId,
         *,
-        output: NotesReport,
+        output: dict[str, JsonValue],
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
     ) -> None:
-        """Persist a completed Run with typed output, message history and usage."""
+        """Persist a completed Run with JSON object output, message history and usage."""
         await self._finish(
             run_id,
             status=RunStatus.COMPLETED,

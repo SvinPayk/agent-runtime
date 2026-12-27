@@ -27,6 +27,7 @@ from tests.support.fixtures import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _CODE_SUCCESS = 0
 _CODE_NOT_FOUND = 20004
+_RETRY_DELAY_S = 1.0
 
 
 def _dotenv_value(name: str) -> str | None:
@@ -93,6 +94,7 @@ class NacosConsoleApi:
         namespace: str,
         group: str,
         timeout_s: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.namespace = namespace
@@ -101,7 +103,13 @@ class NacosConsoleApi:
         self._username = username
         self._password = password
         self._token: str | None = None
-        self._http = httpx.Client(timeout=timeout_s)
+        # E2E tests restart the Nacos container mid-session; never reuse a pooled connection
+        # that may have gone stale across the restart.
+        self._http = httpx.Client(
+            timeout=timeout_s,
+            transport=transport,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
 
     @classmethod
     def from_env(cls) -> NacosConsoleApi:
@@ -117,9 +125,11 @@ class NacosConsoleApi:
         self._http.close()
 
     def _login(self) -> str:
-        response = self._http.post(
+        response = self._send_with_retry(
+            "POST",
             f"{self.base_url}/v3/auth/user/login",
             data={"username": self._username, "password": self._password},
+            retry_read_errors=True,
         )
         if response.status_code != 200:
             raise AssertionError(
@@ -145,7 +155,7 @@ class NacosConsoleApi:
         data: Mapping[str, str] | None = None,
         files: Mapping[str, tuple[str, bytes, str]] | None = None,
     ) -> httpx.Response:
-        return self._http.request(
+        return self._send_with_retry(
             method,
             f"{self.base_url}{path}",
             headers=self._headers(),
@@ -153,6 +163,41 @@ class NacosConsoleApi:
             data=data,
             files=files,
         )
+
+    def _send_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        files: Mapping[str, tuple[str, bytes, str]] | None = None,
+        retry_read_errors: bool = False,
+    ) -> httpx.Response:
+        """Send a console request, retrying once after a pre-response transport error.
+
+        Connection setup failures are safe for every method because the request never reached
+        Nacos. Read/protocol errors may happen after Nacos accepted a request, so they are
+        retried only for idempotent methods (GET/DELETE) or login (which has no side effects).
+        """
+        retry_after_read = retry_read_errors or method in ("GET", "DELETE")
+        for attempt in (0, 1):
+            try:
+                return self._http.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    data=data,
+                    files=files,
+                )
+            except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                can_retry = isinstance(exc, httpx.ConnectError) or retry_after_read
+                if attempt == 1 or not can_retry:
+                    raise
+                time.sleep(_RETRY_DELAY_S)
+        raise AssertionError("unreachable")
 
     def _envelope(
         self,
@@ -219,6 +264,10 @@ class NacosConsoleApi:
             },
         )
         self._envelope(response, action=f"delete config {data_id}", allow_not_found=True)
+
+    def publish_agent_profile(self, agent_id: str, content: str) -> None:
+        """Publish an Agent Profile YAML (with its required output_schema) to Nacos Config."""
+        self.publish_config(f"agent.profile.{agent_id}", content)
 
     # --- Prompt Registry ---
 
@@ -498,12 +547,12 @@ class NacosConsoleApi:
     # --- Demo notes fixtures (seed the same content documented in GUIDE.md) ---
 
     def ensure_demo_agent(self) -> None:
-        """Ensure the demo notes Prompt, Skills and default Agent Profile are online."""
+        """Ensure the demo notes Prompt, Skills and default Agent Profile with schema are online."""
         self._ensure_demo_prompt()
         for name, description, body in DEMO_SKILLS:
             skill_md = demo_skill_markdown(name, description, body)
             self._ensure_demo_skill(name, skill_md)
-        self.publish_config(f"agent.profile.{DEMO_AGENT_ID}", DEMO_PROFILE_YAML)
+        self.publish_agent_profile(DEMO_AGENT_ID, DEMO_PROFILE_YAML)
 
     def _ensure_demo_prompt(self) -> None:
         variables: list[dict[str, object]] = [

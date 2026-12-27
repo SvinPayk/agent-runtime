@@ -20,9 +20,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from tests.support.fixtures import NOTES_OUTPUT_SCHEMA, assert_valid_output
 from tests.support.llm_stub import RunningStub, start_stub
-
-from agent_runtime.domain.reports import NotesReport
 
 pytestmark = pytest.mark.e2e
 
@@ -137,14 +136,16 @@ def test_completed_run_returns_typed_report_from_real_filesystem_tools(
     assert final["status"] == "completed", final
     assert final["error"] is None
 
-    report = NotesReport.model_validate(final["output"])
-    assert report.summary
-    assert report.entities
-    assert report.observations
-    assert any(source.file == "/data/books.md" for source in report.sources)
+    output = cast(dict[str, object], final["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
+    assert output["summary"]
+    assert output["entities"]
+    assert output["observations"]
+    sources = cast(list[dict[str, object]], output["sources"])
+    assert any(source["file"] == "/data/books.md" for source in sources)
     books_text = (REPO_ROOT / "notes" / "books.md").read_text(encoding="utf-8")
-    for source in report.sources:
-        assert source.quote in books_text
+    for source in sources:
+        assert str(source["quote"]) in books_text
 
     usage = cast(dict[str, object], final["usage"])
     assert usage["steps"] == 3
@@ -251,7 +252,9 @@ def test_cli_run_and_status_work_against_http_api(stub: RunningStub) -> None:
     with _client() as client:
         terminal = _wait_for_terminal(client, run_id)
     assert terminal["status"] == "completed", terminal
-    assert NotesReport.model_validate(terminal["output"]).sources
+    output = cast(dict[str, object], terminal["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, output)
+    assert output["sources"]
 
     status_result = run_cli("status", run_id)
     assert status_result.returncode == 0, status_result.stderr

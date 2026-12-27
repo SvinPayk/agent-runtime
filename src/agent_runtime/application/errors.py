@@ -1,6 +1,7 @@
 """Application-layer errors raised by services and adapters across ports."""
 
-from agent_runtime.domain.runs import RunId
+from agent_runtime.domain.json import JsonValue
+from agent_runtime.domain.runs import RunId, RunUsage
 
 
 class RunNotFoundError(LookupError):
@@ -42,10 +43,19 @@ class AgentConfigurationError(RuntimeError):
 class AgentExecutionError(RuntimeError):
     """Confirmed failure of the agent run, safe to expose through the API."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        message_history: JsonValue | None = None,
+        usage: RunUsage | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.message_history = message_history
+        self.usage = usage
 
 
 class PolicyViolationError(RuntimeError):

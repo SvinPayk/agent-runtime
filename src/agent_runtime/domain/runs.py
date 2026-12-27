@@ -8,7 +8,6 @@ from typing import NewType
 
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
 from agent_runtime.domain.json import JsonValue
-from agent_runtime.domain.reports import NotesReport
 
 RunId = NewType("RunId", str)
 IdempotencyKey = NewType("IdempotencyKey", str)
@@ -158,7 +157,7 @@ class Run:
     idempotency_key: IdempotencyKey
     input: str
     status: RunStatus
-    output: NotesReport | None
+    output: dict[str, JsonValue] | None
     error: RunError | None
     message_history: JsonValue
     budget: RunBudget

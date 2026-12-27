@@ -17,12 +17,14 @@ from tests.support.fakes import (
 from tests.support.fixtures import (
     TEST_AGENT_ID,
     TEST_COMPOSED_INSTRUCTIONS,
+    TEST_OUTPUT_SCHEMA,
     TEST_PROMPT_KEY,
     TEST_PROMPT_TEMPLATE,
     TEST_SKILL_A_CONTENT,
     TEST_SKILL_A_NAME,
     TEST_SKILL_B_CONTENT,
     TEST_SKILL_B_NAME,
+    build_profile_yaml,
 )
 
 from agent_runtime.api.app import build_app
@@ -32,14 +34,11 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.reports import NotesReport
 from agent_runtime.domain.runs import JsonValue, RunError, RunId, RunStatus, RunUsage
 
-VALID_REPORT: dict[str, object] = {
-    "summary": "Notes cover books and recipes.",
-    "entities": ["Dune", "Borscht"],
-    "observations": ["Dune is a novel by Frank Herbert.", "Borscht is a beetroot soup."],
-    "sources": [{"file": "/data/books.md", "quote": "Dune by Frank Herbert."}],
+VALID_OUTPUT: dict[str, JsonValue] = {
+    "answer": "Arbitrary validated JSON object",
+    "items": [1, True, None, {"nested": "value"}],
 }
 
 
@@ -115,8 +114,10 @@ async def test_submit_creates_queued_run_and_returns_202() -> None:
     assert created_event.payload["agent_id"] == "default"
     assert stored.profile_snapshot is not None
     assert stored.profile_snapshot.instructions == TEST_COMPOSED_INSTRUCTIONS
+    assert stored.profile_snapshot.output_schema == TEST_OUTPUT_SCHEMA
     snapshot_summary = cast(dict[str, object], created_event.payload["profile_snapshot"])
     assert snapshot_summary["hash"] == stored.profile_snapshot.digest
+    assert snapshot_summary["output_schema_sha256"] == stored.profile_snapshot.output_schema_sha256
     prompt_summary = cast(dict[str, object], snapshot_summary["prompt"])
     assert prompt_summary["key"] == TEST_PROMPT_KEY
     assert prompt_summary["version"] == "1.0.0"
@@ -129,6 +130,7 @@ async def test_submit_creates_queued_run_and_returns_202() -> None:
     assert TEST_PROMPT_TEMPLATE not in audit_text
     assert TEST_SKILL_A_CONTENT not in audit_text
     assert TEST_SKILL_B_CONTENT not in audit_text
+    assert "properties" not in audit_text
 
 
 async def test_duplicate_idempotency_key_returns_200_same_run_without_duplicate() -> None:
@@ -165,7 +167,7 @@ async def test_duplicate_key_after_completion_returns_current_status() -> None:
         finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
         await harness.repository.complete(
             run_id,
-            output=NotesReport.model_validate(VALID_REPORT),
+            output=VALID_OUTPUT,
             message_history=[],
             usage=RunUsage(steps=3, input_tokens=30, output_tokens=9, started_at=finished),
             finished_at=finished,
@@ -246,7 +248,7 @@ async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:
         finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
         await harness.repository.complete(
             RunId(run_id),
-            output=NotesReport.model_validate(VALID_REPORT),
+            output=VALID_OUTPUT,
             message_history=[],
             usage=RunUsage(steps=2, input_tokens=250, output_tokens=40, started_at=finished),
             finished_at=finished,
@@ -265,7 +267,7 @@ async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:
     assert body["run_id"] == run_id
     assert body["agent_id"] == "default"
     assert body["status"] == "completed"
-    assert body["output"] == VALID_REPORT
+    assert body["output"] == VALID_OUTPUT
     assert body["error"] is None
     assert body["usage"]["steps"] == 2
     assert body["usage"]["input_tokens"] == 250
@@ -391,15 +393,12 @@ def _add_agent_config(harness: ApiHarness, agent_id: str) -> None:
         data_id=f"agent.profile.{agent_id}",
         group="DEFAULT_GROUP",
         namespace="public",
-        content=(
-            f"id: {agent_id}\n"
-            "name: Second agent\n"
-            "prompt:\n"
-            "  key: unit-prompt\n"
-            "  label: latest\n"
-            "skills:\n"
-            "  - name: unit-skill-a\n"
-            "    label: latest\n"
+        content=build_profile_yaml(
+            agent_id=agent_id,
+            name="Second agent",
+            prompt={"key": "unit-prompt", "label": "latest"},
+            skills=[{"name": "unit-skill-a", "label": "latest"}],
+            output_schema=TEST_OUTPUT_SCHEMA,
         ),
         md5=f"md5-profile-{agent_id}",
         config_type="yaml",
@@ -496,14 +495,38 @@ async def test_missing_or_invalid_agent_profile_returns_structured_503() -> None
             "/runs",
             json={"task": "Read notes", "idempotency_key": "invalid-profile"},
         )
+        harness.config_source.configs["agent.profile.default"] = ConfigDocument(
+            data_id="agent.profile.default",
+            group="DEFAULT_GROUP",
+            namespace="public",
+            content=build_profile_yaml(
+                agent_id="default",
+                name="Bad schema",
+                prompt={"key": "unit-prompt", "label": "latest"},
+                skills=[],
+                output_schema={
+                    "type": "object",
+                    "properties": {"x": {"oneOf": [{"type": "string"}]}},
+                },
+            ),
+            md5="bad-schema",
+            config_type="yaml",
+        )
+        invalid_schema = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "invalid-schema"},
+        )
         del harness.config_source.prompts[(TEST_PROMPT_KEY, "1.0.0")]
         harness.config_source.configs["agent.profile.default"] = ConfigDocument(
             data_id="agent.profile.default",
             group="DEFAULT_GROUP",
             namespace="public",
-            content=(
-                "id: default\nname: Notes\nprompt:\n  key: unit-prompt\n  label: latest\n"
-                "skills: []\n"
+            content=build_profile_yaml(
+                agent_id="default",
+                name="Missing prompt",
+                prompt={"key": "unit-prompt", "label": "latest"},
+                skills=[],
+                output_schema=TEST_OUTPUT_SCHEMA,
             ),
             md5="ok",
             config_type="yaml",
@@ -518,6 +541,9 @@ async def test_missing_or_invalid_agent_profile_returns_structured_503() -> None
     assert "agent.profile.missing-agent" in missing_profile.json()["error"]["message"]
     assert invalid_profile.status_code == 503
     assert invalid_profile.json()["error"]["code"] == "agent_profile_invalid"
+    assert invalid_schema.status_code == 503
+    assert invalid_schema.json()["error"]["code"] == "output_schema_invalid"
+    assert "agent.profile.default" in invalid_schema.json()["error"]["message"]
     assert missing_prompt.status_code == 503
     assert missing_prompt.json()["error"]["code"] == "prompt_not_found"
     assert TEST_PROMPT_KEY in missing_prompt.json()["error"]["message"]

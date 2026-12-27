@@ -17,9 +17,17 @@ from agent_runtime.application.ports import (
     ConfigurationSource,
     RunRepository,
 )
-from agent_runtime.domain.runs import Run, RunError, RunUsage
+from agent_runtime.domain.runs import JsonValue, Run, RunError, RunUsage
 
 logger = logging.getLogger(__name__)
+
+
+def _execution_error_details(
+    exc: AgentExecutionError | ConfigurationUnavailableError,
+) -> tuple[JsonValue | None, RunUsage | None]:
+    if isinstance(exc, AgentExecutionError):
+        return exc.message_history, exc.usage
+    return None, None
 
 
 class RunWorker:
@@ -62,16 +70,20 @@ class RunWorker:
                     budget=run.budget,
                     agent_id=run.agent_id,
                     instructions=run.profile_snapshot.instructions,
+                    output_schema=run.profile_snapshot.output_schema,
                 )
             )
         except asyncio.CancelledError:
             await self._requeue_after_cancel(run)
             raise
         except (AgentExecutionError, ConfigurationUnavailableError) as exc:
+            message_history, usage = _execution_error_details(exc)
             await self._fail(
                 run,
                 error=RunError(code=exc.code, message=exc.message),
                 started_at=started_at,
+                message_history=message_history,
+                usage=usage,
             )
             return True
         except Exception as exc:
@@ -123,13 +135,22 @@ class RunWorker:
             except TimeoutError:
                 continue
 
-    async def _fail(self, run: Run, *, error: RunError, started_at: datetime) -> None:
+    async def _fail(
+        self,
+        run: Run,
+        *,
+        error: RunError,
+        started_at: datetime,
+        message_history: JsonValue | None = None,
+        usage: RunUsage | None = None,
+    ) -> None:
         finished_at = self._clock.now()
+        base_usage = usage if usage is not None else RunUsage()
         await self._repository.fail(
             run.id,
             error=error,
-            message_history=[],
-            usage=RunUsage(started_at=started_at),
+            message_history=[] if message_history is None else message_history,
+            usage=replace(base_usage, started_at=started_at),
             finished_at=finished_at,
         )
 

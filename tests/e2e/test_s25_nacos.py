@@ -87,6 +87,33 @@ def _ready() -> httpx.Response:
     return httpx.get(f"{BASE_URL}/ready", timeout=10.0)
 
 
+def _console_state() -> httpx.Response:
+    return httpx.get(f"{CONSOLE_URL}/v3/console/server/state", timeout=5.0)
+
+
+def _wait_console_ready(timeout_s: float = 120.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_status = 0
+    last_body: object = None
+    while time.monotonic() < deadline:
+        try:
+            response = _console_state()
+            last_status = response.status_code
+            last_body = response.text
+            if response.status_code == 200:
+                body: object = response.json()
+                if isinstance(body, dict):
+                    state = cast(dict[str, object], body)
+                    if state.get("auth_admin_request") == "false":
+                        return
+        except (httpx.HTTPError, ValueError):
+            pass
+        time.sleep(0.5)
+    raise AssertionError(
+        f"Nacos console did not become ready in {timeout_s}s; last: {last_status} {last_body}"
+    )
+
+
 def _wait_ready(expected_status: int, timeout_s: float = 120.0) -> dict[str, object]:
     deadline = time.monotonic() + timeout_s
     last_status = 0
@@ -185,7 +212,7 @@ def test_nacos_unavailable_makes_ready_503_refuses_new_run_and_recovers() -> Non
         submitted = httpx.post(
             f"{BASE_URL}/runs",
             json={
-                "task": "Read the notes in /data and build a NotesReport.",
+                "task": "Read the notes in /data and build the notes report.",
                 "idempotency_key": key,
             },
             timeout=15.0,
@@ -197,6 +224,7 @@ def test_nacos_unavailable_makes_ready_503_refuses_new_run_and_recovers() -> Non
         assert started.returncode == 0, f"{started.stdout}\n{started.stderr}"
         stopped_nacos = False
         recovered = _wait_ready(200, timeout_s=120.0)
+        _wait_console_ready(timeout_s=120.0)
         assert recovered["status"] == "ready"
         recovered_checks = cast(dict[str, object], recovered["checks"])
         assert recovered_checks["nacos"] == "ok"
@@ -207,3 +235,5 @@ def test_nacos_unavailable_makes_ready_503_refuses_new_run_and_recovers() -> Non
             if start.returncode == 0:
                 with contextlib.suppress(AssertionError):
                     _wait_ready(200, timeout_s=120.0)
+                with contextlib.suppress(AssertionError):
+                    _wait_console_ready(timeout_s=120.0)

@@ -3,33 +3,34 @@
 import contextlib
 import json
 import os
-import shlex
-import subprocess
-import time
-from collections.abc import Iterator, Mapping
-from pathlib import Path
+from collections.abc import Iterator
 from typing import cast
 from uuid import uuid4
 
 import httpx
 import pytest
+from tests.support.e2e import api_client as _client
+from tests.support.e2e import instruction_text as _instruction_text
+from tests.support.e2e import run_audit as _audit
+from tests.support.e2e import snapshot_from_db as _snapshot_from_db
+from tests.support.e2e import submit_run
+from tests.support.e2e import wait_terminal as _wait_terminal
 from tests.support.fixtures import (
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_MARKER,
     DEMO_PROMPT_TEMPLATE,
     DEMO_SKILLS,
+    NOTES_OUTPUT_SCHEMA,
+    assert_valid_output,
+    build_profile_yaml,
     demo_skill_markdown,
 )
 from tests.support.llm_stub import RunningStub, start_stub
 from tests.support.nacos_api import NacosConsoleApi
 
-from agent_runtime.domain.reports import NotesReport
-
 pytestmark = pytest.mark.e2e
 
-BASE_URL = os.environ.get("AGENT_RUNTIME_URL", "http://127.0.0.1:8000").rstrip("/")
 STUB_PORT = int(os.environ.get("LLM_STUB_PORT", "18089"))
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope="module")
@@ -46,25 +47,6 @@ def _reset_stub(stub: RunningStub) -> None:
     stub.state.reset()
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(base_url=BASE_URL, timeout=20.0)
-
-
-def _wait_terminal(client: httpx.Client, run_id: str, timeout_s: float = 60.0) -> dict[str, object]:
-    deadline = time.monotonic() + timeout_s
-    last: dict[str, object] = {}
-    while time.monotonic() < deadline:
-        response = client.get(f"/runs/{run_id}")
-        assert response.status_code == 200, response.text
-        body = cast(dict[str, object], response.json())
-        last = body
-        if body["status"] in ("completed", "failed", "cancelled", "budget_exceeded"):
-            return body
-        assert body["status"] != "waiting_hitl", f"unexpected HITL pause: {body}"
-        time.sleep(0.2)
-    raise AssertionError(f"Run {run_id} did not finish in {timeout_s}s; last: {last}")
-
-
 def _submit(
     client: httpx.Client,
     *,
@@ -72,83 +54,15 @@ def _submit(
     key: str | None = None,
     agent_id: str | None = None,
 ) -> httpx.Response:
-    payload: dict[str, object] = {
-        "task": task,
-        "idempotency_key": key or f"e2e-agent-{uuid4().hex}",
-    }
-    if agent_id is not None:
-        payload["agent_id"] = agent_id
-    return client.post("/runs", json=payload)
-
-
-def _audit(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
-    response = client.get(f"/runs/{run_id}/audit")
-    assert response.status_code == 200, response.text
-    return [cast(dict[str, object], item) for item in response.json()]
-
-
-def _instruction_text(request_body: Mapping[str, object]) -> str:
-    messages = request_body.get("messages")
-    assert isinstance(messages, list), f"request has no messages: {request_body}"
-    parts: list[str] = []
-    for item in cast(list[object], messages):
-        if not isinstance(item, Mapping):
-            continue
-        message = cast(Mapping[str, object], item)
-        if message.get("role") != "system":
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-        elif isinstance(content, list):
-            for block in cast(list[object], content):
-                if isinstance(block, Mapping):
-                    text = cast(Mapping[str, object], block).get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-    return "\n".join(parts)
+    return submit_run(
+        client, task=task, idempotency_key=key, agent_id=agent_id, key_prefix="e2e-agent"
+    )
 
 
 def _first_instructions(stub: RunningStub) -> str:
     requests = stub.state.snapshot()
     assert requests, "LLM stub received no requests"
     return _instruction_text(requests[0])
-
-
-def _psql_as_app(sql: str) -> subprocess.CompletedProcess[str]:
-    script = (
-        'PGPASSWORD="$POSTGRES_APP_PASSWORD" psql -v ON_ERROR_STOP=1 '
-        '-U "$POSTGRES_APP_USER" -d "$POSTGRES_DB" -Atc ' + shlex.quote(sql)
-    )
-    return subprocess.run(
-        [
-            "docker",
-            "compose",
-            "--profile",
-            "s2.5",
-            "exec",
-            "-T",
-            "postgres",
-            "sh",
-            "-c",
-            script,
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-
-def _snapshot_from_db(run_id: str) -> dict[str, object]:
-    result = _psql_as_app(f"SELECT profile_snapshot::text FROM runs WHERE id = '{run_id}'")
-    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
-    raw = result.stdout.strip()
-    assert raw, f"runs.profile_snapshot is empty for {run_id}"
-    parsed: object = json.loads(raw)
-    assert isinstance(parsed, Mapping)
-    return cast(dict[str, object], parsed)
 
 
 def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
@@ -163,7 +77,7 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
 
     assert terminal["status"] == "completed", terminal
     assert terminal["agent_id"] == "default"
-    NotesReport.model_validate(terminal["output"])
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, terminal["output"])
     instructions = _first_instructions(stub)
     assert DEMO_PROMPT_MARKER in instructions
     assert "{{notes_dir}}" not in instructions
@@ -180,6 +94,8 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     snapshot_summary = cast(dict[str, object], payload["profile_snapshot"])
     assert isinstance(snapshot_summary["hash"], str)
     assert len(str(snapshot_summary["hash"])) == 64
+    assert isinstance(snapshot_summary["output_schema_sha256"], str)
+    assert len(str(snapshot_summary["output_schema_sha256"])) == 64
     prompt_summary = cast(dict[str, object], snapshot_summary["prompt"])
     assert prompt_summary["key"] == DEMO_PROMPT_KEY
     assert isinstance(prompt_summary["version"], str)
@@ -196,6 +112,7 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     for _, _, body in DEMO_SKILLS:
         assert body not in audit_text
     assert "api_key" not in audit_text.lower()
+    assert "properties" not in audit_text
 
     snapshot = _snapshot_from_db(run_id)
     assert snapshot["agent_id"] == "default"
@@ -203,6 +120,8 @@ def test_default_agent_run_uses_composed_nacos_instructions_and_snapshot_audit(
     assert snapshot["instructions"]
     assert DEMO_PROMPT_MARKER in str(snapshot["instructions"])
     assert snapshot["hash"] == snapshot_summary["hash"]
+    assert snapshot["output_schema"] == NOTES_OUTPUT_SCHEMA
+    assert snapshot["output_schema_sha256"] == snapshot_summary["output_schema_sha256"]
 
 
 def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
@@ -215,23 +134,19 @@ def test_editing_prompt_in_nacos_changes_new_run_but_not_existing_run_snapshot(
     marker_v1 = f"E2E_PROMPT_V1_{suffix}"
     marker_v2 = f"E2E_PROMPT_V2_{suffix}"
     variables = [{"name": "notes_dir", "defaultValue": "/data", "description": "notes directory"}]
-    profile_latest = (
-        f"id: {agent_id}\n"
-        "name: E2E latest agent\n"
-        "prompt:\n"
-        f"  key: {prompt_key}\n"
-        "  label: latest\n"
-        "skills:\n"
-        "  - name: notes-reading\n"
-        "    label: latest\n"
+    profile_latest = build_profile_yaml(
+        agent_id=agent_id,
+        name="E2E latest agent",
+        prompt={"key": prompt_key, "label": "latest"},
+        skills=[{"name": "notes-reading", "label": "latest"}],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
-    profile_pinned = (
-        f"id: {pinned_agent_id}\n"
-        "name: E2E pinned agent\n"
-        "prompt:\n"
-        f"  key: {prompt_key}\n"
-        "  version: '1.0.0'\n"
-        "skills: []\n"
+    profile_pinned = build_profile_yaml(
+        agent_id=pinned_agent_id,
+        name="E2E pinned agent",
+        prompt={"key": prompt_key, "version": "1.0.0"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
     try:
         nacos_api.create_and_publish_prompt(
@@ -371,13 +286,12 @@ def test_idempotency_key_is_scoped_by_agent_and_get_exposes_agent_id(
 ) -> None:
     suffix = uuid4().hex[:8]
     agent_id = f"e2e-scope-{suffix}"
-    profile = (
-        f"id: {agent_id}\n"
-        "name: E2E scoped agent\n"
-        "prompt:\n"
-        f"  key: {DEMO_PROMPT_KEY}\n"
-        "  label: latest\n"
-        "skills: []\n"
+    profile = build_profile_yaml(
+        agent_id=agent_id,
+        name="E2E scoped agent",
+        prompt={"key": DEMO_PROMPT_KEY, "label": "latest"},
+        skills=[],
+        output_schema=NOTES_OUTPUT_SCHEMA,
     )
     key = f"e2e-shared-{suffix}"
     try:
@@ -418,13 +332,12 @@ def test_missing_or_invalid_agent_configuration_gives_structured_error_without_f
         nacos_api.publish_config(f"agent.profile.{invalid_agent}", "id: invalid\nprompt: [\n")
         nacos_api.publish_config(
             f"agent.profile.{no_prompt_agent}",
-            (
-                f"id: {no_prompt_agent}\n"
-                "name: Missing prompt agent\n"
-                "prompt:\n"
-                f"  key: {missing_prompt}\n"
-                "  label: latest\n"
-                "skills: []\n"
+            build_profile_yaml(
+                agent_id=no_prompt_agent,
+                name="Missing prompt agent",
+                prompt={"key": missing_prompt, "label": "latest"},
+                skills=[],
+                output_schema=NOTES_OUTPUT_SCHEMA,
             ),
         )
         with _client() as client:

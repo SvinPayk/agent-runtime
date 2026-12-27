@@ -1,12 +1,15 @@
-"""Pydantic AI + DeepSeek adapter executing a Run with snapshotted instructions and gated tools."""
+"""Pydantic AI + DeepSeek adapter executing a Run with snapshotted instructions and schema."""
 
 from collections.abc import Sequence
+from copy import deepcopy
+from typing import cast
 
 from pydantic_ai import (
     Agent,
     ConversationTypeAdapter,
     DeferredToolRequests,
     ModelSettings,
+    StructuredDict,
     UsageLimits,
 )
 from pydantic_ai.exceptions import (
@@ -33,8 +36,7 @@ from agent_runtime.application.ports import (
     DeferredApproval,
 )
 from agent_runtime.application.tool_gate import ToolGate
-from agent_runtime.domain.json import to_json_value
-from agent_runtime.domain.reports import NotesReport
+from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
@@ -43,6 +45,36 @@ from agent_runtime.infrastructure.tool_gate_toolset import (
     build_policy_hooks,
     build_policy_refusal_toolset,
 )
+
+
+def _failure_details(exc: AgentRunError) -> tuple[JsonValue | None, RunUsage | None]:
+    """Extract message history and usage from a failed Pydantic AI run conversation."""
+    conversation = exc.conversation
+    if conversation is None:
+        return None, None
+    conversation_json = json_value_from_bytes(ConversationTypeAdapter.dump_json(conversation))
+    message_history: JsonValue | None = None
+    if isinstance(conversation_json, dict):
+        messages = conversation_json.get("messages")
+        if isinstance(messages, list):
+            message_history = cast(JsonValue, messages)
+    agent_usage = conversation.usage
+    usage = RunUsage(
+        steps=agent_usage.requests,
+        input_tokens=agent_usage.input_tokens,
+        output_tokens=agent_usage.output_tokens,
+    )
+    return message_history, usage
+
+
+def _execution_error(code: str, message: str, exc: AgentRunError) -> AgentExecutionError:
+    message_history, usage = _failure_details(exc)
+    return AgentExecutionError(
+        code,
+        message,
+        message_history=message_history,
+        usage=usage,
+    )
 
 
 def build_deepseek_model(settings: Settings) -> Model | None:
@@ -70,15 +102,16 @@ class PydanticAIAgentRunner:
         self._refusal_toolset = build_policy_refusal_toolset(gate)
 
     async def run(self, task: AgentTask) -> AgentResult:
-        """Execute one Run with its snapshotted instructions and return report or pause."""
+        """Execute one Run with its snapshotted instructions/schema and return result or pause."""
         if self._model is None:
             raise AgentExecutionError(
                 "llm_not_configured",
                 "LLM_API_KEY is not configured; live DeepSeek runs are unavailable",
             )
-        agent: Agent[AgentRunDeps, NotesReport | DeferredToolRequests] = Agent(
+        structured_output = StructuredDict(deepcopy(task.output_schema), validate=True)
+        agent: Agent[AgentRunDeps, object] = Agent(
             self._model,
-            output_type=[NotesReport, DeferredToolRequests],
+            output_type=[structured_output, DeferredToolRequests],
             instructions=task.instructions,
             toolsets=[*self._toolsets, self._refusal_toolset],
             capabilities=[build_policy_hooks()],
@@ -97,29 +130,32 @@ class PydanticAIAgentRunner:
         except AgentExecutionError:
             raise
         except UsageLimitExceeded as exc:
-            raise AgentExecutionError(
+            raise _execution_error(
                 "step_limit_exceeded",
                 "Run exceeded the maximum number of model steps",
+                exc,
             ) from exc
         except ModelAuthenticationError as exc:
-            raise AgentExecutionError(
-                "llm_authentication", "LLM provider rejected the API credentials"
+            raise _execution_error(
+                "llm_authentication", "LLM provider rejected the API credentials", exc
             ) from exc
         except ModelHTTPError as exc:
-            raise AgentExecutionError(
-                "llm_http_error", f"LLM request failed with HTTP {exc.status_code}"
+            raise _execution_error(
+                "llm_http_error", f"LLM request failed with HTTP {exc.status_code}", exc
             ) from exc
         except (ModelConnectionError, ModelTimeoutError) as exc:
-            raise AgentExecutionError("llm_unavailable", "LLM endpoint is not reachable") from exc
+            raise _execution_error("llm_unavailable", "LLM endpoint is not reachable", exc) from exc
         except ModelAPIError as exc:
-            raise AgentExecutionError("llm_error", "LLM request failed") from exc
+            raise _execution_error("llm_error", "LLM request failed", exc) from exc
         except UnexpectedModelBehavior as exc:
-            raise AgentExecutionError(
-                "invalid_output", "Model did not produce a valid NotesReport"
+            raise _execution_error(
+                "invalid_output",
+                "Model output did not match the Agent Profile output_schema after retries",
+                exc,
             ) from exc
         except AgentRunError as exc:
-            raise AgentExecutionError(
-                "agent_error", f"Agent run failed: {type(exc).__name__}"
+            raise _execution_error(
+                "agent_error", f"Agent run failed: {type(exc).__name__}", exc
             ) from exc
 
         agent_usage = result.usage
@@ -129,7 +165,7 @@ class PydanticAIAgentRunner:
             output_tokens=agent_usage.output_tokens,
         )
         message_history = json_value_from_bytes(result.all_messages_json())
-        output = result.output
+        output: object = result.output
         if isinstance(output, DeferredToolRequests):
             if output.calls:
                 raise AgentExecutionError(
@@ -166,4 +202,15 @@ class PydanticAIAgentRunner:
                 conversation=conversation,
                 usage=usage,
             )
-        return AgentOutcome(output=output, message_history=message_history, usage=usage)
+        output_json = to_json_value(output)
+        if not isinstance(output_json, dict):
+            raise AgentExecutionError(
+                "invalid_output",
+                "Model output did not satisfy the Agent Profile output_schema: "
+                "expected a JSON object",
+            )
+        return AgentOutcome(
+            output=cast(dict[str, JsonValue], output_json),
+            message_history=message_history,
+            usage=usage,
+        )
