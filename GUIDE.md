@@ -1,4 +1,4 @@
-# Гайд: как запустить и проверить Agent Runtime (S0–S2.5a-4)
+# Гайд: как запустить и проверить Agent Runtime (S0–S2.5b-5)
 
 Практическое руководство по текущему состоянию проекта. Подробные детали и таблица переменных — в [README.md](README.md), план — в [docs/MVP-PLAN.md](docs/MVP-PLAN.md), решения — в [docs/adr/](docs/adr/).
 
@@ -13,11 +13,13 @@
 | **S2.5a-2** | Prompt, Skill и Agent Profile управляются в Nacos (AI Prompt/Skill Registry + Config Center) без текстов инструкций в коде; итоговые инструкции Run собираются детерминированно (Prompt + Skills в объявленном порядке, подстановка переменных); Run хранит `agent_id` и снимок профиля/промпта/скиллов (версии/хэши/инструкции); `POST /runs` принимает опциональный `agent_id`, идемпотентность ограничена `(agent_id, task_id)`, `GET /runs/{id}` отдаёт `agent_id`; audit `run.created` содержит `agent_id` и сводку снимка без текстов и секретов. |
 | **S2.5a-3** | Schema-driven JSON output: обязательная `output_schema` (JSON Schema draft 2020-12) в Agent Profile линтуется при загрузке (`output_schema_invalid` при ошибке), Pydantic AI динамически строит structured output по снимку схемы (`StructuredDict(validate=True)` + `jsonschema`), невалидный ответ модели возвращается ей на исправление, после retry — `failed`/`invalid_output` с сохранёнными usage/history/error; `output` в API и Postgres JSONB — произвольный валидированный JSON-объект; снимок хранит полную схему и её SHA-256, audit-сводка — только хэш. |
 | **S2.5a-4** | Профильные Tool и модель: Agent Profile выбирает `mcp_servers` и/или `tools`, эффективные Tool — пересечение с git Policy (невыбранный/неизвестный скрыт и не исполняется, `deny`/`human_only`/`require_approval` не ослабляются); MCP-серверы и эндпоинты задаются реестром + `MCP_SERVERS` без захардкоженных имён в ядре; `model` (`name`/`thinking`/`temperature`) задаётся профилем с env-дефолтами, `LLM_BASE_URL`/`LLM_API_KEY` только в env, секреты в профиле отклоняются; снимок и audit `run.created` обогащены моделью, требуемыми серверами и решениями Policy по Tool; `/ready` проверяет `mcp_<server_id>` по выбору профиля контейнера. |
+| **S2.5b-5** | Multi-agent Docker-раскладка: профиль `s2.5` поднимает один generic-образ как `agent-operator` (только он публикует loopback API), `agent-default` и `agent-minimal` во внутренней сети; контейнеры разделяют Postgres/Nacos/MCP, различаются `AGENT_ID`; воркер каждого забирает только `queued` Runs своего `agent_id`; `POST /runs` с `agent_id` маршрутизирует Run целевому контейнеру, идемпотентность ограничена `(agent_id, idempotency_key)`, `GET /runs/{id}` отдаёт `agent_id`; `/ready` каждого контейнера проверяет MCP-серверы его профиля; новый агент добавляется Agent Profile в Nacos + сервисом в compose без правки Python-кода. |
 
 Важно понимать границы текущего состояния:
 
 - **Инструкций и промптов в production-коде нет**: `src/`, `config/`, `examples/` не содержат текстов инструкций, имени `notes_agent`, удалённого единого класса результата заметок и демо-сценария заметок; это проверяет тест-гард `tests/unit/test_no_instructions.py`. Демо-конфигурация заметок (Prompt `notes-base`, Skills `notes-reading`/`knowledge-graph`, Agent Profile `agent.profile.default` с `output_schema`) вводится в Nacos по шагам раздела 3.2. Без профиля/промпта/скилла/валидной схемы в Nacos новый Run не создаётся: возвращается структурированная ошибка `503`, fallback-инструкций и fallback-схемы нет.
 - **Результат Run — произвольный JSON-объект по `output_schema` профиля**: ядро не знает про заметки; другой агент с другой схемой, Prompt/Skills, набором Tool и моделью добавляется только конфигурацией в Nacos. Профиль видит только выбранные им Tool из разрешённых `config/tools.yaml`; профиль без `mcp_servers`/`tools` не видит ни одного Tool. Имена MCP-серверов и их эндпоинты не захардкожены в ядре: серверы перечислены в `config/tools.yaml`, эндпоинты — в env `MCP_SERVERS`.
+- **Multi-agent контейнеры (`s2.5`)**: каждый Agent Profile обслуживается своим Docker-контейнером из одного generic-образа (`AGENT_ID=operator|default|minimal`), наружу на loopback опубликован API только у `agent-operator`; остальные агенты доступны только во внутренней сети. Воркер каждого контейнера выбирает из общей таблицы `runs` только строки своего `agent_id`; чужой Run останется `queued`, пока его контейнер не запущен.
 - Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются**: Run останавливается в `waiting_hitl`, создаётся pending Approval. Одобрение/отклонение и resume Run появятся в S4; снимок ожидающего Run уже сохранён в `runs.profile_snapshot`.
 - Ledger/Lease/read-after-crash — S3; бюджеты, отмена, Langfuse и мини-eval — S5.
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
@@ -48,7 +50,8 @@ LLM_TEMPERATURE=
 
 MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp
 
-# Профиль агента, который обслуживает контейнер по умолчанию (dataId agent.profile.<AGENT_ID>)
+# Профиль агента для одиночных профилей s0-s2 (dataId agent.profile.<AGENT_ID>).
+# В s2.5 каждый сервис сам задаёт AGENT_ID (operator, default, minimal) и забирает только свои Runs.
 AGENT_ID=default
 
 # Nacos — обязательный конфиг-источник новых Runs (локальные примеры из .env.example;
@@ -80,9 +83,9 @@ docker compose --profile s2.5 up -d --build --wait
 docker compose --profile s2.5 ps
 ```
 
-Должны быть healthy пять сервисов: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-runtime`. Профили `s1`/`s2` тоже поднимают `nacos` (он обязателен для новых Runs); `s0` остаётся минимальным и честно `not_ready`.
+Должны быть healthy семь сервисов: `postgres`, `nacos`, `mcp-filesystem`, `mcp-memory`, `agent-operator`, `agent-default`, `agent-minimal`. Все три рантайм-контейнера собраны из одного `resources/agent-runtime/Dockerfile`; `agent-operator` публикует API на loopback и применяет миграции, `agent-default`/`agent-minimal` доступны только во внутренней docker-сети и обрабатывают Runs своих `agent_id`. Профили `s1`/`s2` тоже поднимают `nacos` (он обязателен для новых Runs) и по-прежнему используют один `agent-runtime`; `s0` остаётся минимальным и честно `not_ready`.
 
-Проверка готовности:
+Проверка готовности оператора:
 
 ```powershell
 curl.exe http://127.0.0.1:8000/health
@@ -90,15 +93,24 @@ curl.exe http://127.0.0.1:8000/ready
 uv run runtime health
 ```
 
-Ожидаемый `/ready`:
+Ожидаемый `/ready` оператора (после заведения `agent.profile.operator`, см. 3.2):
 
 ```json
 {"status":"ready","checks":{"database":"ok","mcp_filesystem":"ok","mcp_memory":"ok","nacos":"ok"}}
 ```
 
+Readiness каждого контейнера проверяет Postgres, Nacos и MCP-серверы **своего** профиля (`AGENT_ID`): `agent-operator` (`tools: [read_text_file, search_nodes]`) — оба MCP-сервера, `agent-default` (`filesystem` + `memory`) — оба MCP-сервера, `agent-minimal` (`tools: [search_nodes]`) — `mcp_memory`. Проверить внутренний контейнер без публикации порта:
+
+```powershell
+docker compose --profile s2.5 exec -T agent-minimal python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready').read().decode())"
+# {"status":"ready","checks":{"database":"ok","mcp_memory":"ok","nacos":"ok"}}
+```
+
 Ключи MCP-проверок строятся динамически как `mcp_<server_id>` по серверам, выбранным профилем контейнера (`AGENT_ID`), а не по захардкоженным именам. Если профиль или Nacos недоступны, проверяются все серверы из `MCP_SERVERS`, чтобы отказ Nacos не скрывал состояние MCP.
 
-На хост опубликованы только loopback-порт API `127.0.0.1:8000` и консоль Nacos `127.0.0.1:8080`; Postgres, Client/Admin API Nacos (`8848`), gRPC (`9848`) и MCP-серверы доступны только внутри docker-сети.
+На хост опубликованы только loopback-порт API `127.0.0.1:8000` (только у `agent-operator`) и консоль Nacos `127.0.0.1:8080`; Postgres, Client/Admin API Nacos (`8848`), gRPC (`9848`), MCP-серверы и внутренние агенты (`agent-default`, `agent-minimal`) доступны только внутри docker-сети. `agent-default` и `agent-minimal` слушают 8000 только во внутренней сети (`expose`).
+
+**Добавление нового агента без правки Python-кода:** опубликуйте в Nacos `agent.profile.<new_agent_id>` (и ссылки на нужные Prompt/Skills), затем добавьте в `compose.yml` сервис по образцу `agent-minimal`: тот же `<<: *agent-runtime-common`, `profiles: ["s2.5"]`, `environment` с `AGENT_ID: <new_agent_id>` и `RUN_MIGRATIONS: "false"`, `depends_on: agent-operator: condition: service_healthy`, `expose: ["8000"]` и **без** `ports`. Затем `docker compose --profile s2.5 up -d --wait`. Образ пересобирать не нужно; новый контейнер начнёт забирать только Runs своего `agent_id`.
 
 ### 3.1. Nacos: консоль, доступы, том и сброс
 
@@ -271,17 +283,20 @@ model:
 
 На каждый Run runtime строит structured output Pydantic AI динамически из снимка схемы (`StructuredDict(validate=True)` + `jsonschema`): схема уходит модели параметрами output-tool `final_result`, а `result.output` — валидированный JSON-объект. Невалидный по схеме ответ модели возвращается ей структурированной ошибкой (`json_schema_mismatch`) и повторяется; после исчерпания попыток Run завершается `failed` с `error.code = "invalid_output"` (сообщение про `output_schema`), при этом `message_history`, `usage` и `error` сохраняются. `output` в `GET /runs/{id}` и Postgres JSONB — произвольный валидированный JSON-объект, а не единый класс результата.
 
-**4. Дополнительные агенты и профиль с другой JSON Schema.** Профиль для другого агента — отдельный config `agent.profile.<agent_id>` (dataId с тем же namespace/group). Его можно вызвать через `POST /runs` с `"agent_id": "<agent_id>"` или CLI `runtime run ... --agent <agent_id>`. Профиль контейнера по умолчанию задаётся env `AGENT_ID` (по умолчанию `default`). Если профиль не найден в Nacos — `503` с кодом `agent_profile_not_found` (fallback нет).
+**4. Дополнительные агенты (`minimal`, `operator`) и профиль с другой JSON Schema.** Профиль для другого агента — отдельный config `agent.profile.<agent_id>` (dataId с тем же namespace/group). В multi-agent профиле `s2.5` контейнеры обслуживают фиксированные `agent_id`: `operator` (публичный API), `default` (notes-профиль из шага 3) и `minimal` (второй агент с другой Prompt/Skill/JSON Schema). Чтобы `POST /runs` без `agent_id` и `/ready` оператора работали после запуска compose, заведите также:
 
-Чтобы добавить нового агента с **другой формой результата**, не меняя Python-код: заведите в Nacos отдельные Prompt и Skills (при необходимости), затем опубликуйте `agent.profile.<agent_id>` со своей `output_schema`. Например, минимальный профиль с обязательным полем `answer`:
+- Prompt `minimal-base` (версия `1.0.0`, переменная `question` с default `task`): «Answer {{question}} through the final_result tool.» и Skill `minimal-skill` (ZIP с `SKILL.md`, например «Use the minimal output schema.»);
+- Agent Profile `agent.profile.minimal`:
 
 ```yaml
 id: minimal
-name: Minimal agent
+name: Minimal schema agent
 prompt:
-  key: minimal-prompt
+  key: minimal-base
   label: latest
-skills: []
+skills:
+  - name: minimal-skill
+    label: latest
 output_schema:
   $schema: https://json-schema.org/draft/2020-12/schema
   title: MinimalOutput
@@ -290,11 +305,46 @@ output_schema:
     answer:
       type: string
       minLength: 1
+    confidence:
+      type: number
+      minimum: 0
+      maximum: 1
   required: [answer]
   additionalProperties: false
+tools:
+  - search_nodes
 ```
 
-Отправьте `POST /runs` с `"agent_id": "minimal"` — тот же образ runtime вернёт `output` формы `{"answer": "..."}`, валидированный по этой схеме; `GET /runs/{id}` отдаст именно его. Профили с разными схемами и Prompt/Skills могут работать одновременно в одном стенде, а изменение `output_schema` в Nacos влияет только на новые Runs (снимок уже созданного Run хранит старую схему и `output_schema_sha256`).
+- Agent Profile `agent.profile.operator` (использует уже созданный Prompt `notes-base`; контейнер `agent-operator` публикует API и обрабатывает Runs без явного `agent_id`):
+
+```yaml
+id: operator
+name: Operator agent
+prompt:
+  key: notes-base
+  label: latest
+  variables:
+    notes_dir: /data
+skills: []
+output_schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  title: NotesReport
+  type: object
+  properties:
+    summary: {type: string}
+  required: [summary]
+tools:
+  - read_text_file
+  - search_nodes
+```
+
+(Полный `output_schema` оператора можно взять из профиля `default` шага 3 — важно, чтобы он был валиден по draft 2020-12; `tools: [read_text_file, search_nodes]` даёт readiness обоих MCP-серверов.)
+
+Отправьте `POST /runs` с `"agent_id": "minimal"` (или `"default"`) — Run создастся в общей БД, а обработает его контейнер целевого агента (`agent-minimal` / `agent-default`); `POST /runs` без `agent_id` обрабатывает `agent-operator` по профилю `operator`. Тот же generic-образ возвращает `output` формы, валидированной по схеме профиля; `GET /runs/{id}` отдаёт `agent_id`. Профили с разными схемами и Prompt/Skills работают одновременно в одном стенде, а изменение `output_schema` в Nacos влияет только на новые Runs (снимок уже созданного Run хранит старую схему и `output_schema_sha256`).
+
+**Маршрутизация и разделение воркеров.** `POST /runs {agent_id?, task, idempotency_key}` создаёт Run для `agent_id` (по умолчанию — `AGENT_ID` контейнера, принимающего запрос; у оператора это `operator`). Воркер каждого контейнера в `claim_next_queued` фильтрует `runs` по своему `agent_id`, поэтому чужие Runs не забирает: если остановить `agent-minimal`, его Run останется `queued`, пока контейнер не запустят снова, а Run для `agent-default` тем временем завершится. Повтор того же `idempotency_key` у того же `agent_id` возвращает `200` и тот же Run; одинаковый ключ у разных агентов создаёт разные Runs.
+
+Чтобы добавить третьего агента без правки Python-кода: опубликуйте его Prompt/Skills/`agent.profile.<new_id>` в Nacos и добавьте в `compose.yml` сервис-копию `agent-minimal` с `AGENT_ID: <new_id>` (см. раздел 3).
 
 **5. Автоматизация через API Nacos (контракт консоли).** Те же действия доступны через Console API v3 (`http://127.0.0.1:8080`, логин `POST /v3/auth/user/login`, заголовок `accessToken`):
 
@@ -311,13 +361,13 @@ E2E-тесты (`tests/support/nacos_api.py`) заводят те же демо-
 Перед запуском убедитесь, что демо-конфигурация из раздела 3.2 заведена в Nacos. Без неё `POST /runs` вернёт `503` с кодом `agent_profile_not_found`/`output_schema_invalid`/`prompt_not_found`/`skill_not_found` и Run не создастся.
 
 ```powershell
-uv run runtime run "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты" --key demo-notes-1
+uv run runtime run "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты" --agent default --key demo-notes-1
 uv run runtime status <run_id>
 ```
 
 Команда `runtime run` печатает `run_id` и начальный статус `queued`, затем воркер выполняет Run. В `status` смотрите:
 
-- `agent_id`: профиль агента (`default` для профиля контейнера, если `agent_id` не передан);
+- `agent_id`: профиль агента (`operator` для `s2.5`-оператора, если `agent_id` не передан; для заметок укажите `--agent default` или `"agent_id": "default"` в `POST /runs`);
 - `status`: `queued` → `running` → `completed` (или `failed` с `error`);
 - `output`: произвольный валидированный JSON-объект по `output_schema` профиля (для демо-заметок — `summary`, `entities`, `observations`, `sources` с файлом и цитатой);
 - `usage`: `steps`, `input_tokens`, `output_tokens`, `started_at`.
@@ -330,7 +380,7 @@ uv run runtime status <run_id>
 uv run runtime run "Прочитай заметки в /data и собери сущности и наблюдения про книги, путешествия и рецепты" --key demo-notes-1
 ```
 
-Повторный `POST /runs` с тем же `idempotency_key` в рамках того же `agent_id` вернёт `200` и тот же `run_id`, второй Run не создаётся. Одинаковый `idempotency_key` у разных `agent_id` создаёт разные Runs.
+Повторный `POST /runs` с тем же `idempotency_key` в рамках того же `agent_id` вернёт `200` и тот же `run_id`, второй Run не создаётся. Одинаковый `idempotency_key` у разных `agent_id` создаёт разные Runs. Run для `agent_id=minimal` обрабатывается контейнером `agent-minimal`, а `default` — `agent-default`; при остановленном целевом контейнере Run остаётся `queued` (другие воркеры не имеют права его забрать).
 
 Audit-цепочка чтения:
 
@@ -446,11 +496,11 @@ uv run runtime status <run_id>
 uv run runtime audit <run_id>
 ```
 
-Для возврата к живому DeepSeek уберите временные `LLM_*` из окружения оболочки и пересоздайте `agent-runtime`:
+Для возврата к живому DeepSeek уберите временные `LLM_*` из окружения оболочки и пересоздайте агентские контейнеры `s2.5`:
 
 ```powershell
 Remove-Item Env:LLM_BASE_URL, Env:LLM_API_KEY
-docker compose --profile s2.5 up -d --force-recreate agent-runtime
+docker compose --profile s2.5 up -d --force-recreate agent-operator agent-default agent-minimal
 ```
 
 ## 6. Проверка append-only аудита
@@ -516,7 +566,7 @@ curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
 
 ### CLI
 
-CLI — тонкий HTTP-клиент (можно запускать на хосте через `uv run runtime ...` или внутри контейнера `docker compose exec agent-runtime runtime ...`). Базовый URL задаётся `--url` или `AGENT_RUNTIME_URL`.
+CLI — тонкий HTTP-клиент (можно запускать на хосте через `uv run runtime ...` или внутри контейнера `docker compose --profile s2.5 exec agent-operator runtime ...`; для профилей s0–s2 используется `agent-runtime`). Базовый URL задаётся `--url` или `AGENT_RUNTIME_URL`.
 
 | Команда | Действие |
 |---|---|
@@ -544,7 +594,7 @@ uv run pytest -m e2e          # e2e-тесты против поднятого s
 uv run pytest -m llm          # живой DeepSeek; пропускается без LLM_API_KEY
 ```
 
-E2E-набор проверяет S0, S1, S2, S2.5a-1, S2.5a-2, S2.5a-3 и S2.5a-4: readiness (database, `mcp_<server_id>` по выбору профиля, nacos), валидированный JSON-результат по JSON Schema профиля, идемпотентность (включая область `(agent_id, task_id)`), allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку, запрет `UPDATE`/`DELETE` для роли приложения; Nacos: создание/чтение конфига через Console API, `/ready` `200`; остановку Nacos → `/ready` `503`, `/health` `200` и `503 nacos_unavailable` на `POST /runs`; возврат Nacos → снова `/ready` `200`; Prompt/Skill/Agent Profile через API Nacos (жизненный цикл draft → review → publish, ZIP Skill с `SKILL.md` и опциональным файлом), композицию инструкций в stub, смену Prompt/Schema в Nacos только для новых Runs, закреплённую версию, снимок в `runs.profile_snapshot` (включая `output_schema`, `output_schema_sha256`, `model`, `required_servers` и `tool_decisions`), audit без текстов и полной схемы, `agent_id` в `GET /runs/{id}`, структурированные ошибки отсутствующего/невалидного профиля, схемы (`output_schema_invalid`), промпта, неизвестного сервера/Tool и секретных полей (`agent_profile_invalid`); два Agent Profile с разными JSON Schema и разными Prompt/Skills работают без изменения кода и возвращают `output` своей формы; retry после ошибки схемы и `INVALID_OUTPUT` → `failed`/`invalid_output` с сохранёнными usage/history; рекурсивная/неподдерживаемая схема отклоняется на `POST /runs` с `503`/`output_schema_invalid`; профиль с ограниченным набором Tool и другой моделью (`deepseek-alt-model`, `temperature`, `thinking`) работает, скрытые Tool отсутствуют в запросе к модели, неизвестный/запрещённый Tool не даёт доступа, `require_approval` из профиля не ослабляется, снимок и audit содержат модель и решения Policy по Tool. Юнит-гард `tests/unit/test_no_instructions.py` проверяет отсутствие инструкций, имени `notes_agent` и удалённого `NotesReport`/`domain/reports` в `src/`, `config/` и `examples/`.
+E2E-набор проверяет S0, S1, S2, S2.5a-1, S2.5a-2, S2.5a-3, S2.5a-4 и S2.5b-5: multi-agent compose (`agent-operator`/`agent-default`/`agent-minimal` из одного образа, только оператор публикует loopback-порт), readiness каждого контейнера по его профилю, маршрутизацию `POST /runs` по `agent_id` (включая дефолт оператора и идемпотентность в рамках агента), разделение воркеров (остановленный `agent-minimal` оставляет свой Run `queued`, другие агенты его не забирают), readiness (database, `mcp_<server_id>` по выбору профиля, nacos), валидированный JSON-результат по JSON Schema профиля, идемпотентность (включая область `(agent_id, task_id)`), allowlist инструментов, write → `waiting_hitl`, пустой `memory.jsonl`, pending HITL, структурированный отказ, NUL-санитизацию, audit-цепочку, запрет `UPDATE`/`DELETE` для роли приложения; Nacos: создание/чтение конфига через Console API, `/ready` `200`; остановку Nacos → `/ready` `503`, `/health` `200` и `503 nacos_unavailable` на `POST /runs`; возврат Nacos → снова `/ready` `200`; Prompt/Skill/Agent Profile через API Nacos (жизненный цикл draft → review → publish, ZIP Skill с `SKILL.md` и опциональным файлом), композицию инструкций в stub, смену Prompt/Schema в Nacos только для новых Runs, закреплённую версию, снимок в `runs.profile_snapshot` (включая `output_schema`, `output_schema_sha256`, `model`, `required_servers` и `tool_decisions`), audit без текстов и полной схемы, `agent_id` в `GET /runs/{id}`, структурированные ошибки отсутствующего/невалидного профиля, схемы (`output_schema_invalid`), промпта, неизвестного сервера/Tool и секретных полей (`agent_profile_invalid`); два Agent Profile с разными JSON Schema и разными Prompt/Skills работают без изменения кода и возвращают `output` своей формы; retry после ошибки схемы и `INVALID_OUTPUT` → `failed`/`invalid_output` с сохранёнными usage/history; рекурсивная/неподдерживаемая схема отклоняется на `POST /runs` с `503`/`output_schema_invalid`; профиль с ограниченным набором Tool и другой моделью (`deepseek-alt-model`, `temperature`, `thinking`) работает, скрытые Tool отсутствуют в запросе к модели, неизвестный/запрещённый Tool не даёт доступа, `require_approval` из профиля не ослабляется, снимок и audit содержат модель и решения Policy по Tool. Юнит-гард `tests/unit/test_no_instructions.py` проверяет отсутствие инструкций, имени `notes_agent` и удалённого `NotesReport`/`domain/reports` в `src/`, `config/` и `examples/`.
 
 ## 10. Остановка и сброс
 

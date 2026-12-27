@@ -98,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runner=runner,
         clock=clock,
         config_source=nacos_source,
+        agent_id=default_agent_id,
         poll_interval_s=resolved.worker_poll_interval_s,
     )
     database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)

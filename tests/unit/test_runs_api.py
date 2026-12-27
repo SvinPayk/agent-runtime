@@ -163,7 +163,7 @@ async def test_duplicate_key_after_completion_returns_current_status() -> None:
             "/runs", json={"task": "Read notes", "idempotency_key": "done-key"}
         )
         run_id = RunId(created.json()["run_id"])
-        await harness.repository.claim_next_queued()
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
         finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
         await harness.repository.complete(
             run_id,
@@ -244,7 +244,7 @@ async def test_get_run_exposes_status_usage_output_and_error_fields() -> None:
         run_id = created.json()["run_id"]
         queued = await client.get(f"/runs/{run_id}")
 
-        await harness.repository.claim_next_queued()
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
         finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
         await harness.repository.complete(
             RunId(run_id),
@@ -283,7 +283,7 @@ async def test_get_run_returns_error_details_for_failed_run() -> None:
             "/runs", json={"task": "Read notes", "idempotency_key": "fail-key"}
         )
         run_id = RunId(created.json()["run_id"])
-        await harness.repository.claim_next_queued()
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
         finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
         await harness.repository.fail(
             run_id,

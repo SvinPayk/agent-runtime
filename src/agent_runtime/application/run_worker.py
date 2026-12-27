@@ -17,6 +17,7 @@ from agent_runtime.application.ports import (
     ConfigurationSource,
     RunRepository,
 )
+from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.runs import JsonValue, Run, RunError, RunUsage
 from agent_runtime.domain.tools import ToolSelection
 
@@ -40,17 +41,20 @@ class RunWorker:
         runner: AgentRunner,
         clock: Clock,
         config_source: ConfigurationSource,
+        *,
+        agent_id: AgentId,
         poll_interval_s: float = 0.25,
     ) -> None:
         self._repository = repository
         self._runner = runner
         self._clock = clock
         self._config_source = config_source
+        self._agent_id = agent_id
         self._poll_interval_s = poll_interval_s
 
     async def process_next(self) -> bool:
-        """Claim and execute one queued Run; return False when the queue is empty."""
-        run = await self._repository.claim_next_queued()
+        """Claim and execute one queued Run of this worker's agent; False when none queued."""
+        run = await self._repository.claim_next_queued(agent_id=self._agent_id)
         if run is None:
             return False
 

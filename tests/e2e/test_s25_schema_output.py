@@ -19,12 +19,14 @@ from tests.support.e2e import wait_terminal as _wait_terminal
 from tests.support.fixtures import (
     DEMO_PROMPT_KEY,
     DEMO_PROMPT_MARKER,
+    MINIMAL_AGENT_ID,
     MINIMAL_OUTPUT_SCHEMA,
     MINIMAL_OUTPUT_SCHEMA_V2,
+    MINIMAL_PROMPT_MARKER,
+    MINIMAL_SKILL_MARKER,
     NOTES_OUTPUT_SCHEMA,
     assert_valid_output,
     build_profile_yaml,
-    demo_skill_markdown,
 )
 from tests.support.llm_stub import MINIMAL_ARGS, RunningStub, start_stub
 from tests.support.nacos_api import NacosConsoleApi
@@ -54,7 +56,12 @@ def _submit(
     task: str,
     agent_id: str | None = None,
 ) -> httpx.Response:
-    return submit_run(client, task=task, agent_id=agent_id, key_prefix="e2e-schema")
+    return submit_run(
+        client,
+        task=task,
+        agent_id=agent_id if agent_id is not None else "default",
+        key_prefix="e2e-schema",
+    )
 
 
 def _history_and_usage_from_db(run_id: str) -> tuple[int, int, int]:
@@ -70,97 +77,60 @@ def _history_and_usage_from_db(run_id: str) -> tuple[int, int, int]:
 
 
 def test_two_profiles_with_different_schemas_and_instructions_run_without_code_changes(
-    stub: RunningStub, nacos_api: NacosConsoleApi
+    stub: RunningStub,
 ) -> None:
-    suffix = uuid4().hex[:8]
-    prompt_key = f"minimal-prompt-{suffix}"
-    skill_name = f"minimal-skill-{suffix}"
-    agent_id = f"minimal-agent-{suffix}"
-    prompt_marker = f"MINIMAL_PROMPT_MARKER_{suffix}"
-    skill_marker = f"MINIMAL_SKILL_MARKER_{suffix}"
-    prompt_template = prompt_marker + ": answer {{question}} through the final_result tool."
-    skill_md = demo_skill_markdown(
-        skill_name,
-        "Minimal profile skill",
-        f"{skill_marker}: use the minimal output schema.",
-        version="1.0.0",
-    )
-    cleanup_prompt = False
-    cleanup_skill = False
-    try:
-        nacos_api.create_and_publish_prompt(
-            prompt_key,
-            version="1.0.0",
-            template=prompt_template,
-            variables=[
-                {"name": "question", "defaultValue": "task", "description": "question to answer"}
-            ],
-            description="Minimal profile prompt",
+    with _client() as client:
+        notes_submitted = _submit(
+            client, task="Read the notes in /data and build the notes report."
         )
-        cleanup_prompt = True
-        nacos_api.create_and_publish_skill(skill_name, skill_md, version="1.0.0")
-        cleanup_skill = True
-        nacos_api.publish_config(
-            f"agent.profile.{agent_id}",
-            build_profile_yaml(
-                agent_id=agent_id,
-                name="Minimal schema agent",
-                prompt={"key": prompt_key, "label": "latest"},
-                skills=[{"name": skill_name, "label": "latest"}],
-                output_schema=MINIMAL_OUTPUT_SCHEMA,
-            ),
+        assert notes_submitted.status_code == 202, notes_submitted.text
+        notes_id = str(cast(dict[str, object], notes_submitted.json())["run_id"])
+        notes_terminal = _wait_terminal(client, notes_id)
+        notes_requests = stub.state.snapshot()
+
+        stub.state.reset()
+        minimal_submitted = _submit(
+            client,
+            task="MINIMAL_OUTPUT: answer with the minimal schema.",
+            agent_id=MINIMAL_AGENT_ID,
         )
+        assert minimal_submitted.status_code == 202, minimal_submitted.text
+        minimal_id = str(cast(dict[str, object], minimal_submitted.json())["run_id"])
+        minimal_terminal = _wait_terminal(client, minimal_id)
+        minimal_requests = stub.state.snapshot()
+        notes_audit = _audit(client, notes_id)
+        minimal_audit = _audit(client, minimal_id)
 
-        with _client() as client:
-            notes_submitted = _submit(
-                client, task="Read the notes in /data and build the notes report."
-            )
-            assert notes_submitted.status_code == 202, notes_submitted.text
-            notes_id = str(cast(dict[str, object], notes_submitted.json())["run_id"])
-            notes_terminal = _wait_terminal(client, notes_id)
-            notes_requests = stub.state.snapshot()
+    assert notes_terminal["status"] == "completed", notes_terminal
+    assert notes_terminal["agent_id"] == "default"
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, notes_terminal["output"])
+    assert minimal_terminal["status"] == "completed", minimal_terminal
+    assert minimal_terminal["agent_id"] == MINIMAL_AGENT_ID
+    assert_valid_output(MINIMAL_OUTPUT_SCHEMA, minimal_terminal["output"])
+    minimal_output = cast(dict[str, object], minimal_terminal["output"])
+    assert minimal_output["answer"] == MINIMAL_ARGS["answer"]
+    assert "summary" not in minimal_output
 
-            stub.state.reset()
-            minimal_submitted = _submit(
-                client,
-                task="MINIMAL_OUTPUT: answer with the minimal schema.",
-                agent_id=agent_id,
-            )
-            assert minimal_submitted.status_code == 202, minimal_submitted.text
-            minimal_id = str(cast(dict[str, object], minimal_submitted.json())["run_id"])
-            minimal_terminal = _wait_terminal(client, minimal_id)
-            minimal_requests = stub.state.snapshot()
+    notes_instructions = _instruction_text(notes_requests[0])
+    assert DEMO_PROMPT_MARKER in notes_instructions
+    minimal_instructions = _instruction_text(minimal_requests[0])
+    assert MINIMAL_PROMPT_MARKER in minimal_instructions
+    assert MINIMAL_SKILL_MARKER in minimal_instructions
+    assert DEMO_PROMPT_MARKER not in minimal_instructions
 
-        assert notes_terminal["status"] == "completed", notes_terminal
-        assert_valid_output(NOTES_OUTPUT_SCHEMA, notes_terminal["output"])
-        assert minimal_terminal["status"] == "completed", minimal_terminal
-        assert_valid_output(MINIMAL_OUTPUT_SCHEMA, minimal_terminal["output"])
-        minimal_output = cast(dict[str, object], minimal_terminal["output"])
-        assert minimal_output["answer"] == MINIMAL_ARGS["answer"]
-        assert "summary" not in minimal_output
+    minimal_request_text = json.dumps(minimal_requests[0], ensure_ascii=False)
+    assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" in minimal_request_text
+    assert '"answer"' in minimal_request_text
+    assert '"summary"' not in minimal_request_text
+    notes_request_text = json.dumps(notes_requests[0], ensure_ascii=False)
+    assert '"sources"' in notes_request_text
+    assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" not in notes_request_text
 
-        notes_instructions = _instruction_text(notes_requests[0])
-        assert DEMO_PROMPT_MARKER in notes_instructions
-        minimal_instructions = _instruction_text(minimal_requests[0])
-        assert prompt_marker in minimal_instructions
-        assert skill_marker in minimal_instructions
-        assert DEMO_PROMPT_MARKER not in minimal_instructions
-
-        minimal_request_text = json.dumps(minimal_requests[0], ensure_ascii=False)
-        assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" in minimal_request_text
-        assert '"answer"' in minimal_request_text
-        assert '"summary"' not in minimal_request_text
-        notes_request_text = json.dumps(notes_requests[0], ensure_ascii=False)
-        assert '"sources"' in notes_request_text
-    finally:
-        with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
-        if cleanup_skill:
-            with contextlib.suppress(Exception):
-                nacos_api.delete_skill(skill_name)
-        if cleanup_prompt:
-            with contextlib.suppress(Exception):
-                nacos_api.delete_prompt(prompt_key)
+    notes_created = cast(dict[str, object], notes_audit[0]["payload"])
+    minimal_created = cast(dict[str, object], minimal_audit[0]["payload"])
+    assert notes_created["agent_id"] == "default"
+    assert minimal_created["agent_id"] == MINIMAL_AGENT_ID
+    assert notes_created["profile_snapshot"] != minimal_created["profile_snapshot"]
 
 
 def test_schema_validation_retry_and_exhausted_invalid_output(stub: RunningStub) -> None:
@@ -208,8 +178,7 @@ def test_schema_validation_retry_and_exhausted_invalid_output(stub: RunningStub)
 def test_editing_output_schema_changes_only_new_runs_and_snapshots_include_schema_hash(
     stub: RunningStub, nacos_api: NacosConsoleApi
 ) -> None:
-    suffix = uuid4().hex[:8]
-    agent_id = f"e2e-schema-edit-{suffix}"
+    agent_id = MINIMAL_AGENT_ID
     try:
         nacos_api.publish_config(
             f"agent.profile.{agent_id}",
@@ -291,7 +260,7 @@ def test_editing_output_schema_changes_only_new_runs_and_snapshots_include_schem
         assert "MINIMAL_OUTPUT_SCHEMA_MARKER_V1" not in second_request_text
     finally:
         with contextlib.suppress(Exception):
-            nacos_api.delete_config(f"agent.profile.{agent_id}")
+            nacos_api.restore_demo_profile(agent_id)
 
 
 @pytest.mark.parametrize(

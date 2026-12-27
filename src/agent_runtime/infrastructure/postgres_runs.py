@@ -230,11 +230,14 @@ class PostgresRunRepository:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
 
-    async def claim_next_queued(self) -> Run | None:
-        """Atomically claim the oldest queued Run and mark it running."""
+    async def claim_next_queued(self, *, agent_id: AgentId) -> Run | None:
+        """Atomically claim the oldest queued Run of one agent and mark it running."""
         next_queued = (
             select(runs_table.c.id)
-            .where(runs_table.c.status == RunStatus.QUEUED.value)
+            .where(
+                runs_table.c.status == RunStatus.QUEUED.value,
+                runs_table.c.agent_id == str(agent_id),
+            )
             .order_by(runs_table.c.created_at, runs_table.c.id)
             .limit(1)
             .with_for_update(skip_locked=True)

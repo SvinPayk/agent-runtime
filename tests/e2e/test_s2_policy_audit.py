@@ -99,7 +99,14 @@ def _wait_for_status(
 
 
 def _submit(client: httpx.Client, task: str) -> str:
-    response = client.post("/runs", json={"task": task, "idempotency_key": f"e2e-s2-{uuid4().hex}"})
+    response = client.post(
+        "/runs",
+        json={
+            "task": task,
+            "idempotency_key": f"e2e-s2-{uuid4().hex}",
+            "agent_id": "default",
+        },
+    )
     assert response.status_code == 202, response.text
     return str(cast(dict[str, object], response.json())["run_id"])
 
