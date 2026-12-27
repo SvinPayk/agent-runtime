@@ -22,6 +22,14 @@ from agent_runtime.domain.runs import JsonValue, Run, RunError, RunUsage
 logger = logging.getLogger(__name__)
 
 
+def _execution_error_details(
+    exc: AgentExecutionError | ConfigurationUnavailableError,
+) -> tuple[JsonValue | None, RunUsage | None]:
+    if isinstance(exc, AgentExecutionError):
+        return exc.message_history, exc.usage
+    return None, None
+
+
 class RunWorker:
     """Claims queued Runs, executes the agent and persists the outcome."""
 
@@ -69,8 +77,7 @@ class RunWorker:
             await self._requeue_after_cancel(run)
             raise
         except (AgentExecutionError, ConfigurationUnavailableError) as exc:
-            message_history = exc.message_history if isinstance(exc, AgentExecutionError) else None
-            usage = exc.usage if isinstance(exc, AgentExecutionError) else None
+            message_history, usage = _execution_error_details(exc)
             await self._fail(
                 run,
                 error=RunError(code=exc.code, message=exc.message),

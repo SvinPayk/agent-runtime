@@ -53,7 +53,6 @@ def test_accepts_supported_constraints_refs_arrays_and_annotations() -> None:
                 "minLength": 1,
                 "maxLength": 20,
                 "pattern": r"^[a-z]+$",
-                "format": "hostname",
                 "default": "demo",
                 "examples": ["demo"],
             },
@@ -217,6 +216,13 @@ def test_rejects_non_object_roots_type_lists_and_foreign_dialects(
                 "unevaluatedItems": False,
             },
             "unevaluatedItems",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"x": {"type": "string", "format": "email"}},
+            },
+            "format",
         ),
         ({"type": "object", "properties": {"x": {"oneOf": [{"type": "string"}]}}}, "oneOf"),
         ({"type": "object", "properties": {"x": {"anyOf": [{"type": "string"}]}}}, "anyOf"),

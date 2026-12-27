@@ -4,10 +4,11 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import NewType, cast
 
-from agent_runtime.domain.json import JsonValue, to_json_value
+from agent_runtime.domain.json import JsonValue, to_json_object
 
 AgentId = NewType("AgentId", str)
 
@@ -113,6 +114,10 @@ class ProfileSnapshot:
     instructions: str
     output_schema: dict[str, JsonValue]
     output_schema_sha256: str
+
+    def __post_init__(self) -> None:
+        # Keep callers' schema structures from mutating a frozen snapshot after construction.
+        object.__setattr__(self, "output_schema", deepcopy(self.output_schema))
 
     @property
     def digest(self) -> str:
@@ -220,12 +225,9 @@ def _optional_str(value: object, field: str) -> str | None:
 
 def _require_json_object(value: object, field: str) -> dict[str, JsonValue]:
     try:
-        converted = to_json_value(value)
+        return to_json_object(value)
     except ValueError as exc:
         raise ValueError(f"profile_snapshot.{field} must be a JSON object: {exc}") from exc
-    if not isinstance(converted, dict):
-        raise ValueError(f"profile_snapshot.{field} must be a JSON object")
-    return cast(dict[str, JsonValue], converted)
 
 
 def profile_snapshot_from_json(value: object) -> ProfileSnapshot:

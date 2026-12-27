@@ -104,7 +104,13 @@ class NacosConfigClient:
         self._username = username
         self._password = password
         self._timeout_s = timeout_s
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(timeout_s), transport=transport)
+        # Do not reuse idle sockets: a Nacos restart must not leave the readiness/worker loop
+        # talking to a stale pooled connection.
+        self._http = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_s),
+            transport=transport,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
         self._token: str | None = None
         self._token_expires_at = 0.0
         self._token_lock = asyncio.Lock()

@@ -22,6 +22,14 @@ def to_json_value(value: object) -> JsonValue:
     raise ValueError(f"value of type {type(value).__name__} is not JSON-serializable")
 
 
+def to_json_object(value: object) -> dict[str, JsonValue]:
+    """Validate that a value is a JSON object and return it typed as a JsonValue dict."""
+    converted = to_json_value(value)
+    if not isinstance(converted, dict):
+        raise ValueError("expected a JSON object")
+    return cast(dict[str, JsonValue], converted)
+
+
 def sanitize_json_value(value: JsonValue) -> JsonValue:
     """Strip NUL characters from every string and key so jsonb accepts the value."""
     if isinstance(value, str):

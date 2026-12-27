@@ -150,8 +150,7 @@ class PydanticAIAgentRunner:
         except UnexpectedModelBehavior as exc:
             raise _execution_error(
                 "invalid_output",
-                "Model output did not satisfy the Agent Profile output_schema after retries: "
-                f"{exc.message}",
+                "Model output did not match the Agent Profile output_schema after retries",
                 exc,
             ) from exc
         except AgentRunError as exc:

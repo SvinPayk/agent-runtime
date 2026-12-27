@@ -263,6 +263,38 @@ async def test_process_next_fails_legacy_run_without_snapshot_without_fallback()
     assert config.availability_checks == 0
 
 
+async def test_process_next_fails_legacy_run_and_still_processes_next_valid_queued_run() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    legacy_id = await _enqueue(repository, clock, "legacy-head-key")
+    repository.runs_by_id[legacy_id] = replace(
+        repository.runs_by_id[legacy_id], profile_snapshot=None
+    )
+    valid_id = await _enqueue(repository, clock, "valid-next-key")
+    runner = ScriptedRunner(
+        outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[],
+            usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
+        )
+    )
+    worker = RunWorker(repository, runner, clock, FakeConfigSource())
+
+    assert await worker.process_next() is True
+    legacy_failed = repository.runs_by_id[legacy_id]
+    assert legacy_failed.status is RunStatus.FAILED
+    assert legacy_failed.output is None
+    assert legacy_failed.error is not None
+    assert legacy_failed.error.code == "run_snapshot_missing"
+    assert runner.tasks == []
+
+    assert await worker.process_next() is True
+    valid_completed = repository.runs_by_id[valid_id]
+    assert valid_completed.status is RunStatus.COMPLETED
+    assert valid_completed.output == VALID_REPORT
+    assert [task.run_id for task in runner.tasks] == [valid_id]
+
+
 async def test_process_next_returns_false_when_queue_is_empty() -> None:
     clock = FakeClock()
     repository = InMemoryRunRepository(clock)

@@ -101,7 +101,12 @@ class NacosConsoleApi:
         self._username = username
         self._password = password
         self._token: str | None = None
-        self._http = httpx.Client(timeout=timeout_s)
+        # E2E tests restart the Nacos container mid-session; never reuse a pooled connection
+        # that may have gone stale across the restart.
+        self._http = httpx.Client(
+            timeout=timeout_s,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
 
     @classmethod
     def from_env(cls) -> NacosConsoleApi:

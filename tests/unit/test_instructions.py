@@ -1,5 +1,7 @@
 """Pure domain tests: deterministic instruction composition, prompt variables and snapshots."""
 
+from typing import cast
+
 import pytest
 
 from agent_runtime.domain.agent_config import (
@@ -154,3 +156,33 @@ def test_profile_snapshot_json_roundtrip_keeps_versions_hashes_and_instructions(
     assert isinstance(prompt, dict)
     assert prompt["version"] == "1.0.0"
     assert prompt["sha256"] == "prompt-hash"
+
+
+def test_profile_snapshot_copies_output_schema_from_caller_mutation() -> None:
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+    }
+    snapshot = _snapshot(output_schema=schema)
+
+    schema["required"] = ["answer"]
+    properties = cast(dict[str, JsonValue], schema["properties"])
+    answer = cast(dict[str, JsonValue], properties["answer"])
+    answer["type"] = "number"
+
+    assert snapshot.output_schema == {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+    }
+
+
+def test_profile_snapshot_from_json_requires_output_schema_fields() -> None:
+    payload = profile_snapshot_to_json(_snapshot())
+
+    without_schema = {key: value for key, value in payload.items() if key != "output_schema"}
+    with pytest.raises(ValueError, match="output_schema"):
+        profile_snapshot_from_json(without_schema)
+
+    without_hash = {key: value for key, value in payload.items() if key != "output_schema_sha256"}
+    with pytest.raises(ValueError, match="output_schema_sha256"):
+        profile_snapshot_from_json(without_hash)
