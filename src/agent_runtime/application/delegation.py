@@ -1,14 +1,17 @@
 """Application delegation service: resolve Nacos Agent Profiles and delegate via A2A."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from agent_runtime.application.agent_config import parse_agent_card_url
 from agent_runtime.application.errors import (
+    CHILD_WAITING_HITL_MESSAGE,
     A2ADelegationProtocolError,
     A2ADelegationTransportError,
     AgentConfigurationError,
     ConfigurationUnavailableError,
+    DelegationErrorCode,
+    DelegationHitlPendingError,
 )
 from agent_runtime.application.ports import (
     A2ADelegationClient,
@@ -32,7 +35,7 @@ from agent_runtime.domain.agent_config import (
     validate_agent_card_url_template,
 )
 from agent_runtime.domain.json import JsonValue
-from agent_runtime.domain.runs import RunId
+from agent_runtime.domain.runs import RunId, RunStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,149 @@ class DelegationTarget:
 
     agent_id: AgentId
     card_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationError:
+    """Typed error payload of one failed delegation Tool result."""
+
+    code: DelegationErrorCode
+    message: str
+    child_error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationOutcome:
+    """Typed result of one delegation call, serializable to the Tool JSON contract."""
+
+    ok: bool
+    agent_id: str | None
+    child_run_id: RunId | None = None
+    status: RunStatus | None = None
+    output: dict[str, JsonValue] | None = None
+    error: DelegationError | None = None
+
+    @classmethod
+    def failure(
+        cls,
+        *,
+        agent_id: str | None,
+        code: DelegationErrorCode,
+        message: str,
+        child_run_id: RunId | None = None,
+        status: RunStatus | None = None,
+        child_error_code: str | None = None,
+    ) -> "DelegationOutcome":
+        """Build a failed outcome with a structured error for the model."""
+        return cls(
+            ok=False,
+            agent_id=agent_id,
+            child_run_id=child_run_id,
+            status=status,
+            error=DelegationError(
+                code=code,
+                message=message,
+                child_error_code=child_error_code,
+            ),
+        )
+
+    @property
+    def is_waiting_hitl(self) -> bool:
+        """Whether the child paused waiting for human input and the parent must pause."""
+        return (
+            not self.ok
+            and self.error is not None
+            and self.error.code is DelegationErrorCode.CHILD_WAITING_HITL
+        )
+
+    def hitl_pending_error(self) -> DelegationHitlPendingError | None:
+        """Return the pause error for a waiting child outcome, or None for other outcomes."""
+        if not self.is_waiting_hitl:
+            return None
+        if self.error is None or self.child_run_id is None:
+            raise ValueError("child_waiting_hitl outcome requires an error and child_run_id")
+        if self.agent_id is None or self.status is None:
+            raise ValueError("child_waiting_hitl outcome requires agent_id and status")
+        return DelegationHitlPendingError(
+            agent_id=AgentId(self.agent_id),
+            child_run_id=self.child_run_id,
+            status=self.status,
+            message=self.error.message,
+        )
+
+    def audit_details(self, *, target_agent_id: str) -> dict[str, object]:
+        """Build the parent ``tool.called`` audit payload from typed outcome fields."""
+        details: dict[str, object] = {
+            "target_agent_id": target_agent_id,
+            "delegation_ok": self.ok,
+        }
+        if self.child_run_id is not None:
+            details["task_id"] = str(self.child_run_id)
+            details["child_run_id"] = str(self.child_run_id)
+        if self.status is not None:
+            details["child_status"] = self.status.value
+        if self.error is not None:
+            details["error_code"] = self.error.code.value
+        return details
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Serialize to the existing structured Tool result JSON contract."""
+        result: dict[str, JsonValue] = {"ok": self.ok}
+        if self.agent_id is not None:
+            result["agent_id"] = self.agent_id
+        if self.child_run_id is not None:
+            result["task_id"] = str(self.child_run_id)
+            result["child_run_id"] = str(self.child_run_id)
+        if self.status is not None:
+            result["status"] = self.status.value
+        if self.output is not None:
+            result["output"] = self.output
+        if self.error is not None:
+            error: dict[str, JsonValue] = {
+                "code": self.error.code.value,
+                "message": self.error.message,
+            }
+            if self.error.child_error_code is not None:
+                error["child_error_code"] = self.error.child_error_code
+            result["error"] = error
+        return result
+
+
+DELEGATION_HITL_MARKER_KEY = "delegation_hitl"
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationHitlMarker:
+    """Minimal conversation marker persisted when the parent pauses on a waiting child."""
+
+    agent_id: AgentId
+    child_run_id: RunId
+    status: RunStatus
+    code: DelegationErrorCode
+    message: str
+
+    @classmethod
+    def from_error(cls, error: DelegationHitlPendingError) -> "DelegationHitlMarker":
+        """Capture the typed pause error fields for durable parent conversation storage."""
+        return cls(
+            agent_id=error.agent_id,
+            child_run_id=error.child_run_id,
+            status=error.status,
+            code=error.code,
+            message=error.message,
+        )
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Serialize under the stable ``delegation_hitl`` conversation key."""
+        return {
+            DELEGATION_HITL_MARKER_KEY: {
+                "agent_id": str(self.agent_id),
+                "child_run_id": str(self.child_run_id),
+                "status": self.status.value,
+                "code": self.code.value,
+                "message": self.message,
+            }
+        }
 
 
 class DelegationTargetResolver:
@@ -103,46 +249,52 @@ class DelegationService:
         agent_id: str,
         task: str,
         idempotency_key: str | None = None,
-    ) -> dict[str, JsonValue]:
-        """Delegate a task to one target agent and return a structured Tool result."""
+    ) -> DelegationOutcome:
+        """Delegate a task to one target agent and return a typed Tool outcome."""
         try:
             target_agent = parse_agent_id(agent_id)
         except InvalidAgentIdError as exc:
-            return _error_result(
+            return DelegationOutcome.failure(
                 agent_id=agent_id,
-                code="invalid_agent_id",
+                code=DelegationErrorCode.INVALID_AGENT_ID,
                 message=str(exc),
             )
         try:
             normalized_task = normalize_delegation_task(task)
         except ValueError as exc:
-            return _error_result(
+            return DelegationOutcome.failure(
                 agent_id=str(target_agent),
-                code="invalid_task",
+                code=DelegationErrorCode.INVALID_TASK,
                 message=str(exc),
             )
         if idempotency_key is None:
-            return _error_result(
+            return DelegationOutcome.failure(
                 agent_id=str(target_agent),
-                code="invalid_idempotency_key",
+                code=DelegationErrorCode.INVALID_IDEMPOTENCY_KEY,
                 message="idempotency_key is required for delegation",
             )
         try:
             caller_key = validate_delegation_idempotency_key(idempotency_key)
         except ValueError as exc:
-            return _error_result(
+            return DelegationOutcome.failure(
                 agent_id=str(target_agent),
-                code="invalid_idempotency_key",
+                code=DelegationErrorCode.INVALID_IDEMPOTENCY_KEY,
                 message=str(exc),
             )
         try:
             target = await self._resolver.resolve(target_agent)
         except ConfigurationUnavailableError as exc:
-            return _error_result(
-                agent_id=str(target_agent), code="nacos_unavailable", message=exc.message
+            return DelegationOutcome.failure(
+                agent_id=str(target_agent),
+                code=DelegationErrorCode.NACOS_UNAVAILABLE,
+                message=exc.message,
             )
         except AgentConfigurationError as exc:
-            return _error_result(agent_id=str(target_agent), code=exc.code, message=exc.message)
+            return DelegationOutcome.failure(
+                agent_id=str(target_agent),
+                code=DelegationErrorCode(exc.code),
+                message=exc.message,
+            )
 
         key = derive_delegation_key(
             parent_run_id=parent_run_id, agent_id=target_agent, idempotency_key=caller_key
@@ -158,109 +310,75 @@ class DelegationService:
                 },
             )
         except A2ADelegationTransportError as exc:
-            return _error_result(
-                agent_id=str(target_agent), code="a2a_unavailable", message=str(exc)
+            return DelegationOutcome.failure(
+                agent_id=str(target_agent),
+                code=DelegationErrorCode.A2A_UNAVAILABLE,
+                message=str(exc),
             )
         except A2ADelegationProtocolError as exc:
-            return _error_result(
-                agent_id=str(target_agent), code="a2a_protocol_error", message=str(exc)
+            return DelegationOutcome.failure(
+                agent_id=str(target_agent),
+                code=DelegationErrorCode.A2A_PROTOCOL_ERROR,
+                message=str(exc),
             )
-        return _result_json(target_agent, result)
+        return _outcome_from_a2a_result(target_agent, result)
 
 
-def _result_envelope(
-    *,
-    ok: bool,
-    agent_id: str | None,
-    task_id: str | None = None,
-    status: str | None = None,
-) -> dict[str, JsonValue]:
-    result: dict[str, JsonValue] = {"ok": ok}
-    if agent_id is not None:
-        result["agent_id"] = agent_id
-    if task_id is not None:
-        result["task_id"] = task_id
-        result["child_run_id"] = task_id
-    if status is not None:
-        result["status"] = status
-    return result
-
-
-def _error_result(
-    *,
-    agent_id: str | None,
-    code: str,
-    message: str,
-    task_id: str | None = None,
-    status: str | None = None,
-    extra_error: Mapping[str, JsonValue] | None = None,
-) -> dict[str, JsonValue]:
-    error: dict[str, JsonValue] = {"code": code, "message": message}
-    if extra_error is not None:
-        error.update(extra_error)
-    result = _result_envelope(ok=False, agent_id=agent_id, task_id=task_id, status=status)
-    result["error"] = error
-    return result
-
-
-def _result_json(
+def _outcome_from_a2a_result(
     target_agent: AgentId, delegation_result: A2ADelegationResult
-) -> dict[str, JsonValue]:
-    status = a2a_state_to_run_status(delegation_result.state).value
+) -> DelegationOutcome:
+    status = a2a_state_to_run_status(delegation_result.state)
+    child_run_id = RunId(delegation_result.task_id)
     if delegation_result.state is A2ATaskState.COMPLETED:
         if delegation_result.output is None:
-            return _error_result(
+            return DelegationOutcome.failure(
                 agent_id=str(target_agent),
-                code="invalid_child_output",
+                code=DelegationErrorCode.INVALID_CHILD_OUTPUT,
                 message="Delegated Run completed without a JSON object output artifact",
-                task_id=delegation_result.task_id,
+                child_run_id=child_run_id,
                 status=status,
             )
-        result = _result_envelope(
+        return DelegationOutcome(
             ok=True,
             agent_id=str(target_agent),
-            task_id=delegation_result.task_id,
+            child_run_id=child_run_id,
             status=status,
+            output=delegation_result.output,
         )
-        result["output"] = delegation_result.output
-        return result
     if delegation_result.state is A2ATaskState.FAILED:
         message = (
             delegation_result.error_message
             or delegation_result.error_code
             or "Delegated Run failed"
         )
-        extra: dict[str, JsonValue] = {}
-        if delegation_result.error_code is not None:
-            extra["child_error_code"] = delegation_result.error_code
-        return _error_result(
+        return DelegationOutcome.failure(
             agent_id=str(target_agent),
-            code="child_failed",
+            code=DelegationErrorCode.CHILD_FAILED,
             message=message,
-            task_id=delegation_result.task_id,
+            child_run_id=child_run_id,
             status=status,
-            extra_error=extra,
+            child_error_code=delegation_result.error_code,
         )
     if delegation_result.state is A2ATaskState.INPUT_REQUIRED:
-        return _error_result(
+        return DelegationOutcome.failure(
             agent_id=str(target_agent),
-            code="child_waiting_hitl",
-            message="Delegated Run is waiting for human input (approval required).",
-            task_id=delegation_result.task_id,
+            code=DelegationErrorCode.CHILD_WAITING_HITL,
+            message=CHILD_WAITING_HITL_MESSAGE,
+            child_run_id=child_run_id,
             status=status,
         )
     if delegation_result.state is A2ATaskState.CANCELED:
-        return _error_result(
+        return DelegationOutcome.failure(
             agent_id=str(target_agent),
-            code="child_cancelled",
+            code=DelegationErrorCode.CHILD_CANCELLED,
             message="Delegated Run was cancelled",
-            task_id=delegation_result.task_id,
+            child_run_id=child_run_id,
             status=status,
         )
-    return _error_result(
+    return DelegationOutcome.failure(
         agent_id=str(target_agent),
-        code="child_incomplete",
+        code=DelegationErrorCode.CHILD_INCOMPLETE,
         message=f"Delegated Run ended in non-outcome state {delegation_result.state.value}",
-        task_id=delegation_result.task_id,
+        child_run_id=child_run_id,
         status=status,
     )

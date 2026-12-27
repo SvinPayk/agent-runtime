@@ -1,60 +1,16 @@
 """Runtime-owned Pydantic AI Tools (not backed by an MCP Server)."""
 
-from typing import cast
-
 from pydantic_ai import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
-from agent_runtime.application.delegation import DelegationService
-from agent_runtime.application.errors import DelegationHitlPendingError
+from agent_runtime.application.delegation import DelegationOutcome, DelegationService
+from agent_runtime.application.errors import DelegationErrorCode
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps
 
 DELEGATE_TOOL_NAME = "delegate_to_agent"
 DELEGATE_TOOLSET_ID = "runtime"
-
-
-def _delegation_audit_details(*, agent_id: str, result: dict[str, JsonValue]) -> dict[str, object]:
-    details: dict[str, object] = {
-        "target_agent_id": agent_id,
-        "delegation_ok": result.get("ok") is True,
-    }
-    for result_key, audit_key in (
-        ("task_id", "task_id"),
-        ("child_run_id", "child_run_id"),
-        ("status", "child_status"),
-    ):
-        value = result.get(result_key)
-        if isinstance(value, str):
-            details[audit_key] = value
-    error = result.get("error")
-    if isinstance(error, dict):
-        code = cast(dict[str, JsonValue], error).get("code")
-        if isinstance(code, str):
-            details["error_code"] = code
-    return details
-
-
-def _child_waiting_hitl_error(result: dict[str, JsonValue]) -> DelegationHitlPendingError | None:
-    if result.get("ok") is not False:
-        return None
-    raw_error = result.get("error")
-    if not isinstance(raw_error, dict):
-        return None
-    error = cast(dict[str, JsonValue], raw_error)
-    if error.get("code") != "child_waiting_hitl":
-        return None
-    agent_id = result.get("agent_id")
-    task_id = result.get("task_id")
-    status = result.get("status")
-    message = error.get("message")
-    return DelegationHitlPendingError(
-        agent_id=agent_id if isinstance(agent_id, str) else "",
-        task_id=task_id if isinstance(task_id, str) else None,
-        status=status if isinstance(status, str) else "waiting_hitl",
-        message=message if isinstance(message, str) else None,
-    )
 
 
 def build_runtime_toolset(
@@ -83,16 +39,13 @@ def build_runtime_toolset(
             return refusal.to_json()
         resolved_key = idempotency_key if idempotency_key is not None else ctx.tool_call_id
         if delegation is None:
-            result: dict[str, JsonValue] = {
-                "ok": False,
-                "agent_id": agent_id,
-                "error": {
-                    "code": "delegation_unavailable",
-                    "message": "Delegation service is not configured in this runtime.",
-                },
-            }
+            outcome = DelegationOutcome.failure(
+                agent_id=agent_id,
+                code=DelegationErrorCode.DELEGATION_UNAVAILABLE,
+                message="Delegation service is not configured in this runtime.",
+            )
         else:
-            result = await delegation.delegate(
+            outcome = await delegation.delegate(
                 parent_run_id=ctx.deps.run_id,
                 agent_id=agent_id,
                 task=task,
@@ -102,11 +55,11 @@ def build_runtime_toolset(
             run_id=ctx.deps.run_id,
             task_id=ctx.deps.task_id,
             tool_name=DELEGATE_TOOL_NAME,
-            details=_delegation_audit_details(agent_id=agent_id, result=result),
+            details=outcome.audit_details(target_agent_id=agent_id),
         )
-        paused = _child_waiting_hitl_error(result)
+        paused = outcome.hitl_pending_error()
         if paused is not None:
             raise paused
-        return result
+        return outcome.to_json()
 
     return FunctionToolset[AgentRunDeps](tools=[delegate_to_agent], id=DELEGATE_TOOLSET_ID)

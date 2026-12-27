@@ -115,7 +115,7 @@ _Avoid_: постпроверка, подтверждение результат
 _Avoid_: пауза, interrupt
 
 **HITL-делегирование**:
-Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval остаётся человеческим, решение и resume — S4; повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
+Ситуация, когда делегированный по A2A дочерний Run уходит в `waiting_hitl`/`TASK_STATE_INPUT_REQUIRED` из-за `require_approval` Tool: pending HITL с аргументами и TTL создаётся только у ребёнка, MCP не вызывается, а родительский Run видит `input-required`/`waiting_hitl`, не получает Tool-result для успешного завершения (типизированный `DelegationOutcome` → runtime Tool после audit `tool.called` поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели с маркером `conversation` `delegation_hitl` и нулевым `usage`: частичное usage прерванного хода не сохраняется) и также переводится в `waiting_hitl` без собственного HITL-запроса. Approval остаётся человеческим, решение и resume — S4; повторный A2A-запрос идемпотентен, TaskStore/Run переживают рестарт (S2.5b-8, ADR 0011).
 _Avoid_: авто-одобрение родителем, обход Approval, успешный Run родителя при waiting_hitl ребёнка
 
 **Ledger**:

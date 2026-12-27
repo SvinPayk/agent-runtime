@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -278,14 +279,18 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _runs_with_idempotency_key(key: str) -> int:
-    result = psql_as_app(f"SELECT count(*) FROM runs WHERE task_id = '{key}'")
+    result = psql_as_app(f"SELECT count(*) FROM runs WHERE task_id = {_sql_literal(key)}")
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     return int(result.stdout.strip())
 
 
 def _child_task_id(child_id: str) -> str:
-    result = psql_as_app(f"SELECT task_id FROM runs WHERE id = '{child_id}'")
+    result = psql_as_app(f"SELECT task_id FROM runs WHERE id = {_sql_literal(child_id)}")
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     value = result.stdout.strip()
     assert value, f"child Run {child_id} has no task_id"
@@ -294,24 +299,26 @@ def _child_task_id(child_id: str) -> str:
 
 def _child_run_count(parent_id: str, agent_id: str) -> int:
     result = psql_as_app(
-        f"SELECT count(*) FROM runs WHERE parent_run_id = '{parent_id}' AND agent_id = '{agent_id}'"
+        "SELECT count(*) FROM runs WHERE parent_run_id = "
+        f"{_sql_literal(parent_id)} AND agent_id = {_sql_literal(agent_id)}"
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     return int(result.stdout.strip())
 
 
-def _start_hitl_delegation(
-    client: httpx.Client, marker: str
-) -> tuple[
-    str,
-    str,
-    dict[str, object],
-    dict[str, object],
-    list[dict[str, object]],
-    list[dict[str, object]],
-    list[dict[str, object]],
-    str,
-]:
+@dataclass(frozen=True, slots=True)
+class HitlDelegationScenario:
+    task: str
+    parent_key: str
+    parent: dict[str, object]
+    child: dict[str, object]
+    parent_audit: list[dict[str, object]]
+    tool_events: list[dict[str, object]]
+    child_audit: list[dict[str, object]]
+    parent_id: str
+
+
+def _start_hitl_delegation(client: httpx.Client, marker: str) -> HitlDelegationScenario:
     task = (
         "COORDINATE_DELEGATE agent=default "
         f"task=S2_WRITE_APPROVAL: save Dune to the graph for {marker}."
@@ -333,15 +340,15 @@ def _start_hitl_delegation(
     child = _wait_run_status(client, child_id, {"waiting_hitl"}, timeout_s=60.0)
     _assert_pending_approval(client, child_id)
     child_audit = run_audit(client, child_id)
-    return (
-        task,
-        parent_key,
-        parent,
-        child,
-        parent_audit,
-        tool_events,
-        child_audit,
-        parent_id,
+    return HitlDelegationScenario(
+        task=task,
+        parent_key=parent_key,
+        parent=parent,
+        child=child,
+        parent_audit=parent_audit,
+        tool_events=tool_events,
+        child_audit=child_audit,
+        parent_id=parent_id,
     )
 
 
@@ -354,17 +361,15 @@ def test_coordinator_delegation_child_write_approval_pauses_parent_and_child(
 
     with api_client() as client:
         memory_before = _memory_jsonl_state()
-        (
-            task,
-            parent_key,
-            parent,
-            child,
-            parent_audit,
-            tool_events,
-            child_audit,
-            parent_id,
-        ) = _start_hitl_delegation(client, marker)
-        tool_event = tool_events[0]
+        scenario = _start_hitl_delegation(client, marker)
+        task = scenario.task
+        parent_key = scenario.parent_key
+        parent = scenario.parent
+        child = scenario.child
+        parent_audit = scenario.parent_audit
+        child_audit = scenario.child_audit
+        parent_id = scenario.parent_id
+        tool_event = scenario.tool_events[0]
         tool_payload = cast(dict[str, object], tool_event["payload"])
         child_id = str(child["run_id"])
         assert child_id == str(tool_payload["child_run_id"])
@@ -536,17 +541,14 @@ def test_hitl_delegation_state_survives_container_restart(stub: RunningStub) -> 
     marker = uuid4().hex[:8]
     with api_client() as client:
         memory_before = _memory_jsonl_state()
-        (
-            task,
-            parent_key,
-            _parent,
-            child,
-            parent_audit,
-            tool_events,
-            child_audit,
-            parent_id,
-        ) = _start_hitl_delegation(client, marker)
-        tool_payload = cast(dict[str, object], tool_events[0]["payload"])
+        scenario = _start_hitl_delegation(client, marker)
+        task = scenario.task
+        parent_key = scenario.parent_key
+        child = scenario.child
+        parent_audit = scenario.parent_audit
+        child_audit = scenario.child_audit
+        parent_id = scenario.parent_id
+        tool_payload = cast(dict[str, object], scenario.tool_events[0]["payload"])
         child_id = str(child["run_id"])
         assert str(tool_payload["child_run_id"]) == child_id
         pending_item = _assert_pending_approval(client, child_id)

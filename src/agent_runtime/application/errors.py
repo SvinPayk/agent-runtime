@@ -1,7 +1,10 @@
 """Application-layer errors raised by services and adapters across ports."""
 
+from enum import StrEnum
+
+from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.json import JsonValue
-from agent_runtime.domain.runs import RunId, RunUsage
+from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
 
 
 class RunNotFoundError(LookupError):
@@ -58,6 +61,28 @@ class AgentExecutionError(RuntimeError):
         self.usage = usage
 
 
+class DelegationErrorCode(StrEnum):
+    """Stable machine-readable codes of a structured delegation Tool result."""
+
+    INVALID_AGENT_ID = "invalid_agent_id"
+    INVALID_TASK = "invalid_task"
+    INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
+    AGENT_NOT_FOUND = "agent_not_found"
+    AGENT_CONFIG_INVALID = "agent_config_invalid"
+    NACOS_UNAVAILABLE = "nacos_unavailable"
+    A2A_UNAVAILABLE = "a2a_unavailable"
+    A2A_PROTOCOL_ERROR = "a2a_protocol_error"
+    DELEGATION_UNAVAILABLE = "delegation_unavailable"
+    CHILD_FAILED = "child_failed"
+    CHILD_WAITING_HITL = "child_waiting_hitl"
+    CHILD_CANCELLED = "child_cancelled"
+    CHILD_INCOMPLETE = "child_incomplete"
+    INVALID_CHILD_OUTPUT = "invalid_child_output"
+
+
+CHILD_WAITING_HITL_MESSAGE = "Delegated Run is waiting for human input (approval required)."
+
+
 class DelegationHitlPendingError(RuntimeError):
     """Raised when a delegated child Run paused in waiting_hitl/input-required.
 
@@ -66,21 +91,20 @@ class DelegationHitlPendingError(RuntimeError):
     returning a Tool result to the model.
     """
 
-    code = "child_waiting_hitl"
+    code: DelegationErrorCode = DelegationErrorCode.CHILD_WAITING_HITL
 
     def __init__(
         self,
         *,
-        agent_id: str,
-        task_id: str | None,
-        status: str = "waiting_hitl",
+        agent_id: AgentId,
+        child_run_id: RunId,
+        status: RunStatus = RunStatus.WAITING_HITL,
         message: str | None = None,
     ) -> None:
         self.agent_id = agent_id
-        self.task_id = task_id
-        self.child_run_id = task_id
+        self.child_run_id = child_run_id
         self.status = status
-        self.message = message or "Delegated Run is waiting for human input (approval required)."
+        self.message = message or CHILD_WAITING_HITL_MESSAGE
         super().__init__(self.message)
 
 
