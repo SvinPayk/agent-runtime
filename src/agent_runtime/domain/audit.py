@@ -16,6 +16,10 @@ class AuditEventType(StrEnum):
     POLICY_APPROVAL_REQUIRED = "policy.approval_required"
     HITL_REQUESTED = "hitl.requested"
     TOOL_CALLED = "tool.called"
+    LEDGER_CLAIMED = "ledger.claimed"
+    LEDGER_COMPLETED = "ledger.completed"
+    LEDGER_FAILED = "ledger.failed"
+    LEDGER_REPLAYED = "ledger.replayed"
 
 
 ACTOR_USER = "user"

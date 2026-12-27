@@ -23,6 +23,14 @@ class HitlStateConflictError(RuntimeError):
     """Raised when a HITL repository update does not match the expected request state."""
 
 
+class LedgerLeaseConflictError(RuntimeError):
+    """Raised when a Ledger mutation is attempted without the current Lease."""
+
+
+class LedgerStateConflictError(RuntimeError):
+    """Raised when an atomic Ledger operation resolves to an inconsistent state."""
+
+
 class ConfigurationUnavailableError(RuntimeError):
     """Raised when new Runs cannot start because the configuration source is unavailable."""
 

@@ -15,6 +15,7 @@ from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.delegation import DelegationService, DelegationTargetResolver
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ledger_service import LedgerService
 from agent_runtime.application.ports import AgentRunner, Clock, IdGenerator
 from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
@@ -41,6 +42,7 @@ from agent_runtime.infrastructure.nacos import (
 )
 from agent_runtime.infrastructure.postgres_audit import PostgresAuditRepository
 from agent_runtime.infrastructure.postgres_hitl import PostgresHitlRepository
+from agent_runtime.infrastructure.postgres_ledger import PostgresLedgerRepository
 from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
 from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
@@ -133,10 +135,17 @@ def build_runtime(resolved: Settings) -> Runtime:
     repository = PostgresRunRepository(engine)
     audit_repository = PostgresAuditRepository(engine)
     hitl_repository = PostgresHitlRepository(engine)
+    ledger_repository = PostgresLedgerRepository(engine)
     clock = SystemClock()
     ids = UuidIdGenerator()
     audit_service = AuditService(audit_repository, clock)
     hitl_service = HitlService(hitl_repository, clock, ids)
+    ledger_service = LedgerService(
+        repository=ledger_repository,
+        audit=audit_service,
+        clock=clock,
+        ids=ids,
+    )
     nacos_password = resolved.nacos_password.get_secret_value()
     nacos_source = NacosConfigClient(
         url=resolved.nacos_url,
@@ -163,7 +172,12 @@ def build_runtime(resolved: Settings) -> Runtime:
     )
     mcp_server_urls = resolved.mcp_server_urls()
     policy_engine = PolicyEngine(registry)
-    tool_gate = ToolGate(policy=policy_engine, audit=audit_service, hitl=hitl_service)
+    tool_gate = ToolGate(
+        policy=policy_engine,
+        audit=audit_service,
+        hitl=hitl_service,
+        ledger=ledger_service,
+    )
     agent_config = AgentConfigResolver(
         nacos_source,
         registry=registry,
