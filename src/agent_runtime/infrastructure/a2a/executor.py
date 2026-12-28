@@ -8,7 +8,6 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types.a2a_pb2 import Message, Task, TaskState, TaskStatus
-from a2a.utils.errors import UnsupportedOperationError
 
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.ports import Clock
@@ -101,10 +100,19 @@ class RuntimeA2AAgentExecutor(AgentExecutor):
             await asyncio.sleep(self._poll_interval_s)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Cancellation stays out of scope until S5; reject without mutating Run/Task."""
-        del context, event_queue
-        raise UnsupportedOperationError(
-            message="CancelTask is not supported yet: Run cancellation belongs to S5"
+        """Cancel the backing Run and emit the CANCELED A2A task status."""
+        task_id = context.task_id
+        if not task_id:
+            raise ValueError("RequestContext has no task id")
+        run = await self._service.cancel_task(self._agent_id, task_id)
+        updater = TaskUpdater(event_queue, task_id, context.context_id or task_id)
+        await updater.update_status(
+            TaskState.TASK_STATE_CANCELED,
+            message=updater.new_agent_message(
+                [new_text_part("Run was cancelled.")],
+                metadata={"runStatus": run.status.value},
+            ),
+            metadata={"runStatus": run.status.value},
         )
 
     def _status_message(self, updater: TaskUpdater, run: Run, text: str) -> Message:

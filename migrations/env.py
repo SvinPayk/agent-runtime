@@ -10,11 +10,13 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from agent_runtime.infrastructure.config import load_settings
 from agent_runtime.infrastructure.database import build_database_url
+from agent_runtime.infrastructure.logging import configure_json_logging
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
+configure_json_logging()
 
 target_metadata = None
 

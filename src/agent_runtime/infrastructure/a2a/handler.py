@@ -16,15 +16,15 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.errors import (
     InvalidParamsError,
+    TaskNotCancelableError,
     TaskNotFoundError,
-    UnsupportedOperationError,
 )
 from a2a.utils.proto_utils import validate_proto_required_fields
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
 from agent_runtime.application.a2a import A2AService
-from agent_runtime.application.errors import RunNotFoundError
+from agent_runtime.application.errors import RunNotCancellableError, RunNotFoundError
 from agent_runtime.domain.a2a import InvalidA2AMessageError
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.runs import Run
@@ -168,11 +168,19 @@ class RuntimeA2ARequestHandler(DefaultRequestHandlerV2):
         params: CancelTaskRequest,
         context: ServerCallContext,
     ) -> Task | None:
-        """Reject CancelTask until Run cancellation lands in S5 (no state mutation)."""
-        del params, context
-        raise UnsupportedOperationError(
-            message="CancelTask is not supported yet: Run cancellation belongs to S5"
-        )
+        """Cancel the Run behind an A2A task id and return the projected CANCELED task."""
+        try:
+            run = await self._service.cancel_task(self._agent_id, params.id)
+        except RunNotFoundError as exc:
+            raise TaskNotFoundError(f"Task {params.id} not found") from exc
+        except RunNotCancellableError as exc:
+            raise TaskNotCancelableError(message=str(exc)) from exc
+        task = project_run_to_task(run, context_id=str(run.id))
+        existing = await self._task_store.get(str(run.id), context)
+        if existing is not None:
+            task = project_run_to_task(run, existing=existing, context_id=existing.context_id)
+        await self._task_store.save(task, context)
+        return task
 
     async def _existing_task_response(
         self,

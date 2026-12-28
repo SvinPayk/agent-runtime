@@ -85,6 +85,7 @@ class InMemoryRunRepository:
         *,
         hitl_repository: "InMemoryHitlRepository | None" = None,
         audit_repository: "InMemoryAuditRepository | None" = None,
+        ledger_repository: "InMemoryLedgerRepository | None" = None,
     ) -> None:
         self.runs_by_id: dict[str, Run] = {}
         self.runs_by_key: dict[tuple[str, str], str] = {}
@@ -94,6 +95,7 @@ class InMemoryRunRepository:
         self.audit_repository = (
             audit_repository if audit_repository is not None else InMemoryAuditRepository()
         )
+        self.ledger_repository = ledger_repository
         self._clock = clock or FakeClock()
 
     async def create_if_absent(self, draft: RunDraft) -> tuple[Run, bool]:
@@ -124,6 +126,51 @@ class InMemoryRunRepository:
 
     async def get(self, run_id: RunId) -> Run | None:
         return self.runs_by_id.get(run_id)
+
+    async def get_status(self, run_id: RunId) -> RunStatus | None:
+        run = self.runs_by_id.get(run_id)
+        return None if run is None else run.status
+
+    async def cancel_run(
+        self,
+        run_id: RunId,
+        *,
+        cancelled_at: datetime,
+        audit_event: AuditEventDraft,
+    ) -> Run | None:
+        current = self.runs_by_id.get(run_id)
+        if current is None or current.status.is_terminal:
+            return None
+        require_transition(current.status, RunStatus.CANCELLED)
+        cancelled = replace(
+            current,
+            status=RunStatus.CANCELLED,
+            output=None,
+            error=None,
+            updated_at=cancelled_at,
+            finished_at=cancelled_at,
+        )
+        for request in list(self.hitl_repository.requests.values()):
+            if request.run_id != run_id or request.status is not HitlStatus.PENDING:
+                continue
+            require_hitl_transition(request.status, HitlStatus.CANCELLED)
+            self.hitl_repository.requests[request.id] = replace(
+                request,
+                status=HitlStatus.CANCELLED,
+                response=None,
+                decided_by=None,
+                resolved_at=cancelled_at,
+            )
+        if self.ledger_repository is not None:
+            for key, entry in list(self.ledger_repository.entries.items()):
+                if entry.run_id != run_id or entry.status is not LedgerStatus.CLAIMED:
+                    continue
+                self.ledger_repository.entries[key] = replace(
+                    entry, owner_id=None, lease_expires_at=cancelled_at
+                )
+        await self.audit_repository.append(audit_event)
+        self.runs_by_id[run_id] = cancelled
+        return cancelled
 
     async def get_by_idempotency_key(
         self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
@@ -613,6 +660,22 @@ class InMemoryLedgerRepository:
         renewed = replace(current, lease_expires_at=lease_expires_at)
         self.entries[idempotency_key] = renewed
         return renewed
+
+    async def release_lease(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        released_at: datetime,
+    ) -> LedgerEntry | None:
+        current = self.entries.get(idempotency_key)
+        if current is None or current.status is not LedgerStatus.CLAIMED:
+            return None
+        if current.owner_id != owner_id:
+            return None
+        released = replace(current, owner_id=None, lease_expires_at=released_at)
+        self.entries[idempotency_key] = released
+        return released
 
     async def complete(
         self,

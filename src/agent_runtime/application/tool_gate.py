@@ -299,6 +299,12 @@ class ToolGate:
                     invoked=True,
                     completed_idempotency_key=key,
                 )
+            except asyncio.CancelledError:
+                # Worker shutdown or Run cancellation interrupted the Tool call: release the
+                # Lease immediately so a later attempt can take over with read-after-crash.
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await ledger.release_lease(idempotency_key=key, owner_id=owner_id)
+                raise
             finally:
                 await _stop_heartbeat(heartbeat_task)
         if claim.kind is LedgerClaimKind.REPLAYED:
@@ -334,10 +340,10 @@ class ToolGate:
                 await ledger.heartbeat(idempotency_key=key, owner_id=owner_id)
             except LedgerLeaseConflictError:
                 return
-            except Exception:
-                logger.exception(
-                    "Ledger heartbeat failed",
-                    extra={"idempotency_key": key},
+            except Exception as exc:
+                logger.error(
+                    "ledger_heartbeat_failed",
+                    extra={"idempotency_key": key, "error_type": type(exc).__name__},
                 )
 
     async def _verify_read_back(
@@ -361,10 +367,15 @@ class ToolGate:
                 verifier=verifier_name,
                 args=args,
             )
-        except Exception:
-            logger.exception(
-                "Ledger write verifier failed; treating read-back outcome as unknown",
-                extra={"run_id": run_id, "tool_name": tool_name, "verifier": verifier_name},
+        except Exception as exc:
+            logger.error(
+                "ledger_write_verifier_failed",
+                extra={
+                    "run_id": str(run_id),
+                    "tool_name": tool_name,
+                    "verifier": verifier_name,
+                    "error_type": type(exc).__name__,
+                },
             )
             return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
 

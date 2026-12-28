@@ -125,6 +125,7 @@ class Runtime:
             try:
                 yield
             finally:
+                logger.info("runtime_shutdown_started", extra={"agent_id": str(self.agent_id)})
                 stop_event.set()
                 try:
                     await asyncio.wait_for(
@@ -146,6 +147,7 @@ class Runtime:
                 await self.engine.dispose()
                 await self.nacos_source.aclose()
                 await self.agent_registry.aclose()
+                logger.info("runtime_shutdown_completed", extra={"agent_id": str(self.agent_id)})
 
         return lifespan
 

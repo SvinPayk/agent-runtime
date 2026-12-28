@@ -18,6 +18,15 @@ class RunNotFoundError(LookupError):
         self.run_id = run_id
 
 
+class RunNotCancellableError(RuntimeError):
+    """Raised when a Run cannot be cancelled in its current lifecycle status."""
+
+    def __init__(self, run_id: RunId, status: RunStatus) -> None:
+        super().__init__(f"Run {run_id} cannot be cancelled in status {status.value!r}")
+        self.run_id = run_id
+        self.status = status
+
+
 class RunStateConflictError(RuntimeError):
     """Raised when a repository update does not match the expected Run state."""
 
