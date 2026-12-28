@@ -7,7 +7,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.engine import RowMapping
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
 from agent_runtime.domain.hitl import HitlRequestId
@@ -73,6 +73,28 @@ def _run_uuid(run_id: RunId) -> UUID:
     return UUID(str(run_id))
 
 
+async def insert_audit_event(connection: AsyncConnection, draft: AuditEventDraft) -> AuditEvent:
+    """Insert one Audit event on an existing transaction connection and return the stored row."""
+    stmt = (
+        audit_events_table.insert()
+        .values(
+            occurred_at=draft.occurred_at,
+            run_id=_run_uuid(draft.run_id) if draft.run_id is not None else None,
+            task_id=draft.task_id,
+            event_type=draft.event_type,
+            actor=draft.actor,
+            tool_name=draft.tool_name,
+            hitl_request_id=(
+                UUID(str(draft.hitl_request_id)) if draft.hitl_request_id is not None else None
+            ),
+            payload=sanitize_json_object(draft.payload),
+        )
+        .returning(audit_events_table)
+    )
+    row = (await connection.execute(stmt)).mappings().one()
+    return _row_to_event(row)
+
+
 class PostgresAuditRepository:
     """Append-only AuditRepository backed by the `audit_events` table."""
 
@@ -81,25 +103,8 @@ class PostgresAuditRepository:
 
     async def append(self, draft: AuditEventDraft) -> AuditEvent:
         """Insert one Audit event with a NUL-sanitized jsonb payload and return the stored row."""
-        stmt = (
-            audit_events_table.insert()
-            .values(
-                occurred_at=draft.occurred_at,
-                run_id=_run_uuid(draft.run_id) if draft.run_id is not None else None,
-                task_id=draft.task_id,
-                event_type=draft.event_type,
-                actor=draft.actor,
-                tool_name=draft.tool_name,
-                hitl_request_id=(
-                    UUID(str(draft.hitl_request_id)) if draft.hitl_request_id is not None else None
-                ),
-                payload=sanitize_json_object(draft.payload),
-            )
-            .returning(audit_events_table)
-        )
         async with self._engine.begin() as connection:
-            row = (await connection.execute(stmt)).mappings().one()
-        return _row_to_event(row)
+            return await insert_audit_event(connection, draft)
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:
         """Return the audit chain of a Run ordered by append order (id ascending)."""

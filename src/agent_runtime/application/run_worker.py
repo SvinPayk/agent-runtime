@@ -22,7 +22,9 @@ from agent_runtime.application.ports import (
     RunRepository,
 )
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
-from agent_runtime.domain.runs import JsonValue, Run, RunError, RunId, RunUsage
+from agent_runtime.domain.budgets import RunUsage, wall_clock_elapsed_s
+from agent_runtime.domain.errors import RunError
+from agent_runtime.domain.runs import JsonValue, Run, RunId
 from agent_runtime.domain.tools import ToolSelection
 
 logger = logging.getLogger(__name__)
@@ -72,8 +74,8 @@ class RunWorker:
         *,
         agent_id: AgentId,
         hitl: HitlService,
+        audit: AuditService,
         poll_interval_s: float = 0.25,
-        audit: AuditService | None = None,
     ) -> None:
         self._repository = repository
         self._runner = runner
@@ -167,6 +169,14 @@ class RunWorker:
 
         if isinstance(outcome, AgentBudgetExceededOutcome):
             stored_usage = replace(outcome.usage, started_at=usage_started_at)
+            audit_event = self._audit.budget_exceeded_event(
+                run_id=run.id,
+                task_id=str(run.idempotency_key),
+                limit=outcome.limit,
+                budget=run.budget,
+                usage=stored_usage,
+                error_code=outcome.error.code,
+            )
             await self._repository.budget_exceeded(
                 run.id,
                 output=outcome.output,
@@ -174,16 +184,8 @@ class RunWorker:
                 message_history=outcome.message_history,
                 usage=stored_usage,
                 finished_at=self._clock.now(),
+                audit_event=audit_event,
             )
-            if self._audit is not None:
-                await self._audit.record_budget_exceeded(
-                    run_id=run.id,
-                    task_id=str(run.idempotency_key),
-                    limit=outcome.limit,
-                    budget=run.budget,
-                    usage=stored_usage,
-                    error_code=outcome.error.code,
-                )
             return True
 
         if isinstance(outcome, AgentPausedOutcome):
@@ -216,7 +218,7 @@ class RunWorker:
     ) -> AgentTask:
         elapsed_s = 0.0
         if run.budget.max_wall_clock_s is not None:
-            elapsed_s = max(0.0, (current_time - usage_started_at).total_seconds())
+            elapsed_s = wall_clock_elapsed_s(started_at=usage_started_at, now=current_time)
         return AgentTask(
             run_id=run.id,
             idempotency_key=run.idempotency_key,
@@ -267,13 +269,16 @@ class RunWorker:
         usage: RunUsage | None = None,
     ) -> None:
         finished_at = self._clock.now()
-        stored_started_at = run.usage.started_at
+        latest = await self._repository.get(run.id)
+        current = latest if latest is not None else run
+        stored_started_at = current.usage.started_at
         resolved_started_at = stored_started_at if stored_started_at is not None else started_at
+        resolved_usage = current.usage if usage is None else usage
         await self._repository.fail(
             run.id,
             error=error,
             message_history=run.message_history if message_history is None else message_history,
-            usage=replace(run.usage if usage is None else usage, started_at=resolved_started_at),
+            usage=replace(resolved_usage, started_at=resolved_started_at),
             finished_at=finished_at,
         )
 

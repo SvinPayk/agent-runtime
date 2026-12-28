@@ -19,7 +19,7 @@ _Avoid_: сессия, джоба, инвокация
 _Avoid_: заявка, промпт
 
 **Run budget**:
-Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
+Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` в той же транзакции, что и терминальный переход, и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
 _Avoid_: квота, таймаут контейнера, лимит только в памяти
 
 **Usage**:

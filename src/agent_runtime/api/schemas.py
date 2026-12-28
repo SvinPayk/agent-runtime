@@ -6,6 +6,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from agent_runtime.domain.audit import AuditEvent
+from agent_runtime.domain.budgets import (
+    RunBudget,
+    RunUsage,
+    run_budget_to_json,
+    run_usage_to_json,
+)
 from agent_runtime.domain.hitl import (
     ApprovalResolution,
     HitlKind,
@@ -15,7 +21,7 @@ from agent_runtime.domain.hitl import (
     InputAnswer,
     VerificationResolution,
 )
-from agent_runtime.domain.runs import JsonValue, Run, RunBudget, RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, Run, RunStatus
 
 
 class HealthResponse(BaseModel):
@@ -47,11 +53,19 @@ class ApiErrorResponse(BaseModel):
 class SubmitRunBudget(BaseModel):
     """Optional per-Run budget overrides; omitted fields use the configured defaults."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     max_steps: int | None = Field(default=None, ge=1)
     max_tokens: int | None = Field(default=None, ge=1)
     max_wall_clock_s: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+
+    def to_budget(self, default: RunBudget) -> RunBudget:
+        """Resolve validated overrides into a complete RunBudget over the configured default."""
+        return default.with_overrides(
+            max_steps=self.max_steps,
+            max_tokens=self.max_tokens,
+            max_wall_clock_s=self.max_wall_clock_s,
+        )
 
 
 class SubmitRunRequest(BaseModel):
@@ -83,12 +97,7 @@ class RunUsageResponse(BaseModel):
     @classmethod
     def from_usage(cls, usage: RunUsage) -> "RunUsageResponse":
         """Map domain usage to the API schema."""
-        return cls(
-            steps=usage.steps,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            started_at=usage.started_at,
-        )
+        return cls.model_validate(run_usage_to_json(usage, include_started_at=True))
 
 
 class RunBudgetResponse(BaseModel):
@@ -101,11 +110,7 @@ class RunBudgetResponse(BaseModel):
     @classmethod
     def from_budget(cls, budget: RunBudget) -> "RunBudgetResponse":
         """Map domain budget to the API schema."""
-        return cls(
-            max_steps=budget.max_steps,
-            max_tokens=budget.max_tokens,
-            max_wall_clock_s=budget.max_wall_clock_s,
-        )
+        return cls.model_validate(run_budget_to_json(budget))
 
 
 class RunErrorResponse(BaseModel):

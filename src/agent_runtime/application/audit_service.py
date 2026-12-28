@@ -14,11 +14,17 @@ from agent_runtime.domain.audit import (
     AuditEventDraft,
     AuditEventType,
 )
-from agent_runtime.domain.budgets import BudgetLimit
+from agent_runtime.domain.budgets import (
+    BudgetLimit,
+    RunBudget,
+    RunUsage,
+    run_budget_to_json,
+    run_usage_to_json,
+)
 from agent_runtime.domain.hitl import HitlDecision, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
-from agent_runtime.domain.runs import Run, RunBudget, RunId, RunUsage
+from agent_runtime.domain.runs import Run, RunId
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
 
@@ -358,7 +364,7 @@ class AuditService:
             payload=payload,
         )
 
-    async def record_budget_exceeded(
+    def budget_exceeded_event(
         self,
         *,
         run_id: RunId,
@@ -367,27 +373,24 @@ class AuditService:
         budget: RunBudget,
         usage: RunUsage,
         error_code: str,
-    ) -> AuditEvent:
-        """Record that a Run stopped because one of its budget limits was exceeded."""
-        return await self.record_event(
-            event_type=AuditEventType.BUDGET_EXCEEDED,
-            actor=ACTOR_RUNTIME,
+    ) -> AuditEventDraft:
+        """Build the budget.exceeded event persisted atomically with the Run transition."""
+        return AuditEventDraft(
+            occurred_at=self._clock.now(),
             run_id=run_id,
             task_id=task_id,
-            payload={
-                "limit": limit.value,
-                "error_code": error_code,
-                "budget": {
-                    "max_steps": budget.max_steps,
-                    "max_tokens": budget.max_tokens,
-                    "max_wall_clock_s": budget.max_wall_clock_s,
-                },
-                "usage": {
-                    "steps": usage.steps,
-                    "input_tokens": usage.input_tokens,
-                    "output_tokens": usage.output_tokens,
-                },
-            },
+            event_type=AuditEventType.BUDGET_EXCEEDED,
+            actor=ACTOR_RUNTIME,
+            tool_name=None,
+            hitl_request_id=None,
+            payload=sanitize_json_object(
+                {
+                    "limit": limit.value,
+                    "error_code": error_code,
+                    "budget": run_budget_to_json(budget),
+                    "usage": run_usage_to_json(usage),
+                }
+            ),
         )
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:

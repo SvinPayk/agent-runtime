@@ -21,7 +21,7 @@ from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, parse_agent_id
-from agent_runtime.domain.runs import RunBudget
+from agent_runtime.domain.budgets import RunBudget
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.a2a.app import create_a2a_app
 from agent_runtime.infrastructure.a2a.client import SdkA2AClient
