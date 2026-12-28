@@ -35,6 +35,7 @@ from agent_runtime.domain.budgets import (
 )
 def test_run_budget_rejects_non_positive_or_invalid_limits(kwargs: dict[str, object]) -> None:
     with pytest.raises(InvalidBudgetError):
+        # kwargs is a parametrized table of deliberately malformed limit values.
         RunBudget(**kwargs)  # type: ignore[arg-type]
 
 

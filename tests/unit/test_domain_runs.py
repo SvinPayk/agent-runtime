@@ -12,6 +12,7 @@ from agent_runtime.domain.runs import (
     parse_parent_run_id,
     parse_task,
     require_transition,
+    statuses_transitioning_to,
 )
 
 
@@ -74,6 +75,25 @@ def test_parse_parent_run_id_normalizes_uuids_and_rejects_invalid_values() -> No
     for invalid in ("", "   ", "not-a-uuid", "00000000-0000-4000-8000"):
         with pytest.raises(InvalidParentRunError):
             parse_parent_run_id(invalid)
+
+
+def test_statuses_transitioning_to_derives_sources_from_lifecycle_rules() -> None:
+    assert statuses_transitioning_to(RunStatus.CANCELLED) == frozenset(
+        {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING_HITL}
+    )
+    assert statuses_transitioning_to(RunStatus.RUNNING) == frozenset(
+        {RunStatus.QUEUED, RunStatus.WAITING_HITL}
+    )
+    assert statuses_transitioning_to(RunStatus.QUEUED) == frozenset({RunStatus.RUNNING})
+    for target in (
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.BUDGET_EXCEEDED,
+    ):
+        assert all(can_transition(source, target) for source in statuses_transitioning_to(target))
+    assert statuses_transitioning_to(RunStatus.CANCELLED) == frozenset(
+        source for source in RunStatus if can_transition(source, RunStatus.CANCELLED)
+    )
 
 
 def test_run_status_allows_only_forward_transitions() -> None:

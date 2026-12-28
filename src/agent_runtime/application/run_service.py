@@ -1,7 +1,8 @@
 """RunService: submit Tasks idempotently per agent and read Runs."""
 
-import logging
 from dataclasses import dataclass
+
+import structlog
 
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
@@ -10,6 +11,7 @@ from agent_runtime.application.errors import (
     RunNotCancellableError,
     RunNotFoundError,
 )
+from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
 from agent_runtime.domain.agent_config import AgentId, parse_agent_id
 from agent_runtime.domain.budgets import RunBudget
@@ -22,7 +24,7 @@ from agent_runtime.domain.runs import (
     parse_task,
 )
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +49,7 @@ class RunService:
         default_agent_id: AgentId,
         *,
         default_budget: RunBudget | None = None,
+        hitl: HitlService | None = None,
     ) -> None:
         self._repository = repository
         self._clock = clock
@@ -56,6 +59,7 @@ class RunService:
         self._agent_config = agent_config
         self._default_agent_id = default_agent_id
         self._default_budget = default_budget if default_budget is not None else RunBudget()
+        self._hitl = hitl
 
     @property
     def default_budget(self) -> RunBudget:
@@ -100,12 +104,10 @@ class RunService:
             await self._audit.record_run_created(run)
         logger.info(
             "run_submitted",
-            extra={
-                "run_id": str(run.id),
-                "agent_id": str(run.agent_id),
-                "created_new": created,
-                "status": run.status.value,
-            },
+            run_id=str(run.id),
+            agent_id=str(run.agent_id),
+            created_new=created,
+            status=run.status.value,
         )
         return SubmitResult(run=run, created=created)
 
@@ -129,8 +131,11 @@ class RunService:
         if cancelled is None:
             current = await self.get(run_id)
             raise RunNotCancellableError(run_id, current.status)
+        if self._hitl is not None:
+            await self._hitl.record_cancelled_waits(run=cancelled, cancelled_at=cancelled_at)
         logger.info(
             "run_cancelled",
-            extra={"run_id": str(run_id), "status": cancelled.status.value},
+            run_id=str(run_id),
+            status=cancelled.status.value,
         )
         return cancelled

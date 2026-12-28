@@ -19,15 +19,15 @@ _Avoid_: сессия, джоба, инвокация
 _Avoid_: заявка, промпт
 
 **Run budget**:
-Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` в той же транзакции, что и терминальный переход, и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
+Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Wall-clock включает время ожидания HITL: если Run ждал человека дольше `max_wall_clock_s`, resume сразу завершается `budget_exceeded`/`wall_clock_limit_exceeded` без нового хода модели и без выполнения отложенного Tool (TTL HITL — отдельный механизм). Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` в той же транзакции, что и терминальный переход, и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
 _Avoid_: квота, таймаут контейнера, лимит только в памяти
 
 **Run cancellation**:
-Отмена Run в любой момент через `POST /runs/{id}/cancel`, CLI `runtime cancel` или A2A `CancelTask`: Run в `queued`, `running` или `waiting_hitl` атомарно переходит в терминальный `cancelled`, его pending HITL-запросы закрываются статусом `cancelled`, а claimed Lease Ledger освобождается (owner снимается, `lease_expires_at` = момент отмены) для немедленного takeover/read-after-crash; пишется audit `run.cancelled`. Терминальный Run отменить нельзя (`409`), неизвестный — `404`. Воркер замечает отмену по durable-статусу, прерывает текущий шаг и не перезаписывает отменённый Run; при остановке контейнера незавершённый Run возвращается в `queued`/`waiting_hitl`, а Lease освобождается или протухает. См. ADR 0017.
+Отмена Run в любой момент через `POST /runs/{id}/cancel`, CLI `runtime cancel` или A2A `CancelTask`: Run в `queued`, `running` или `waiting_hitl` атомарно переходит в терминальный `cancelled`, его pending HITL-запросы закрываются статусом `cancelled` (в трейсе — `hitl.wait` с `hitl.outcome=cancelled`), а claimed Lease Ledger освобождается (owner снимается, `lease_expires_at` = момент отмены) для немедленного takeover/read-after-crash; пишется audit `run.cancelled`. Терминальный Run отменить нельзя (`409`), неизвестный — `404`. Воркер замечает отмену по durable-статусу, прерывает текущий шаг и не перезаписывает отменённый Run (гонка cancel/usage не приводит к ложному `failed`); при остановке контейнера незавершённый Run возвращается в `queued`/`waiting_hitl`, а Lease освобождается или протухает. См. ADR 0017.
 _Avoid_: удаление Run, kill процесса вместо отмены
 
 **Structured log**:
-Одна строка JSON на событие процесса: `timestamp`, `level`, `logger`, `event`, `run_id` (`null` для событий вне Run) и безопасные метаданные (`agent_id`, `tool_name`, `error_type`, usage и т.п.). `run_id` присутствует во всех логах; тексты сообщений/задач, ответы модели, аргументы и результаты Tool, содержимое заметок, секреты и тексты исключений не логируются (для исключений пишется только тип). См. ADR 0017.
+Одна строка JSON на событие процесса через `structlog` (и `ProcessorFormatter` для stdlib-логов `uvicorn*`/`alembic`/сторонних библиотек): `timestamp`, `level`, `logger`, `event`, `run_id` (`null` для событий вне Run) и безопасные метаданные (`agent_id`, `tool_name`, `error_type`, usage и т.п.) со стабильными event-ключами. `run_id` присутствует во всех логах; тексты сообщений/задач, ответы модели, аргументы и результаты Tool, содержимое заметок, секреты и тексты исключений не логируются (для исключений пишется только тип). См. ADR 0017.
 _Avoid_: `print`, plain-text лог с секретами, замена Audit event
 
 **Usage**:
@@ -35,7 +35,7 @@ _Avoid_: `print`, plain-text лог с секретами, замена Audit ev
 _Avoid_: метрики, стоимость вместо usage
 
 **Trace (трейс Run)**:
-Набор OTel-спанов одного Run, экспортируемый по OTLP/HTTP в Langfuse Cloud при `LANGFUSE_TRACING_ENABLED=true` и заданных `LANGFUSE_HOST`/`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`: корневой спан `run`, спаны Pydantic AI `invoke_agent`/`chat`/`execute_tool`, а также `hitl.request` и `hitl.wait` с явными временными метками ожидания/решения/истечения; все сегменты Run (пауза/resume/рестарт) и HITL-ожидания разделяют детерминированный trace id, вычисленный из `run_id`. Обязательные атрибуты — `run.id`, `task.id`, `hitl.kind`, `tool.name`, `tool.risk_tier`, `ledger.replayed`; usage и метаданные инструментов передаются всегда, а содержимое сообщений/аргументов/результатов — только при `LANGFUSE_CAPTURE_CONTENT=true` (по умолчанию `false`). При выключенном флаге или неполных ключах трейсинг деградирует в no-op, а ошибки экспорта не влияют на Run и его статус. См. ADR 0002 и ADR 0016.
+Набор OTel-спанов одного Run, экспортируемый по OTLP/HTTP в Langfuse Cloud при `LANGFUSE_TRACING_ENABLED=true` и заданных `LANGFUSE_HOST`/`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`: корневой спан `run`, спаны Pydantic AI `invoke_agent`/`chat`/`execute_tool`, а также `hitl.request` и `hitl.wait` с явными временными метками ожидания/решения/истечения/отмены (`hitl.outcome` включает `cancelled`); все сегменты Run (пауза/resume/рестарт) и HITL-ожидания разделяют детерминированный trace id, вычисленный из `run_id`. Обязательные атрибуты — `run.id`, `task.id`, `hitl.kind`, `tool.name`, `tool.risk_tier`, `ledger.replayed`; usage и метаданные инструментов передаются всегда, а содержимое сообщений/аргументов/результатов — только при `LANGFUSE_CAPTURE_CONTENT=true` (по умолчанию `false`). При выключенном флаге или неполных ключах трейсинг деградирует в no-op, а ошибки экспорта не влияют на Run и его статус. См. ADR 0002 и ADR 0016.
 _Avoid_: аудит-событие, лог, замена Audit event
 
 **(A2A Task)**:
@@ -134,6 +134,10 @@ _Avoid_: in-memory approval, повторное решение, approve без L
 Терминальный статус HITL-запроса `expired`: TTL (`expires_at`, по умолчанию 24 часа) истёк раньше решения; переход атомарный `pending → expired`, Run в `waiting_hitl` завершается `failed` с кодом `hitl_expired`, пишется audit `hitl.expired`, позднее решение отклоняется `409`. Действует для всех видов HITL (`approval`, `input`, `verification`).
 _Avoid_: timeout, rejected, cancelled
 
+**Cancelled HITL**:
+Терминальный статус HITL-запроса `cancelled` — намеренное расширение базовой схемы `pending | resolved | expired` из спецификации #1: при отмене Run его pending HITL-запросы закрываются атомарно (`pending → cancelled`, `resolved_at` = момент отмены), видны в `GET /hitl?status=cancelled`, а поздний `resolve` получает `409`; в трейсе пишется `hitl.wait` с `hitl.outcome=cancelled`. Статус хранится текстом без CHECK-констрейнта, миграция не нужна. См. ADR 0017.
+_Avoid_: expired для отменённого запроса, resolved без решения
+
 **Input-required**:
 Остановка Run в `waiting_hitl` в ожидании ответа человека на уточняющий вопрос встроенного runtime-Tool `ask_human(question)` (external deferred tool Pydantic AI): создаётся HITL `kind=input` с payload `{question}`, ответ `{"text": …}` через `POST /hitl/{id}/resolve` или CLI `answer` возобновляет Run из сохранённой беседы, ожидание переживает рестарт, повторный ответ → `409`, TTL общий. См. ADR 0014.
 _Avoid_: авто-ответ, ожидание в памяти
@@ -143,7 +147,7 @@ _Avoid_: авто-ответ, ожидание в памяти
 _Avoid_: постпроверка, подтверждение до вызова, автоматическое подтверждение
 
 **HITL**:
-Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`); при отмене Run его pending-запросы закрываются статусом `cancelled` и позднее решение отклоняется `409`.
+Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`); при отмене Run его pending-запросы закрываются намеренным расширенным статусом `cancelled` (см. **Cancelled HITL**) и позднее решение отклоняется `409`.
 _Avoid_: пауза, interrupt
 
 **HITL-делегирование**:

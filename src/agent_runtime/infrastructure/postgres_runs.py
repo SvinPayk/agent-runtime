@@ -42,6 +42,7 @@ from agent_runtime.domain.runs import (
     RunDraft,
     RunId,
     RunStatus,
+    statuses_transitioning_to,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
 from agent_runtime.infrastructure.postgres_audit import insert_audit_event
@@ -226,10 +227,8 @@ class PostgresRunRepository:
         audit_event: AuditEventDraft,
     ) -> Run | None:
         """Atomically cancel a non-terminal Run, close pending HITL and release Ledger Lease(s)."""
-        cancellable = (
-            RunStatus.QUEUED.value,
-            RunStatus.RUNNING.value,
-            RunStatus.WAITING_HITL.value,
+        cancellable = tuple(
+            status.value for status in statuses_transitioning_to(RunStatus.CANCELLED)
         )
         cancel_stmt = (
             update(runs_table)

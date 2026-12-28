@@ -5,6 +5,8 @@ from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import Protocol
 
+from agent_runtime.domain.runs import RunId
+
 type TraceValue = str | int | float | bool
 type TraceAttributes = Mapping[str, TraceValue]
 
@@ -25,7 +27,7 @@ class Tracing(Protocol):
         name: str,
         *,
         attributes: TraceAttributes | None = None,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
         root: bool = False,
     ) -> AbstractContextManager[Span]:
         """Open a context-managed span around the wrapped operation.
@@ -42,7 +44,7 @@ class Tracing(Protocol):
         attributes: TraceAttributes,
         start_time: datetime,
         end_time: datetime,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
     ) -> None:
         """Record an already-finished span with explicit timestamps."""
         ...
@@ -52,14 +54,14 @@ class Tracing(Protocol):
         ...
 
 
-class _NoopSpan:
+class NoopSpan:
     """Span handle that ignores every annotation."""
 
     def set_attributes(self, attributes: TraceAttributes) -> None:
         del attributes
 
 
-_NOOP_SPAN = _NoopSpan()
+NOOP_SPAN: Span = NoopSpan()
 
 
 class NullTracing:
@@ -70,12 +72,12 @@ class NullTracing:
         name: str,
         *,
         attributes: TraceAttributes | None = None,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
         root: bool = False,
     ) -> AbstractContextManager[Span]:
         """Open a no-op span context around the wrapped operation."""
         del name, attributes, trace_key, root
-        return nullcontext(_NOOP_SPAN)
+        return nullcontext(NOOP_SPAN)
 
     def record_span(
         self,
@@ -84,7 +86,7 @@ class NullTracing:
         attributes: TraceAttributes,
         start_time: datetime,
         end_time: datetime,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
     ) -> None:
         """Ignore an already-finished span."""
         del name, attributes, start_time, end_time, trace_key
