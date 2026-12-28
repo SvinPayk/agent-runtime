@@ -17,6 +17,8 @@ from agent_runtime.application.ports import (
 )
 from agent_runtime.domain.agent_config import AgentId
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
+from agent_runtime.domain.budgets import RunBudget, RunUsage
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import (
     HitlDraft,
     HitlKind,
@@ -38,12 +40,9 @@ from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
     Run,
-    RunBudget,
     RunDraft,
-    RunError,
     RunId,
     RunStatus,
-    RunUsage,
     parse_task,
     require_transition,
 )
@@ -85,11 +84,15 @@ class InMemoryRunRepository:
         clock: Clock | None = None,
         *,
         hitl_repository: "InMemoryHitlRepository | None" = None,
+        audit_repository: "InMemoryAuditRepository | None" = None,
     ) -> None:
         self.runs_by_id: dict[str, Run] = {}
         self.runs_by_key: dict[tuple[str, str], str] = {}
         self.hitl_repository = (
             hitl_repository if hitl_repository is not None else InMemoryHitlRepository()
+        )
+        self.audit_repository = (
+            audit_repository if audit_repository is not None else InMemoryAuditRepository()
         )
         self._clock = clock or FakeClock()
 
@@ -343,9 +346,12 @@ class InMemoryRunRepository:
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
+        audit_event: AuditEventDraft,
     ) -> None:
         current = self._require_running(run_id)
         require_transition(current.status, RunStatus.BUDGET_EXCEEDED)
+        # Append the audit event before mutating the Run so an append failure leaves it running.
+        await self.audit_repository.append(audit_event)
         self.runs_by_id[run_id] = replace(
             current,
             status=RunStatus.BUDGET_EXCEEDED,

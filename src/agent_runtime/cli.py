@@ -6,8 +6,31 @@ from uuid import uuid4
 
 import httpx
 import typer
+from pydantic import BaseModel, ConfigDict
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+
+
+class _CliRunBudget(BaseModel):
+    """Optional budget override fields sent to POST /runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_steps: int | None = None
+    max_tokens: int | None = None
+    max_wall_clock_s: float | None = None
+
+
+class _CliRunRequest(BaseModel):
+    """POST /runs request body built by the CLI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task: str
+    idempotency_key: str
+    agent_id: str | None = None
+    budget: _CliRunBudget | None = None
+
 
 app = typer.Typer(
     help="Agent Runtime CLI: a thin HTTP client to the Agent Runtime API.",
@@ -78,18 +101,21 @@ def run(
     """Submit a Task via POST /runs and print the Run id and status."""
     base = base_url.rstrip("/")
     idempotency_key = key if key is not None else f"cli-{uuid4().hex}"
-    payload: dict[str, object] = {"task": task, "idempotency_key": idempotency_key}
-    if agent is not None:
-        payload["agent_id"] = agent
-    budget: dict[str, object] = {}
-    if max_steps is not None:
-        budget["max_steps"] = max_steps
-    if max_tokens is not None:
-        budget["max_tokens"] = max_tokens
-    if max_wall_clock_s is not None:
-        budget["max_wall_clock_s"] = max_wall_clock_s
-    if budget:
-        payload["budget"] = budget
+    budget = (
+        _CliRunBudget(
+            max_steps=max_steps,
+            max_tokens=max_tokens,
+            max_wall_clock_s=max_wall_clock_s,
+        )
+        if any(value is not None for value in (max_steps, max_tokens, max_wall_clock_s))
+        else None
+    )
+    payload = _CliRunRequest(
+        task=task,
+        idempotency_key=idempotency_key,
+        agent_id=agent,
+        budget=budget,
+    ).model_dump(mode="json", exclude_none=True)
     try:
         with httpx.Client(base_url=base, timeout=10.0) as client:
             response = client.post("/runs", json=payload)

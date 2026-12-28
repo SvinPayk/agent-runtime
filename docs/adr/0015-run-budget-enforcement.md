@@ -27,16 +27,22 @@ Run и быть виден в API, а бюджеты должны действо
 
 ## Решение
 
-- **Модель и конфиг.** `RunBudget` (domain) валидирует положительные `max_steps`/`max_tokens` и
-  конечный `max_wall_clock_s > 0` (`InvalidBudgetError`). `RunService` получает дефолтный
-  `RunBudget` из настроек `RUN_BUDGET_MAX_STEPS` (20), `RUN_BUDGET_MAX_TOKENS` (пусто = без
-  лимита), `RUN_BUDGET_MAX_WALL_CLOCK_S` (пусто = без лимита) через composition root и умеет
-  применять частичные переопределения (`max_steps`/`max_tokens`/`max_wall_clock_s`, не заданные
-  поля остаются из дефолта). `POST /runs` принимает опциональное поле
-  `budget: {max_steps?, max_tokens?, max_wall_clock_s?}` (`extra="forbid"`, невалидные значения →
-  `422`), CLI `runtime run` — флаги `--max-steps`, `--max-tokens`, `--max-wall-clock-s`; повторный
-  `idempotency_key` по-прежнему возвращает существующий Run с его исходным бюджетом. Миграция не
-  нужна: `runs.budget`/`runs.usage` — JSONB с `0001`.
+- **Модель и конфиг.** `RunBudget` и `InvalidBudgetError` живут в `domain/budgets.py` рядом с
+  `BudgetLimit` и чистыми правилами бюджета; `RunUsage` и `RunError` вынесены в
+  `domain/budgets.py`/`domain/errors.py`, а `domain/runs.py` реэкспортирует их для совместимости.
+  `RunBudget` проверяет доменные инварианты (положительные `max_steps`/`max_tokens`, конечный
+  `max_wall_clock_s > 0`), а строгую валидацию внешних типов (включая `bool`/строки) выполняет
+  граница: Pydantic-схема `SubmitRunBudget` (`strict=True`, `extra="forbid"`), CLI и legacy-парсер
+  `run_budget_from_json`; сериализация `budget`/`usage` для API, audit и Postgres идёт через общие
+  `run_budget_to_json`/`run_usage_to_json`. `RunService` получает дефолтный `RunBudget` из
+  настроек `RUN_BUDGET_MAX_STEPS` (20), `RUN_BUDGET_MAX_TOKENS` (пусто = без лимита),
+  `RUN_BUDGET_MAX_WALL_CLOCK_S` (пусто = без лимита) через composition root и принимает в
+  `submit` один опциональный `RunBudget`; `POST /runs` преобразует частичные переопределения
+  `budget: {max_steps?, max_tokens?, max_wall_clock_s?}` в полный `RunBudget` поверх
+  `run_service.default_budget` (`422` на невалидные значения), CLI `runtime run` — флаги
+  `--max-steps`, `--max-tokens`, `--max-wall-clock-s`; повторный `idempotency_key` по-прежнему
+  возвращает существующий Run с его исходным бюджетом. Миграция не нужна:
+  `runs.budget`/`runs.usage` — JSONB с `0001`.
 - **Лимиты шагов и токенов — Pydantic AI `UsageLimits`.** `PydanticAIAgentRunner` строит
   `UsageLimits(request_limit=max_steps, total_tokens_limit=max_tokens)` для `agent.run`.
   Pydantic AI считает лимиты от `RunUsage` беседы: при resume из `runs.conversation` накопленные
@@ -46,25 +52,34 @@ Run и быть виден в API, а бюджеты должны действо
   и в Pydantic AI: токены проверяются сразу после ответа, шаги — перед следующим запросом) и дают
   стабильные коды ошибок `step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`.
 - **Wall-clock deadline.** `usage.started_at` — время первого старта Run; оно сохраняется при
-  паузе HITL. `RunWorker` передаёт в `AgentTask` уже прошедшее время
-  (`wall_clock_elapsed_s = now - usage.started_at`), а runner передаёт остаток как
-  `agent.run(timeout=remaining_s)`; Pydantic AI прерывает долгий шаг и поднимает `RunTimedOut` с
-  частичной историей/usage. Перед запуском runner проверяет уже накопленные usage и остаток
-  wall-clock: если бюджет исчерпан во время ожидания HITL, Run сразу завершается
-  `budget_exceeded` без нового хода модели и без выполнения отложенного Tool. Wall-clock
-  сознательно считается от первого старта Run и включает время ожидания человека; TTL HITL при
-  этом остаётся отдельным механизмом.
+  паузе HITL. `RunWorker` передаёт в `AgentTask` уже прошедшее время через доменную функцию
+  `wall_clock_elapsed_s(usage.started_at, now)` (с клампом ≥ 0), а runner считает остаток
+  `remaining_wall_clock_s`. Вместо `agent.run(timeout=…)` runner взводит одноразовый таймер через
+  инъектируемый `DeadlineScheduler` (в production `AsyncioDeadlineScheduler` использует
+  `loop.call_later`, в тестах — детерминированный `ManualDeadlineScheduler`) и передаёт в
+  `agent.run(cancellation_token=…)` Pydantic AI `CancellationToken`: по истечении срока токен
+  отменяет Run, Pydantic AI поднимает `RunCancelled` с частичной историей/usage, который runner
+  классифицирует как `wall_clock_limit_exceeded`; таймер всегда отменяется в `finally`. Перед
+  запуском runner проверяет уже накопленные usage и остаток wall-clock: если бюджет исчерпан во
+  время ожидания HITL, Run сразу завершается `budget_exceeded` без нового хода модели и без
+  выполнения отложенного Tool. Wall-clock сознательно считается от первого старта Run и включает
+  время ожидания человека; TTL HITL при этом остаётся отдельным механизмом.
 - **Результат превышения бюджета.** Runner возвращает `AgentBudgetExceededOutcome(limit, output,
   error, message_history, usage)` вместо `AgentExecutionError`. Частичный `output` строится
   безопасно из последнего завершённого `ModelResponse`: `{"partial": true}` плюс `text` и/или
   `tool_calls` (аргументы вызова модели), если они были; полный `message_history` сохраняется.
-  `RunWorker` переводит Run `running → budget_exceeded` через
-  `RunRepository.budget_exceeded(output, error, message_history, usage, finished_at)`, сохраняя
-  частичный вывод, ошибку, историю, usage и `started_at`, а затем пишет audit
-  `budget.exceeded` (`actor=runtime`, payload `{limit, error_code, budget, usage}` без
-  содержимого сообщений/аргументов). `GET /runs/{id}` отдаёт `status`, частичный `output`,
-  `error`, `usage` и `budget`; A2A-проекция по-прежнему показывает такой Run как
+  `RunWorker` обязательно получает `AuditService` через конструктор, строит
+  `AuditEventDraft` (`budget.exceeded`, `actor=runtime`, payload `{limit, error_code, budget,
+  usage}` без содержимого сообщений/аргументов) и передаёт его в
+  `RunRepository.budget_exceeded(output, error, message_history, usage, finished_at,
+  audit_event)`. Адаптер Postgres в одной транзакции обновляет Run `running → budget_exceeded`
+  и вставляет audit-событие; in-memory fake сначала добавляет событие и только потом меняет
+  статус. Ошибка записи audit откатывает/не применяет терминальный переход, поэтому Run не может
+  остаться `budget_exceeded` без `budget.exceeded`. `GET /runs/{id}` отдаёт `status`, частичный
+  `output`, `error`, `usage` и `budget`; A2A-проекция по-прежнему показывает такой Run как
   `TASK_STATE_FAILED` с `metadata.runStatus="budget_exceeded"` и `errorCode`.
+  Неожиданное исключение runner в `RunWorker._fail` перечитывает актуальный Run и сохраняет уже
+  записанный live `usage`, не перетирая его устаревшим снимком.
 - **Наблюдаемый usage по ходу Run.** `PydanticAIAgentRunner` добавляет capability-hook
   `after_model_request`, который накапливает usage каждого ответа модели (начиная с usage
   сохранённой беседы при resume) и передаёт его `RunUsageObserver` из `AgentTask`. Воркер
@@ -91,8 +106,11 @@ Run и быть виден в API, а бюджеты должны действо
   HITL сохраняются прежние `started_at` и накопленные шаги/токены, лимиты продолжают действовать
   на resume.
 - Проверки: доменные тесты `RunBudget`/`exceeded_budget_limit`/`remaining_wall_clock_s`/
-  `budget_exceeded_error`, `Settings` (`RUN_BUDGET_*`, `.env.example`), API `POST/GET /runs`
-  (переопределения/defaults/422/`budget_exceeded`), CLI-флаги, runner на `FunctionModel`
-  (лимит шагов, лимит токенов по usage, wall-clock прерывает долгий шаг, pre-check и resume из
-  HITL, успешный Run в пределах бюджета), `RunWorker` (incremental usage через observer,
-  `budget_exceeded` + audit, сохранение бюджета/elapsed при resume, частичный вывод/ошибка).
+  `wall_clock_elapsed_s`/`budget_exceeded_error` и JSON-хелперов, `Settings` (`RUN_BUDGET_*`,
+  `.env.example`), API `POST/GET /runs` (переопределения/defaults/422/`budget_exceeded`), CLI-флаги,
+  runner на `FunctionModel` (лимит шагов, лимит токенов по usage, детерминированный wall-clock
+  через `ManualDeadlineScheduler`, pre-check и resume из HITL с превышением на последующих ходах,
+  успешный Run ровно на границе `max_steps`/`max_tokens`), `RunWorker` (incremental usage через
+  observer, сохранение live usage при неожиданной ошибке, атомарные `budget_exceeded` + audit и
+  отсутствие терминального Run при сбое audit, сохранение бюджета/elapsed при resume, частичный
+  вывод/ошибка).

@@ -8,7 +8,8 @@ from typing import Protocol
 from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
-from agent_runtime.domain.budgets import BudgetLimit
+from agent_runtime.domain.budgets import BudgetLimit, RunBudget, RunUsage
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.ledger import (
     ArgsHash,
@@ -22,11 +23,8 @@ from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
     Run,
-    RunBudget,
     RunDraft,
-    RunError,
     RunId,
-    RunUsage,
 )
 from agent_runtime.domain.tools import ToolSelection
 
@@ -431,8 +429,13 @@ class RunRepository(Protocol):
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
+        audit_event: AuditEventDraft,
     ) -> None:
-        """Mark a running Run budget_exceeded with partial output, error, history and usage."""
+        """Atomically mark a running Run budget_exceeded and append its budget.exceeded audit.
+
+        Both the terminal Run transition and the Audit event must commit together so an audit
+        failure never leaves a terminal Run whose budget.exceeded event was lost.
+        """
         ...
 
     async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:

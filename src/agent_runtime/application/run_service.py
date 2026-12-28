@@ -7,10 +7,10 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
 from agent_runtime.domain.agent_config import AgentId, parse_agent_id
+from agent_runtime.domain.budgets import RunBudget
 from agent_runtime.domain.runs import (
     InvalidParentRunError,
     Run,
-    RunBudget,
     RunDraft,
     RunId,
     parse_parent_run_id,
@@ -63,9 +63,6 @@ class RunService:
         agent_id: str | None = None,
         parent_run_id: str | None = None,
         budget: RunBudget | None = None,
-        max_steps: int | None = None,
-        max_tokens: int | None = None,
-        max_wall_clock_s: float | None = None,
     ) -> SubmitResult:
         """Validate a Task, snapshot the agent config and create a queued Run if absent."""
         spec = parse_task(task=task, idempotency_key=idempotency_key)
@@ -80,15 +77,7 @@ class RunService:
         if not await self._config_source.check_available():
             raise ConfigurationUnavailableError()
         snapshot = await self._agent_config.resolve(resolved_agent)
-        resolved_budget = (
-            budget
-            if budget is not None
-            else self._default_budget.with_overrides(
-                max_steps=max_steps,
-                max_tokens=max_tokens,
-                max_wall_clock_s=max_wall_clock_s,
-            )
-        )
+        resolved_budget = budget if budget is not None else self._default_budget
         draft = RunDraft(
             id=RunId(self._ids.new_id()),
             agent_id=resolved_agent,

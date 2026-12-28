@@ -1,5 +1,6 @@
 """Pydantic AI + DeepSeek adapter executing a Run with its snapshotted config and Tools."""
 
+import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from typing import Protocol, cast
@@ -7,6 +8,7 @@ from typing import Protocol, cast
 from pydantic import StrictBool
 from pydantic_ai import (
     Agent,
+    CancellationToken,
     Conversation,
     ConversationTypeAdapter,
     DeferredToolRequests,
@@ -26,6 +28,7 @@ from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
     ModelTimeoutError,
+    RunCancelled,
     RunTimedOut,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -59,13 +62,13 @@ from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
 from agent_runtime.domain.budgets import (
     BudgetLimit,
+    RunUsage,
     budget_exceeded_error,
     exceeded_budget_limit,
     remaining_wall_clock_s,
 )
 from agent_runtime.domain.hitl import HitlKind, metadata_hitl_kind
 from agent_runtime.domain.json import JsonValue, strip_nul, to_json_value
-from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
 from agent_runtime.infrastructure.runtime_tools import (
@@ -83,6 +86,23 @@ from agent_runtime.infrastructure.tool_gate_toolset import (
 
 type ModelFactory = Callable[[ModelConfig], Model | None]
 type ToolsetFactory = Callable[[str, str, ToolGate], AbstractToolset[AgentRunDeps]]
+
+
+class DeadlineScheduler(Protocol):
+    """Schedules the one-shot callback that enforces a Run wall-clock deadline."""
+
+    def schedule(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """Schedule callback once after delay_s seconds; return its cancel function."""
+        ...
+
+
+class AsyncioDeadlineScheduler:
+    """Production DeadlineScheduler backed by the running asyncio event loop."""
+
+    def schedule(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """Schedule callback on the event loop after delay_s seconds."""
+        handle = asyncio.get_running_loop().call_later(delay_s, callback)
+        return handle.cancel
 
 
 class _HumanDecision(Protocol):
@@ -332,12 +352,16 @@ class PydanticAIAgentRunner:
         mcp_servers: Mapping[str, str] | None = None,
         toolset_factory: ToolsetFactory | None = None,
         delegation: DelegationService | None = None,
+        deadline_scheduler: DeadlineScheduler | None = None,
     ) -> None:
         self._gate = gate
         self._model_factory = model_factory
         self._mcp_servers = dict(mcp_servers or {})
         self._toolset_factory: ToolsetFactory = toolset_factory or _default_toolset_factory
         self._delegation = delegation
+        self._deadline_scheduler: DeadlineScheduler = (
+            deadline_scheduler if deadline_scheduler is not None else AsyncioDeadlineScheduler()
+        )
 
     def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
         toolsets: list[AbstractToolset[AgentRunDeps]] = []
@@ -489,6 +513,13 @@ class PydanticAIAgentRunner:
             total_tokens_limit=task.budget.max_tokens,
         )
         metadata = {"run_id": str(task.run_id), "task_id": task_id}
+        cancellation_token: CancellationToken | None = None
+        cancel_deadline: Callable[[], None] | None = None
+        if remaining_s is not None:
+            cancellation_token = CancellationToken()
+            cancel_deadline = self._deadline_scheduler.schedule(
+                remaining_s, cancellation_token.cancel
+            )
         try:
             async with agent:
                 if conversation is not None:
@@ -497,7 +528,7 @@ class PydanticAIAgentRunner:
                         deferred_tool_results=deferred_tool_results,
                         deps=deps,
                         usage_limits=usage_limits,
-                        timeout=remaining_s,
+                        cancellation_token=cancellation_token,
                         metadata=metadata,
                     )
                 else:
@@ -505,7 +536,7 @@ class PydanticAIAgentRunner:
                         task.input,
                         deps=deps,
                         usage_limits=usage_limits,
-                        timeout=remaining_s,
+                        cancellation_token=cancellation_token,
                         metadata=metadata,
                     )
         except AgentExecutionError:
@@ -524,7 +555,7 @@ class PydanticAIAgentRunner:
                 message_history=[],
                 usage=RunUsage(),
             )
-        except RunTimedOut as exc:
+        except (RunTimedOut, RunCancelled) as exc:
             return _budget_outcome_from_error(
                 task, BudgetLimit.WALL_CLOCK, exc, fallback_usage=tracker.usage
             )
@@ -579,6 +610,9 @@ class PydanticAIAgentRunner:
             raise AgentExecutionError(
                 "agent_error", f"Agent run failed: {type(exc).__name__}"
             ) from exc
+        finally:
+            if cancel_deadline is not None:
+                cancel_deadline()
 
         agent_usage = result.usage
         usage = RunUsage(

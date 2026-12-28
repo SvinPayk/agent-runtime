@@ -90,6 +90,7 @@ async def test_run_snapshot_isolated_from_later_nacos_changes_while_new_runs_use
         source,
         agent_id=TEST_AGENT_ID,
         hitl=make_hitl_service(clock, run_repository=repository),
+        audit=audit,
     )
 
     first = await service.submit(task="First task", idempotency_key="snapshot-key-1")

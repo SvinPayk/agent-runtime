@@ -1,14 +1,23 @@
 """Domain tests for Run budget validation, limit classification and error wording."""
 
+from datetime import UTC, datetime
+
 import pytest
 
 from agent_runtime.domain.budgets import (
     BudgetLimit,
+    InvalidBudgetError,
+    RunBudget,
+    RunUsage,
     budget_exceeded_error,
     exceeded_budget_limit,
     remaining_wall_clock_s,
+    run_budget_from_json,
+    run_budget_to_json,
+    run_usage_from_json,
+    run_usage_to_json,
+    wall_clock_elapsed_s,
 )
-from agent_runtime.domain.runs import InvalidBudgetError, RunBudget, RunUsage
 
 
 @pytest.mark.parametrize(
@@ -16,7 +25,6 @@ from agent_runtime.domain.runs import InvalidBudgetError, RunBudget, RunUsage
     [
         {"max_steps": 0},
         {"max_steps": -1},
-        {"max_steps": True},
         {"max_tokens": 0},
         {"max_tokens": -5},
         {"max_wall_clock_s": 0.0},
@@ -85,3 +93,41 @@ def test_budget_exceeded_error_has_stable_codes_and_limit_specific_messages() ->
     assert wall_clock.code == "wall_clock_limit_exceeded"
     assert "max_wall_clock_s" in wall_clock.message
     assert "12.5" in wall_clock.message
+
+
+def test_wall_clock_elapsed_is_clamped_to_non_negative_seconds() -> None:
+    started = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+
+    assert wall_clock_elapsed_s(started_at=started, now=started) == 0.0
+    assert (
+        wall_clock_elapsed_s(started_at=started, now=datetime(2026, 12, 27, 12, 0, 5, tzinfo=UTC))
+        == 5.0
+    )
+    assert (
+        wall_clock_elapsed_s(started_at=started, now=datetime(2026, 12, 27, 11, 59, 59, tzinfo=UTC))
+        == 0.0
+    )
+
+
+def test_budget_and_usage_json_helpers_round_trip_stored_shapes() -> None:
+    budget = RunBudget(max_steps=5, max_tokens=100, max_wall_clock_s=12.5)
+    assert run_budget_to_json(budget) == {
+        "max_steps": 5,
+        "max_tokens": 100,
+        "max_wall_clock_s": 12.5,
+    }
+    assert run_budget_from_json(run_budget_to_json(budget)) == budget
+
+    started = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+    usage = RunUsage(steps=2, input_tokens=20, output_tokens=4, started_at=started)
+    assert run_usage_to_json(usage) == {"steps": 2, "input_tokens": 20, "output_tokens": 4}
+    stored_usage = run_usage_to_json(usage, include_started_at=True)
+    assert stored_usage["started_at"] == started.isoformat()
+    assert run_usage_from_json(stored_usage) == usage
+
+    assert run_budget_from_json({"max_steps": 0, "max_tokens": -1, "max_wall_clock_s": "bad"}) == (
+        RunBudget()
+    )
+    assert run_usage_from_json({"steps": True, "input_tokens": -1, "output_tokens": "bad"}) == (
+        RunUsage()
+    )

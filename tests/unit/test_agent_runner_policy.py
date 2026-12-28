@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-import time
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from typing import cast
 
@@ -14,17 +15,20 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_hitl_service,
+    make_keyed_draft,
 )
 from tests.support.fixtures import (
     MINIMAL_OUTPUT_SCHEMA,
     NOTES_OUTPUT_SCHEMA,
     TEST_OUTPUT_SCHEMA,
     assert_valid_output,
+    make_test_snapshot,
 )
 from tests.support.llm_stub import MINIMAL_ARGS, REPORT_ARGS
 
@@ -40,13 +44,14 @@ from agent_runtime.application.ports import (
     DeferredDecision,
     RunUsageObserver,
 )
+from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
-from agent_runtime.domain.budgets import BudgetLimit
+from agent_runtime.domain.budgets import BudgetLimit, RunBudget, RunUsage
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import JsonValue
-from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId, RunUsage
+from agent_runtime.domain.runs import IdempotencyKey, RunId, RunStatus
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
@@ -55,7 +60,10 @@ from agent_runtime.domain.tools import (
     ToolSelection,
     ToolSpec,
 )
-from agent_runtime.infrastructure.agent_runner import PydanticAIAgentRunner
+from agent_runtime.infrastructure.agent_runner import (
+    AsyncioDeadlineScheduler,
+    PydanticAIAgentRunner,
+)
 from agent_runtime.infrastructure.tool_gate_toolset import AgentRunDeps, wrap_with_gate
 
 RUN_ID = RunId("00000000-0000-4000-8000-000000000001")
@@ -124,6 +132,36 @@ class ScriptedModel:
         )
 
 
+class ManualDeadlineScheduler:
+    """Deterministic DeadlineScheduler fake fired explicitly by tests."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+        self._callbacks: list[Callable[[], None] | None] = []
+
+    def schedule(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        index = len(self._callbacks)
+        self._callbacks.append(callback)
+        self.delays.append(delay_s)
+
+        def cancel() -> None:
+            if index < len(self._callbacks):
+                self._callbacks[index] = None
+
+        return cancel
+
+    def fire_due(self) -> None:
+        """Invoke every still-scheduled callback once."""
+        callbacks = [callback for callback in self._callbacks if callback is not None]
+        self._callbacks = [None] * len(self._callbacks)
+        for callback in callbacks:
+            callback()
+
+    def has_active(self) -> bool:
+        """Whether any scheduled callback has not been cancelled or fired."""
+        return any(callback is not None for callback in self._callbacks)
+
+
 class RunnerHarness:
     def __init__(self, script: ScriptedModel) -> None:
         self.clock = FakeClock()
@@ -131,7 +169,12 @@ class RunnerHarness:
         self.hitl_repository = InMemoryHitlRepository()
         ids = SequentialIdGenerator()
         self.audit = AuditService(self.audit_repository, self.clock)
-        self.runs = InMemoryRunRepository(clock=self.clock, hitl_repository=self.hitl_repository)
+        self.runs = InMemoryRunRepository(
+            clock=self.clock,
+            hitl_repository=self.hitl_repository,
+            audit_repository=self.audit_repository,
+        )
+        self.deadline_scheduler = ManualDeadlineScheduler()
         self.hitl = HitlService(
             self.hitl_repository,
             self.clock,
@@ -210,6 +253,7 @@ class RunnerHarness:
             model_factory=lambda _config: FunctionModel(script),
             mcp_servers={"filesystem": "http://fake/mcp"},
             toolset_factory=toolset_factory,
+            deadline_scheduler=self.deadline_scheduler,
         )
 
     def task_for(
@@ -786,6 +830,28 @@ async def test_successful_run_within_budget_completes_unchanged() -> None:
     assert result.usage.output_tokens == 2
     assert len(observer.snapshots) == 1
     assert observer.snapshots[0] == result.usage
+    assert harness.deadline_scheduler.delays == [60.0]
+    assert not harness.deadline_scheduler.has_active()
+
+
+async def test_run_at_exact_step_and_token_boundary_completes_normally() -> None:
+    script = ScriptedModel([[("call_read", "read_tool", {"path": "/data/books.md"})]])
+    harness = RunnerHarness(script)
+    observer = RecordingUsageObserver()
+
+    result = await harness.run(
+        budget=RunBudget(max_steps=2, max_tokens=24, max_wall_clock_s=60.0),
+        usage_observer=observer,
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert result.usage.steps == 2
+    assert result.usage.input_tokens == 20
+    assert result.usage.output_tokens == 4
+    assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
+    assert [snapshot.steps for snapshot in observer.snapshots] == [1, 2]
+    assert not harness.deadline_scheduler.has_active()
 
 
 async def test_step_limit_stops_agent_loop_and_returns_budget_outcome() -> None:
@@ -843,11 +909,21 @@ async def test_token_limit_accounts_from_usage_and_returns_budget_outcome() -> N
     assert observer.snapshots[0].output_tokens == 2
 
 
-async def test_wall_clock_deadline_interrupts_long_model_step() -> None:
-    async def slow_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        await asyncio.sleep(5)
+class BlockingModel:
+    """Scripted model that blocks until cancelled, signalling when the request started."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self, _messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        self.started.set()
+        await self.release.wait()
         return ModelResponse(parts=[TextPart("too late")])
 
+
+async def test_wall_clock_deadline_interrupts_long_model_step() -> None:
+    model = BlockingModel()
     clock = FakeClock()
     audit = AuditService(InMemoryAuditRepository(), clock)
     gate = ToolGate(
@@ -855,27 +931,32 @@ async def test_wall_clock_deadline_interrupts_long_model_step() -> None:
         audit=audit,
         hitl=make_hitl_service(clock),
     )
+    scheduler = ManualDeadlineScheduler()
     runner = PydanticAIAgentRunner(
         gate=gate,
-        model_factory=lambda _config: FunctionModel(slow_model),
+        model_factory=lambda _config: FunctionModel(model),
+        deadline_scheduler=scheduler,
     )
 
-    started = time.monotonic()
-    result = await runner.run(
-        AgentTask(
-            run_id=RUN_ID,
-            idempotency_key=TASK_ID,
-            input="test task",
-            budget=RunBudget(max_steps=5, max_wall_clock_s=0.05),
-            agent_id=AgentId("default"),
-            instructions=TEST_INSTRUCTIONS,
-            output_schema=TEST_OUTPUT_SCHEMA,
-            model=ModelConfig(name="deepseek-flash"),
+    run_task = asyncio.create_task(
+        runner.run(
+            AgentTask(
+                run_id=RUN_ID,
+                idempotency_key=TASK_ID,
+                input="test task",
+                budget=RunBudget(max_steps=5, max_wall_clock_s=2.5),
+                agent_id=AgentId("default"),
+                instructions=TEST_INSTRUCTIONS,
+                output_schema=TEST_OUTPUT_SCHEMA,
+                model=ModelConfig(name="deepseek-flash"),
+            )
         )
     )
-    elapsed = time.monotonic() - started
+    await model.started.wait()
+    assert scheduler.delays == [2.5]
+    scheduler.fire_due()
+    result = await asyncio.wait_for(run_task, timeout=2.0)
 
-    assert elapsed < 1.0
     assert isinstance(result, AgentBudgetExceededOutcome)
     assert result.limit is BudgetLimit.WALL_CLOCK
     assert result.error.code == "wall_clock_limit_exceeded"
@@ -883,6 +964,19 @@ async def test_wall_clock_deadline_interrupts_long_model_step() -> None:
     assert result.usage.steps == 0
     assert isinstance(result.message_history, list)
     assert result.message_history
+    assert not scheduler.has_active()
+
+
+async def test_asyncio_deadline_scheduler_fires_and_cancels_callbacks() -> None:
+    scheduler = AsyncioDeadlineScheduler()
+    fired = asyncio.Event()
+    scheduler.schedule(0.0, fired.set)
+    await asyncio.wait_for(fired.wait(), timeout=1.0)
+
+    cancelled = asyncio.Event()
+    cancel = scheduler.schedule(3600.0, cancelled.set)
+    cancel()
+    assert not cancelled.is_set()
 
 
 async def test_exhausted_wall_clock_stops_before_any_model_request() -> None:
@@ -938,6 +1032,134 @@ async def test_resume_from_hitl_enforces_persisted_token_budget() -> None:
     assert result.error.code == "token_limit_exceeded"
     assert result.usage == paused.usage
     assert harness.calls == []
+
+
+async def test_resume_from_hitl_with_remaining_steps_exceeds_budget_during_later_turn() -> None:
+    script = ScriptedModel(
+        [
+            [("call_write", "write_tool", {"name": "Dune"})],
+            [("call_read", "read_tool", {"path": "/data/books.md"})],
+        ]
+    )
+    harness = RunnerHarness(script)
+    budget = RunBudget(max_steps=2, max_tokens=100)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-0000000000a1",
+            "resume-steps-key",
+            "Save Dune",
+            harness.clock,
+        ),
+        budget=budget,
+        profile_snapshot=make_test_snapshot(mcp_servers=("filesystem",)),
+    )
+    run, _ = await harness.runs.create_if_absent(draft)
+    worker = RunWorker(
+        harness.runs,
+        harness.runner,
+        harness.clock,
+        FakeConfigSource(),
+        agent_id=AgentId("default"),
+        hitl=harness.hitl,
+        audit=harness.audit,
+    )
+
+    assert await worker.process_next() is True
+    waiting = harness.runs.runs_by_id[run.id]
+    assert waiting.status is RunStatus.WAITING_HITL
+    assert waiting.usage.steps == 1
+    pending = await harness.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    await harness.hitl.resolve_approval(
+        pending[0].id, approved=True, comment=None, decided_by="user"
+    )
+
+    assert await worker.process_next() is True
+
+    exceeded = harness.runs.runs_by_id[run.id]
+    assert exceeded.status is RunStatus.BUDGET_EXCEEDED
+    assert exceeded.error is not None
+    assert exceeded.error.code == "step_limit_exceeded"
+    assert exceeded.output is not None
+    assert exceeded.output["partial"] is True
+    assert "tool_calls" in exceeded.output
+    assert exceeded.usage.steps == 2
+    assert exceeded.usage.input_tokens == 20
+    assert exceeded.usage.output_tokens == 4
+    assert exceeded.finished_at is not None
+    budget_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.BUDGET_EXCEEDED
+    ]
+    assert len(budget_events) == 1
+    assert budget_events[0].payload["limit"] == "steps"
+    assert budget_events[0].payload["error_code"] == "step_limit_exceeded"
+    assert budget_events[0].payload["usage"] == {
+        "steps": 2,
+        "input_tokens": 20,
+        "output_tokens": 4,
+    }
+
+
+async def test_resume_from_hitl_with_remaining_tokens_exceeds_budget_during_later_turn() -> None:
+    script = ScriptedModel(
+        [
+            [("call_write", "write_tool", {"name": "Dune"})],
+            [("call_read", "read_tool", {"path": "/data/books.md"})],
+        ]
+    )
+    harness = RunnerHarness(script)
+    budget = RunBudget(max_steps=5, max_tokens=20)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-0000000000a2",
+            "resume-tokens-key",
+            "Save Dune",
+            harness.clock,
+        ),
+        budget=budget,
+        profile_snapshot=make_test_snapshot(mcp_servers=("filesystem",)),
+    )
+    run, _ = await harness.runs.create_if_absent(draft)
+    worker = RunWorker(
+        harness.runs,
+        harness.runner,
+        harness.clock,
+        FakeConfigSource(),
+        agent_id=AgentId("default"),
+        hitl=harness.hitl,
+        audit=harness.audit,
+    )
+
+    assert await worker.process_next() is True
+    assert harness.runs.runs_by_id[run.id].usage.steps == 1
+    pending = await harness.hitl.list_by_status(HitlStatus.PENDING)
+    assert len(pending) == 1
+    await harness.hitl.resolve_approval(
+        pending[0].id, approved=True, comment=None, decided_by="user"
+    )
+
+    assert await worker.process_next() is True
+
+    exceeded = harness.runs.runs_by_id[run.id]
+    assert exceeded.status is RunStatus.BUDGET_EXCEEDED
+    assert exceeded.error is not None
+    assert exceeded.error.code == "token_limit_exceeded"
+    assert exceeded.output is not None
+    assert exceeded.output["partial"] is True
+    assert "tool_calls" in exceeded.output
+    assert exceeded.usage.steps == 2
+    assert exceeded.usage.input_tokens == 20
+    assert exceeded.usage.output_tokens == 4
+    budget_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.BUDGET_EXCEEDED
+    ]
+    assert len(budget_events) == 1
+    assert budget_events[0].payload["limit"] == "tokens"
+    assert budget_events[0].payload["error_code"] == "token_limit_exceeded"
 
 
 async def test_resume_from_hitl_enforces_wall_clock_elapsed_before_next_step() -> None:

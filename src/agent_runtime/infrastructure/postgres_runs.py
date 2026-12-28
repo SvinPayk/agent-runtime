@@ -1,6 +1,5 @@
 """Postgres RunRepository adapter using SQLAlchemy Core over the Alembic-managed schema."""
 
-import math
 from collections.abc import Mapping
 from datetime import datetime
 from typing import cast
@@ -18,6 +17,15 @@ from agent_runtime.domain.agent_config import (
     profile_snapshot_from_json,
     profile_snapshot_to_json,
 )
+from agent_runtime.domain.audit import AuditEventDraft
+from agent_runtime.domain.budgets import (
+    RunUsage,
+    run_budget_from_json,
+    run_budget_to_json,
+    run_usage_from_json,
+    run_usage_to_json,
+)
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import (
     HitlKind,
     HitlRequest,
@@ -30,18 +38,14 @@ from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
     Run,
-    RunBudget,
     RunDraft,
-    RunError,
     RunId,
     RunStatus,
-    RunUsage,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
+from agent_runtime.infrastructure.postgres_audit import insert_audit_event
 from agent_runtime.infrastructure.postgres_hitl import hitl_request_from_row
 from agent_runtime.infrastructure.postgres_tables import hitl_requests_table, runs_table
-
-_DEFAULT_MAX_STEPS = RunBudget().max_steps
 
 
 def _require_str(value: object, field: str) -> str:
@@ -62,52 +66,6 @@ def _optional_datetime(value: object, field: str) -> datetime | None:
     return _require_datetime(value, field)
 
 
-def _valid_positive_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return None
-    return value
-
-
-def _valid_wall_clock(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    parsed = float(value)
-    if not math.isfinite(parsed) or parsed <= 0:
-        return None
-    return parsed
-
-
-def _parse_budget(value: object) -> RunBudget:
-    if not isinstance(value, Mapping):
-        return RunBudget()
-    budget = cast(Mapping[str, object], value)
-    max_steps = _valid_positive_int(budget.get("max_steps"))
-    return RunBudget(
-        max_steps=max_steps if max_steps is not None else _DEFAULT_MAX_STEPS,
-        max_tokens=_valid_positive_int(budget.get("max_tokens")),
-        max_wall_clock_s=_valid_wall_clock(budget.get("max_wall_clock_s")),
-    )
-
-
-def _parse_usage(value: object) -> RunUsage:
-    if not isinstance(value, Mapping):
-        return RunUsage()
-    usage = cast(Mapping[str, object], value)
-    steps = usage.get("steps")
-    input_tokens = usage.get("input_tokens")
-    output_tokens = usage.get("output_tokens")
-    started_at_raw = usage.get("started_at")
-    started_at: datetime | None = None
-    if isinstance(started_at_raw, str):
-        started_at = datetime.fromisoformat(started_at_raw)
-    return RunUsage(
-        steps=steps if isinstance(steps, int) else 0,
-        input_tokens=input_tokens if isinstance(input_tokens, int) else 0,
-        output_tokens=output_tokens if isinstance(output_tokens, int) else 0,
-        started_at=started_at,
-    )
-
-
 def _parse_error(value: object) -> RunError | None:
     if value is None:
         return None
@@ -118,23 +76,6 @@ def _parse_error(value: object) -> RunError | None:
         code=_require_str(error.get("code"), "error.code"),
         message=_require_str(error.get("message"), "error.message"),
     )
-
-
-def _serialize_budget(budget: RunBudget) -> dict[str, JsonValue]:
-    return {
-        "max_steps": budget.max_steps,
-        "max_tokens": budget.max_tokens,
-        "max_wall_clock_s": budget.max_wall_clock_s,
-    }
-
-
-def _serialize_usage(usage: RunUsage) -> dict[str, JsonValue]:
-    return {
-        "steps": usage.steps,
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
-        "started_at": usage.started_at.isoformat() if usage.started_at is not None else None,
-    }
 
 
 def _serialize_output(output: dict[str, JsonValue]) -> JsonValue:
@@ -193,8 +134,8 @@ def _row_to_run(values: RowMapping) -> Run:
         output=output,
         error=_parse_error(values["error"]),
         message_history=as_json_value(values["message_history"]),
-        budget=_parse_budget(values["budget"]),
-        usage=_parse_usage(values["usage"]),
+        budget=run_budget_from_json(values["budget"]),
+        usage=run_usage_from_json(values["usage"]),
         created_at=_require_datetime(values["created_at"], "created_at"),
         updated_at=_require_datetime(values["updated_at"], "updated_at"),
         finished_at=_optional_datetime(values["finished_at"], "finished_at"),
@@ -234,8 +175,8 @@ class PostgresRunRepository:
                 error=None,
                 message_history=[],
                 conversation=None,
-                budget=_serialize_budget(draft.budget),
-                usage=_serialize_usage(RunUsage()),
+                budget=run_budget_to_json(draft.budget),
+                usage=run_usage_to_json(RunUsage(), include_started_at=True),
                 created_at=draft.created_at,
                 updated_at=draft.created_at,
                 finished_at=None,
@@ -408,7 +349,7 @@ class PostgresRunRepository:
                 runs_table.c.id == _uuid(run_id),
                 runs_table.c.status == RunStatus.RUNNING.value,
             )
-            .values(usage=_serialize_usage(usage), updated_at=updated_at)
+            .values(usage=run_usage_to_json(usage, include_started_at=True), updated_at=updated_at)
             .returning(runs_table.c.id)
         )
         async with self._engine.begin() as connection:
@@ -436,7 +377,7 @@ class PostgresRunRepository:
                 status=RunStatus.WAITING_HITL.value,
                 conversation=sanitize_json_value(conversation),
                 message_history=sanitize_json_value(message_history),
-                usage=_serialize_usage(usage),
+                usage=run_usage_to_json(usage, include_started_at=True),
                 updated_at=updated_at,
             )
             .returning(runs_table.c.id)
@@ -587,8 +528,9 @@ class PostgresRunRepository:
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
+        audit_event: AuditEventDraft,
     ) -> None:
-        """Persist a budget-exceeded Run with partial output, error, history and usage."""
+        """Atomically persist the budget-exceeded Run and its budget.exceeded audit event."""
         await self._finish(
             run_id,
             status=RunStatus.BUDGET_EXCEEDED,
@@ -597,6 +539,7 @@ class PostgresRunRepository:
             message_history=message_history,
             usage=usage,
             finished_at=finished_at,
+            audit_event=audit_event,
         )
 
     async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:
@@ -625,6 +568,7 @@ class PostgresRunRepository:
         message_history: JsonValue,
         usage: RunUsage,
         finished_at: datetime,
+        audit_event: AuditEventDraft | None = None,
     ) -> None:
         stmt = (
             update(runs_table)
@@ -637,7 +581,7 @@ class PostgresRunRepository:
                 output=output,
                 error=error,
                 message_history=sanitize_json_value(message_history),
-                usage=_serialize_usage(usage),
+                usage=run_usage_to_json(usage, include_started_at=True),
                 updated_at=finished_at,
                 finished_at=finished_at,
             )
@@ -645,5 +589,7 @@ class PostgresRunRepository:
         )
         async with self._engine.begin() as connection:
             row = (await connection.execute(stmt)).one_or_none()
-        if row is None:
-            raise RunStateConflictError(f"Run {run_id} is not running")
+            if row is None:
+                raise RunStateConflictError(f"Run {run_id} is not running")
+            if audit_event is not None:
+                await insert_audit_event(connection, audit_event)

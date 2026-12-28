@@ -35,6 +35,7 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.budgets import BudgetLimit
 from agent_runtime.domain.ledger import (
     LedgerKey,
     VerificationOutcome,
@@ -79,9 +80,13 @@ class ApiHarness:
     ) -> None:
         self.clock = FakeClock()
         self.hitl_repository = InMemoryHitlRepository()
-        self.repository = InMemoryRunRepository(self.clock, hitl_repository=self.hitl_repository)
-        self.ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
+        self.repository = InMemoryRunRepository(
+            self.clock,
+            hitl_repository=self.hitl_repository,
+            audit_repository=self.audit_repository,
+        )
+        self.ids = SequentialIdGenerator()
         self.audit_service = AuditService(self.audit_repository, self.clock)
         self.hitl_service = HitlService(
             self.hitl_repository,
@@ -251,6 +256,9 @@ async def test_submit_stores_budget_overrides_and_get_exposes_budget() -> None:
         {"max_tokens": 0},
         {"max_wall_clock_s": 0},
         {"max_steps": "two"},
+        {"max_steps": True},
+        {"max_tokens": True},
+        {"max_wall_clock_s": True},
         {"unknown": 1},
     ],
 )
@@ -295,6 +303,14 @@ async def test_get_run_exposes_budget_exceeded_partial_output_error_and_usage() 
                 started_at=datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC),
             ),
             finished_at=finished,
+            audit_event=harness.audit_service.budget_exceeded_event(
+                run_id=run_id,
+                task_id="over-budget-key",
+                limit=BudgetLimit.TOKENS,
+                budget=harness.repository.runs_by_id[run_id].budget,
+                usage=RunUsage(steps=2, input_tokens=8, output_tokens=4),
+                error_code="token_limit_exceeded",
+            ),
         )
         response = await client.get(f"/runs/{run_id}")
 
