@@ -109,6 +109,16 @@ class HitlDecision(StrEnum):
     CONFIRMED = "confirmed"
 
 
+class HitlWaitOutcome(StrEnum):
+    """Outcome recorded on the hitl.wait trace span for a finished HITL wait."""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    ANSWERED = "answered"
+    CONFIRMED = "confirmed"
+    EXPIRED = "expired"
+
+
 class VerificationReason(StrEnum):
     """Reason stored on a verification HITL request."""
 

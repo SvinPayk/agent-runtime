@@ -161,21 +161,35 @@ def test_settings_langfuse_tracing_active_requires_flag_host_and_keys(
     assert load_settings(env_file=None).langfuse_tracing_active is False
 
 
-def test_settings_normalizes_langfuse_host_and_rejects_non_http_scheme(
+def test_settings_normalizes_langfuse_host_and_marks_invalid_host(
     monkeypatch: pytest.MonkeyPatch, clean_env: None
 ) -> None:
     for name, value in _REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("LANGFUSE_HOST", "  https://cloud.langfuse.com/  ")
 
-    assert load_settings(env_file=None).langfuse_host == "https://cloud.langfuse.com"
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == "https://cloud.langfuse.com"
+    assert settings.langfuse_host_valid is True
 
     monkeypatch.setenv("LANGFUSE_HOST", "   ")
-    assert load_settings(env_file=None).langfuse_host == ""
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == ""
+    assert settings.langfuse_host_valid is True
 
+    # Malformed host never breaks startup, especially while tracing is disabled.
     monkeypatch.setenv("LANGFUSE_HOST", "cloud.langfuse.com")
-    with pytest.raises(ValidationError):
-        load_settings(env_file=None)
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == "cloud.langfuse.com"
+    assert settings.langfuse_host_valid is False
+    assert settings.langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host_valid is False
+    assert settings.langfuse_tracing_active is False
 
 
 def test_settings_requires_postgres_credentials(clean_env: None) -> None:

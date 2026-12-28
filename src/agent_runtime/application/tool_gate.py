@@ -59,7 +59,6 @@ class ToolExecution:
     result: JsonValue
     invoked: bool
     completed_idempotency_key: LedgerKey | None = None
-    replayed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,16 +127,27 @@ class ToolGate:
             tracing=self._tracing,
         )
 
-    def annotate_tool_call(self, *, run_id: RunId, task_id: str, tool_name: str) -> None:
-        """Attach Run, Task, Tool and Risk tier attributes to the active tool span."""
-        evaluation = self._policy.evaluate(tool_name)
+    def annotate_tool_call(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        evaluation: PolicyEvaluation | None = None,
+    ) -> None:
+        """Attach Run, Task, Tool and Risk tier attributes to the active tool span.
+
+        ``evaluation`` lets callers that already evaluated the Policy for the same Tool pass
+        it in instead of evaluating twice.
+        """
+        resolved = self._policy.evaluate(tool_name) if evaluation is None else evaluation
         attributes: dict[str, TraceValue] = {
             "run.id": str(run_id),
             "task.id": task_id,
             "tool.name": tool_name,
         }
-        if evaluation.risk_tier is not None:
-            attributes["tool.risk_tier"] = evaluation.risk_tier.value
+        if resolved.risk_tier is not None:
+            attributes["tool.risk_tier"] = resolved.risk_tier.value
         self._tracing.annotate_current_span(attributes)
 
     def uses_ledger(self, tool_name: str) -> bool:
@@ -297,7 +307,6 @@ class ToolGate:
                 result=claim.entry.result,
                 invoked=False,
                 completed_idempotency_key=claim.entry.idempotency_key,
-                replayed=True,
             )
         if claim.kind is LedgerClaimKind.IN_PROGRESS:
             return ToolExecution(
@@ -415,7 +424,6 @@ class ToolGate:
         """Create an idempotent pending verification HITL request and audit when created."""
         request, created = await self._hitl.request_verification(
             run_id=run_id,
-            task_id=task_id,
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             args=args,
@@ -453,8 +461,13 @@ class ToolGate:
         Unapproved require_approval Tools never reach MCP through this method: the adapter must
         defer them via Pydantic AI, and a direct call fails closed with a refusal.
         """
-        self.annotate_tool_call(run_id=run_id, task_id=task_id, tool_name=tool_name)
         evaluation = self._policy.evaluate(tool_name)
+        self.annotate_tool_call(
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            evaluation=evaluation,
+        )
         if evaluation.decision is PolicyDecision.ALLOW:
             return None
         if evaluation.decision is PolicyDecision.REQUIRE_APPROVAL and approved:
@@ -539,7 +552,6 @@ class ToolGate:
         """Create an idempotent pending input-required HITL request and audit when created."""
         request, created = await self._hitl.request_input(
             run_id=run_id,
-            task_id=task_id,
             tool_call_id=tool_call_id,
             question=question,
         )
@@ -565,7 +577,6 @@ class ToolGate:
         )
         request, created = await self._hitl.request_post_action_verification(
             run_id=run_id,
-            task_id=task_id,
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             args=args,
@@ -594,7 +605,6 @@ class ToolGate:
             raise PolicyViolationError(tool_name=tool_name, decision=evaluation.decision.value)
         request, created = await self._hitl.request_approval(
             run_id=run_id,
-            task_id=task_id,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             args=args,

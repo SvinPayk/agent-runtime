@@ -31,6 +31,7 @@ from agent_runtime.application.tracing import (
     Tracing,
 )
 from agent_runtime.application.tracing import Span as TraceSpan
+from agent_runtime.domain.runs import RunId
 from agent_runtime.infrastructure.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -53,21 +54,30 @@ def langfuse_otlp_headers(public_key: str, secret_key: str) -> dict[str, str]:
     }
 
 
+def _trace_digest(trace_key: str) -> bytes:
+    return hashlib.sha256(f"{_SERVICE_NAME}:{trace_key}".encode()).digest()
+
+
+def _trace_ids(trace_key: str) -> tuple[int, int]:
+    digest = _trace_digest(trace_key)
+    return (
+        int.from_bytes(digest[:16], "big") or 1,
+        int.from_bytes(digest[16:24], "big") or 1,
+    )
+
+
 def _trace_id_int(trace_key: str) -> int:
-    digest = hashlib.sha256(f"{_SERVICE_NAME}:{trace_key}".encode()).digest()
-    return int.from_bytes(digest[:16], "big") or 1
+    return _trace_ids(trace_key)[0]
 
 
-def trace_id_for_run(run_id: str) -> str:
+def trace_id_for_run(run_id: RunId) -> str:
     """Return the deterministic 32-hex OTel trace id for a Run id."""
     return f"{_trace_id_int(run_id):032x}"
 
 
 def derive_trace_context(trace_key: str) -> Context:
     """Build an OTel context carrying a deterministic trace id for a Run key."""
-    digest = hashlib.sha256(f"{_SERVICE_NAME}:{trace_key}".encode()).digest()
-    trace_id = int.from_bytes(digest[:16], "big") or 1
-    span_id = int.from_bytes(digest[16:24], "big") or 1
+    trace_id, span_id = _trace_ids(trace_key)
     parent = SpanContext(
         trace_id=trace_id,
         span_id=span_id,
@@ -122,6 +132,7 @@ class OpenTelemetryTracing:
         attributes: TraceAttributes | None = None,
         trace_key: str | None = None,
     ) -> AbstractContextManager[TraceSpan]:
+        """Open a recording span around the wrapped operation without raising into it."""
         return self._span_context(name, attributes=attributes, trace_key=trace_key)
 
     @contextmanager
@@ -169,6 +180,7 @@ class OpenTelemetryTracing:
         end_time: datetime,
         trace_key: str | None = None,
     ) -> None:
+        """Record an already-finished span with explicit timestamps, never raising."""
         try:
             context = derive_trace_context(trace_key) if trace_key is not None else None
             start_ns = _unix_nanos(start_time)
@@ -189,6 +201,7 @@ class OpenTelemetryTracing:
             logger.warning("tracing_record_span_failed", extra={"span_name": name})
 
     def annotate_current_span(self, attributes: TraceAttributes) -> None:
+        """Attach attributes to the active recording span, ignoring disabled/failed spans."""
         try:
             span = get_current_span()
             if span.is_recording():
@@ -225,20 +238,32 @@ class TracingRuntime:
             logger.warning("tracing_shutdown_failed")
 
 
+DEFAULT_BATCH_SCHEDULE_DELAY_MILLIS = 1000
+
+
 def build_tracing(
     settings: Settings,
     *,
     span_exporter: SpanExporter | None = None,
     tracer_provider: TracerProvider | None = None,
     meter_provider: MeterProvider | None = None,
+    batch_schedule_delay_millis: int = DEFAULT_BATCH_SCHEDULE_DELAY_MILLIS,
 ) -> TracingRuntime:
-    """Build the tracing runtime; disabled or incomplete config degrades to no-op tracing."""
+    """Build the tracing runtime; disabled, invalid or incomplete config degrades to no-op.
+
+    ``batch_schedule_delay_millis`` is the BatchSpanProcessor export cadence; production uses
+    ADR 0016's 1 s default and tests may set a lower value for deterministic export checks.
+    """
     if not settings.langfuse_tracing_active:
         if settings.langfuse_tracing_enabled:
-            logger.warning(
-                "langfuse_tracing_disabled_missing_config",
-                extra={"missing": _missing_langfuse_fields(settings)},
-            )
+            if not settings.langfuse_host_valid:
+                logger.warning("langfuse_tracing_disabled_invalid_host")
+            missing = _missing_langfuse_fields(settings)
+            if missing:
+                logger.warning(
+                    "langfuse_tracing_disabled_missing_config",
+                    extra={"missing": missing},
+                )
         return TracingRuntime(tracing=NULL_TRACING, instrumentation_settings=None)
     provider = tracer_provider
     created_provider = False
@@ -265,7 +290,7 @@ def build_tracing(
                 BatchSpanProcessor(
                     exporter,
                     max_queue_size=2048,
-                    schedule_delay_millis=10 if span_exporter is not None else 1000,
+                    schedule_delay_millis=batch_schedule_delay_millis,
                     max_export_batch_size=256,
                     export_timeout_millis=5000,
                 )
@@ -275,7 +300,7 @@ def build_tracing(
             tracer_provider=provider,
             meter_provider=meter_provider if meter_provider is not None else MeterProvider(),
             include_content=capture_content,
-            include_binary_content=False,
+            include_binary_content=capture_content,
             include_message_history=capture_content,
             include_model_request_parameters=False,
             span_metadata_keys=("run_id", "task_id"),
@@ -297,7 +322,7 @@ def build_tracing(
 
 def _missing_langfuse_fields(settings: Settings) -> list[str]:
     missing: list[str] = []
-    if not settings.langfuse_host.strip():
+    if not settings.langfuse_host:
         missing.append("LANGFUSE_HOST")
     if not settings.langfuse_public_key.get_secret_value().strip():
         missing.append("LANGFUSE_PUBLIC_KEY")
