@@ -279,6 +279,23 @@ def _langfuse_client(settings: Settings) -> httpx.Client:
     )
 
 
+def _wait_for_terminal_allowing_hitl(
+    client: httpx.Client, run_id: str, *, timeout_s: float = 180.0
+) -> dict[str, object]:
+    """Wait for a terminal Run status; the Run may still be waiting_hitl before worker resume."""
+    deadline = time.monotonic() + timeout_s
+    last: dict[str, object] = {}
+    while time.monotonic() < deadline:
+        response = client.get(f"/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        body = cast(dict[str, object], response.json())
+        last = body
+        if body["status"] in ("completed", "failed", "cancelled", "budget_exceeded"):
+            return body
+        time.sleep(0.2)
+    raise AssertionError(f"Run {run_id} did not reach a terminal status in {timeout_s}s: {last}")
+
+
 def _hitl_for_run(client: httpx.Client, run_id: str) -> list[dict[str, object]]:
     response = client.get("/hitl", params={"status": "pending"})
     assert response.status_code == 200, response.text
@@ -387,7 +404,7 @@ def test_live_langfuse_receives_hitl_and_ledger_trace(live_settings: Settings) -
         verification = _wait_for_pending_hitl(client, run_id, kind="verification")
         confirmed = client.post(f"/hitl/{verification['id']}/resolve", json={"confirmed": True})
         assert confirmed.status_code == 200, confirmed.text
-        terminal = wait_terminal(client, run_id, timeout_s=180.0)
+        terminal = _wait_for_terminal_allowing_hitl(client, run_id, timeout_s=180.0)
 
     assert terminal["status"] == "completed", terminal
     assert_valid_output(NOTES_OUTPUT_SCHEMA, terminal["output"])
