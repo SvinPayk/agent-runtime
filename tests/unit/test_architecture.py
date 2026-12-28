@@ -12,6 +12,7 @@ FORBIDDEN_TOP_LEVEL = {
     "fastapi",
     "httpx",
     "infrastructure",
+    "opentelemetry",
     "pydantic_ai",
     "pydantic_settings",
     "sqlalchemy",

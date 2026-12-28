@@ -20,6 +20,7 @@ from agent_runtime.application.ports import (
     IdGenerator,
     RunRepository,
 )
+from agent_runtime.application.tracing import NULL_TRACING, TraceValue, Tracing
 from agent_runtime.domain.audit import ACTOR_USER, AuditEventType
 from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import (
@@ -56,12 +57,14 @@ class HitlService:
         *,
         audit: AuditService,
         runs: RunRepository,
+        tracing: Tracing = NULL_TRACING,
     ) -> None:
         self._repository = repository
         self._clock = clock
         self._ids = ids
         self._audit = audit
         self._runs = runs
+        self._tracing = tracing
 
     async def request_approval(
         self,
@@ -70,6 +73,7 @@ class HitlService:
         tool_call_id: str,
         tool_name: str,
         args: Mapping[str, object],
+        task_id: str | None = None,
     ) -> tuple[HitlRequest, bool]:
         """Create a pending approval request with the default 24h TTL (idempotent per call)."""
         return await self._create_pending(
@@ -79,6 +83,7 @@ class HitlService:
             tool_name=tool_name,
             payload={"args": sanitize_json_object(args)},
             created_at=self._clock.now(),
+            task_id=task_id,
         )
 
     async def request_input(
@@ -88,6 +93,7 @@ class HitlService:
         tool_call_id: str,
         question: str,
         tool_name: str = "ask_human",
+        task_id: str | None = None,
     ) -> tuple[HitlRequest, bool]:
         """Create a pending input-required question with the default 24h TTL."""
         return await self._create_pending(
@@ -97,6 +103,7 @@ class HitlService:
             tool_name=tool_name,
             payload={"question": sanitize_json_object({"question": question})["question"]},
             created_at=self._clock.now(),
+            task_id=task_id,
         )
 
     async def request_verification(
@@ -109,6 +116,7 @@ class HitlService:
         error_code: str,
         idempotency_key: LedgerKey,
         tool_call_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[HitlRequest, bool]:
         """Create a pending uncertain-write verification request (idempotent per call)."""
         resolved_call_id = _verification_call_id(tool_call_id, idempotency_key)
@@ -125,6 +133,7 @@ class HitlService:
                 "idempotency_key": str(idempotency_key),
             },
             created_at=self._clock.now(),
+            task_id=task_id,
         )
 
     async def request_post_action_verification(
@@ -136,6 +145,7 @@ class HitlService:
         idempotency_key: LedgerKey,
         read_back: VerificationResult,
         tool_call_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[HitlRequest, bool]:
         """Create a pending post-action verification request with its receipt (idempotent)."""
         resolved_call_id = _verification_call_id(tool_call_id, idempotency_key)
@@ -155,6 +165,7 @@ class HitlService:
                 "idempotency_key": str(idempotency_key),
             },
             created_at=self._clock.now(),
+            task_id=task_id,
         )
 
     async def get(self, hitl_id: HitlRequestId) -> HitlRequest:
@@ -349,6 +360,12 @@ class HitlService:
             decision=decision,
             decided_by=decided_by,
         )
+        self._record_wait_span(
+            run=run,
+            request=resolved,
+            outcome=decision.value,
+            end_time=resolved.resolved_at or resolved_now,
+        )
         return resolved
 
     async def _expire_on_resolve(self, hitl_id: HitlRequestId, *, now: datetime) -> None:
@@ -368,6 +385,7 @@ class HitlService:
             task_id=_task_id(run),
             request=request,
         )
+        self._record_wait_span(run=run, request=request, outcome="expired", end_time=now)
         await self._fail_waiting_run(request=request, now=now)
 
     async def _recover_expired_waiting_runs(self, *, now: datetime) -> None:
@@ -414,6 +432,7 @@ class HitlService:
         tool_name: str,
         payload: Mapping[str, object],
         created_at: datetime,
+        task_id: str | None = None,
     ) -> tuple[HitlRequest, bool]:
         draft = HitlDraft(
             id=HitlRequestId(self._ids.new_id()),
@@ -425,7 +444,53 @@ class HitlService:
             expires_at=created_at + DEFAULT_APPROVAL_TTL,
             created_at=created_at,
         )
-        return await self._repository.create_if_absent(draft)
+        request, created = await self._repository.create_if_absent(draft)
+        if created:
+            attributes: dict[str, TraceValue] = {
+                "run.id": str(run_id),
+                "hitl.kind": kind.value,
+                "hitl.request_id": str(request.id),
+            }
+            if task_id is not None:
+                attributes["task.id"] = task_id
+            if tool_name:
+                attributes["tool.name"] = tool_name
+            self._tracing.record_span(
+                "hitl.request",
+                attributes=attributes,
+                start_time=created_at,
+                end_time=created_at,
+                trace_key=str(run_id),
+            )
+        return request, created
+
+    def _record_wait_span(
+        self,
+        *,
+        run: Run | None,
+        request: HitlRequest,
+        outcome: str,
+        end_time: datetime,
+    ) -> None:
+        attributes: dict[str, TraceValue] = {
+            "run.id": str(request.run_id),
+            "hitl.kind": request.kind.value,
+            "hitl.request_id": str(request.id),
+            "hitl.outcome": outcome,
+            "hitl.waited_s": max(0.0, (end_time - request.created_at).total_seconds()),
+        }
+        task_id = _task_id(run)
+        if task_id is not None:
+            attributes["task.id"] = task_id
+        if request.tool_name:
+            attributes["tool.name"] = request.tool_name
+        self._tracing.record_span(
+            "hitl.wait",
+            attributes=attributes,
+            start_time=request.created_at,
+            end_time=end_time,
+            trace_key=str(request.run_id),
+        )
 
 
 def _verification_call_id(tool_call_id: str | None, idempotency_key: LedgerKey) -> str:

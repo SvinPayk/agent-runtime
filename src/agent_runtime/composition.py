@@ -1,6 +1,7 @@
 """Composition root: the single place that wires settings, adapters and the HTTP/A2A apps."""
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -48,12 +49,17 @@ from agent_runtime.infrastructure.postgres_runs import PostgresRunRepository
 from agent_runtime.infrastructure.system import SystemClock, UuidIdGenerator
 from agent_runtime.infrastructure.tool_gate_toolset import build_gated_toolset
 from agent_runtime.infrastructure.tools_config import load_tools_config
+from agent_runtime.infrastructure.tracing import TracingRuntime, build_tracing
 from agent_runtime.infrastructure.write_verifier import (
     McpWriteVerifier,
     PydanticAIMcpReadCaller,
 )
 
+logger = logging.getLogger(__name__)
+
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
+TRACING_SHUTDOWN_TIMEOUT_MS = 3000
+TRACING_SHUTDOWN_WAIT_S = 5.0
 A2A_RPC_PATH = "/a2a"
 
 
@@ -83,6 +89,7 @@ class Runtime:
     worker: RunWorker
     runtime_probe: RuntimeReadinessProbe
     agent_id: AgentId
+    tracing_runtime: TracingRuntime
 
     def build_api_app(self) -> FastAPI:
         """Build the public-loopback HTTP API app; its lifespan owns the worker/resources."""
@@ -127,6 +134,15 @@ class Runtime:
                     worker_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await worker_task
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self.tracing_runtime.shutdown, TRACING_SHUTDOWN_TIMEOUT_MS
+                        ),
+                        timeout=TRACING_SHUTDOWN_WAIT_S,
+                    )
+                except Exception:
+                    logger.warning("Tracing shutdown did not finish cleanly")
                 await self.engine.dispose()
                 await self.nacos_source.aclose()
                 await self.agent_registry.aclose()
@@ -136,6 +152,7 @@ class Runtime:
 
 def build_runtime(resolved: Settings) -> Runtime:
     """Wire configuration, infrastructure adapters, worker and both app factories."""
+    traced = build_tracing(resolved)
     engine = create_database_engine(resolved)
     repository = PostgresRunRepository(engine)
     audit_repository = PostgresAuditRepository(engine)
@@ -150,6 +167,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         ids,
         audit=audit_service,
         runs=repository,
+        tracing=traced.tracing,
     )
     ledger_service = LedgerService(
         repository=ledger_repository,
@@ -190,6 +208,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         hitl=hitl_service,
         ledger=ledger_service,
         verifier=write_verifier,
+        tracing=traced.tracing,
     )
     agent_config = AgentConfigResolver(
         nacos_source,
@@ -214,6 +233,8 @@ def build_runtime(resolved: Settings) -> Runtime:
             server_id=server_id, url=url, gate=gate
         ),
         delegation=delegation,
+        tracing=traced.tracing,
+        instrumentation_settings=traced.instrumentation_settings,
     )
 
     run_service = RunService(
@@ -280,6 +301,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         worker=worker,
         runtime_probe=runtime_probe,
         agent_id=default_agent_id,
+        tracing_runtime=traced,
     )
 
 
