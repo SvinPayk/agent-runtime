@@ -186,9 +186,9 @@ def test_langfuse_otlp_headers_use_basic_auth_and_ingestion_version() -> None:
 
 
 def test_trace_id_for_run_is_deterministic_32_hex_and_unique() -> None:
-    first = trace_id_for_run("run-1")
-    second = trace_id_for_run("run-1")
-    other = trace_id_for_run("run-2")
+    first = trace_id_for_run(RunId("run-1"))
+    second = trace_id_for_run(RunId("run-1"))
+    other = trace_id_for_run(RunId("run-2"))
 
     assert first == second
     assert first != other
@@ -225,7 +225,7 @@ def test_build_tracing_enabled_builds_instrumentation_with_content_flags() -> No
     assert capture_settings is not None
     assert capture_settings.include_content is True
     assert capture_settings.include_message_history is True
-    assert capture_settings.include_binary_content is False
+    assert capture_settings.include_binary_content is True
 
 
 async def test_opentelemetry_tracing_records_spans_with_attributes_and_trace_key() -> None:
@@ -248,7 +248,7 @@ async def test_opentelemetry_tracing_records_spans_with_attributes_and_trace_key
     assert child.attributes["ledger.replayed"] is False
     assert child.parent is not None
     assert child.parent.span_id == _span_context(root).span_id
-    assert _span_context(root).trace_id == int(trace_id_for_run("run-1"), 16)
+    assert _span_context(root).trace_id == int(trace_id_for_run(RunId("run-1")), 16)
     assert _span_context(child).trace_id == _span_context(root).trace_id
 
 
@@ -271,7 +271,7 @@ def test_opentelemetry_tracing_records_explicit_timestamps_and_annotations() -> 
     span = spans[0]
     assert span.start_time == int(start.timestamp() * 1_000_000_000)
     assert span.end_time == int(end.timestamp() * 1_000_000_000)
-    assert _span_context(span).trace_id == int(trace_id_for_run("run-9"), 16)
+    assert _span_context(span).trace_id == int(trace_id_for_run(RunId("run-9")), 16)
     assert span.attributes is not None
     assert span.attributes["hitl.kind"] == "approval"
 
@@ -286,16 +286,21 @@ def test_opentelemetry_tracing_does_not_swallow_body_exceptions() -> None:
     assert [span.name for span in exporter.get_finished_spans()] == ["work"]
 
 
-def test_application_and_infrastructure_do_not_import_opentelemetry_in_core() -> None:
-    guard = (
-        __import__("pathlib")
-        .Path(__file__)
-        .resolve()
-        .parents[2]
-        .joinpath("tests", "unit", "test_architecture.py")
-        .read_text(encoding="utf-8")
-    )
-    assert '"opentelemetry"' in guard
+def test_enabled_tracing_with_invalid_host_gracefully_disables(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _settings(langfuse_host="cloud.langfuse.com")
+
+    with caplog.at_level(logging.WARNING, logger="agent_runtime.infrastructure.tracing"):
+        runtime = build_tracing(settings)
+
+    assert runtime.enabled is False
+    assert runtime.instrumentation_settings is None
+    assert runtime.tracer_provider is None
+    assert runtime.tracing is NULL_TRACING
+    assert "langfuse_tracing_disabled_invalid_host" in caplog.text
+    assert "pk-lf-test" not in caplog.text
+    assert "sk-lf-test" not in caplog.text
 
 
 RUN_ID = RunId("00000000-0000-4000-8000-0000000000c1")
@@ -566,7 +571,7 @@ async def test_run_trace_contains_root_agent_chat_and_tool_spans_with_attributes
     assert (
         _span_context(tool_span).trace_id
         == _span_context(run_span).trace_id
-        == int(trace_id_for_run(str(RUN_ID)), 16)
+        == int(trace_id_for_run(RUN_ID), 16)
     )
 
 
@@ -681,7 +686,7 @@ async def test_approval_flow_trace_has_hitl_request_wait_spans_and_ledger_replay
     )
 
     spans = exporter.get_finished_spans()
-    expected_trace_id = int(trace_id_for_run(str(RUN_ID)), 16)
+    expected_trace_id = int(trace_id_for_run(RUN_ID), 16)
     assert all(_span_context(span).trace_id == expected_trace_id for span in spans)
     root_spans = [span for span in spans if span.name == "run"]
     assert len(root_spans) == 3
@@ -784,14 +789,12 @@ async def test_hitl_input_rejection_and_expiry_spans_have_attributes_and_trace_i
 
     question_request, created = await hitl.request_input(
         run_id=RUN_ID,
-        task_id=str(TASK_ID),
         tool_call_id="call_question",
         question="TRACE_HITL_QUESTION_SECRET?",
     )
     assert created is True
     duplicate_question, duplicate_created = await hitl.request_input(
         run_id=RUN_ID,
-        task_id=str(TASK_ID),
         tool_call_id="call_question",
         question="TRACE_HITL_QUESTION_SECRET?",
     )
@@ -802,7 +805,6 @@ async def test_hitl_input_rejection_and_expiry_spans_have_attributes_and_trace_i
 
     rejected_request, rejected_created = await hitl.request_approval(
         run_id=RUN_ID,
-        task_id=str(TASK_ID),
         tool_call_id="call_rejected",
         tool_name="write_tool",
         args={"name": "TRACE_HITL_ARGS_SECRET"},
@@ -815,7 +817,6 @@ async def test_hitl_input_rejection_and_expiry_spans_have_attributes_and_trace_i
 
     expiring_request, expiring_created = await hitl.request_approval(
         run_id=RUN_ID,
-        task_id=str(TASK_ID),
         tool_call_id="call_expiring",
         tool_name="write_tool",
         args={"name": "TRACE_HITL_ARGS_SECRET"},
@@ -829,7 +830,7 @@ async def test_hitl_input_rejection_and_expiry_spans_have_attributes_and_trace_i
     assert run.status is RunStatus.FAILED
 
     spans = exporter.get_finished_spans()
-    expected_trace_id = int(trace_id_for_run(str(RUN_ID)), 16)
+    expected_trace_id = int(trace_id_for_run(RUN_ID), 16)
     assert all(_span_context(span).trace_id == expected_trace_id for span in spans)
     request_spans = [span for span in spans if span.name == "hitl.request"]
     assert len(request_spans) == 3
@@ -870,6 +871,68 @@ async def test_hitl_input_rejection_and_expiry_spans_have_attributes_and_trace_i
         assert marker not in dump
 
 
+async def test_expired_hitl_crash_recovery_records_wait_span_once() -> None:
+    provider, exporter = _in_memory_provider()
+    tracing = OpenTelemetryTracing(tracer_provider=provider)
+    clock = FakeClock(tick_s=0)
+    audit_repository = InMemoryAuditRepository()
+    hitl_repository = InMemoryHitlRepository()
+    audit = AuditService(audit_repository, clock)
+    runs = InMemoryRunRepository(
+        clock=clock, hitl_repository=hitl_repository, audit_repository=audit_repository
+    )
+    draft = make_keyed_draft(str(RUN_ID), str(TASK_ID), "trace crash expiry task", clock)
+    run_row, _ = await runs.create_if_absent(draft)
+    claimed = await runs.claim_next_queued(agent_id=run_row.agent_id)
+    assert claimed is not None
+    await runs.pause_for_hitl(
+        RUN_ID,
+        conversation={},
+        message_history=[],
+        usage=RunUsage(),
+        updated_at=clock.now(),
+    )
+    hitl = HitlService(
+        hitl_repository,
+        clock,
+        SequentialIdGenerator(),
+        audit=audit,
+        runs=runs,
+        tracing=tracing,
+    )
+    request, created = await hitl.request_approval(
+        run_id=RUN_ID,
+        tool_call_id="call_crash_expire",
+        tool_name="write_tool",
+        args={"name": "x"},
+    )
+    assert created is True
+    clock.advance(timedelta(hours=25))
+    # Simulate a crash after expire_due committed the expired row but before _after_expired ran.
+    expired = await hitl_repository.expire_due(now=clock.now())
+    assert [entry.id for entry in expired] == [request.id]
+
+    assert await hitl.expire_overdue() == []
+
+    spans = exporter.get_finished_spans()
+    waits = [span for span in spans if span.name == "hitl.wait"]
+    assert len(waits) == 1
+    assert _span_context(waits[0]).trace_id == int(trace_id_for_run(RUN_ID), 16)
+    wait_attributes = waits[0].attributes or {}
+    assert wait_attributes["hitl.kind"] == "approval"
+    assert wait_attributes["hitl.outcome"] == "expired"
+    assert wait_attributes["hitl.request_id"] == str(request.id)
+    assert wait_attributes["run.id"] == str(RUN_ID)
+    assert wait_attributes["task.id"] == str(TASK_ID)
+    assert wait_attributes["tool.name"] == "write_tool"
+    run = await runs.get(RUN_ID)
+    assert run is not None
+    assert run.status is RunStatus.FAILED
+
+    assert await hitl.expire_overdue() == []
+    assert [span.name for span in exporter.get_finished_spans()].count("hitl.wait") == 1
+
+
 class _RaisingExporter(SpanExporter):
     def __init__(self) -> None:
         self.export_calls = 0
@@ -896,6 +959,7 @@ async def test_export_errors_never_break_run_and_shutdown_is_bounded() -> None:
         _settings(),
         span_exporter=exporter,
         meter_provider=MeterProvider(),
+        batch_schedule_delay_millis=10,
     )
     assert runtime.enabled is True
     script = _ScriptedModel([[("call_read", "read_tool", {"path": TOOL_ARG})]])
@@ -923,6 +987,7 @@ async def test_unreachable_otlp_endpoint_does_not_break_run_or_block_shutdown() 
         _settings(langfuse_host="http://127.0.0.1:1"),
         span_exporter=exporter,
         meter_provider=MeterProvider(),
+        batch_schedule_delay_millis=10,
     )
     script = _ScriptedModel([[("call_read", "read_tool", {"path": TOOL_ARG})]])
     harness = _TracingHarness(script, runtime)

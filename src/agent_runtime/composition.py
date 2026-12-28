@@ -151,8 +151,19 @@ class Runtime:
 
 
 def build_runtime(resolved: Settings) -> Runtime:
-    """Wire configuration, infrastructure adapters, worker and both app factories."""
-    traced = build_tracing(resolved)
+    """Wire configuration, adapters, worker and app factories; shut tracing on wiring failure."""
+    tracing_runtime = build_tracing(resolved)
+    try:
+        return _build_runtime(resolved, tracing_runtime)
+    except BaseException:
+        try:
+            tracing_runtime.shutdown(TRACING_SHUTDOWN_TIMEOUT_MS)
+        except Exception:
+            logger.warning("Tracing shutdown did not finish cleanly")
+        raise
+
+
+def _build_runtime(resolved: Settings, tracing_runtime: TracingRuntime) -> Runtime:
     engine = create_database_engine(resolved)
     repository = PostgresRunRepository(engine)
     audit_repository = PostgresAuditRepository(engine)
@@ -167,7 +178,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         ids,
         audit=audit_service,
         runs=repository,
-        tracing=traced.tracing,
+        tracing=tracing_runtime.tracing,
     )
     ledger_service = LedgerService(
         repository=ledger_repository,
@@ -208,7 +219,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         hitl=hitl_service,
         ledger=ledger_service,
         verifier=write_verifier,
-        tracing=traced.tracing,
+        tracing=tracing_runtime.tracing,
     )
     agent_config = AgentConfigResolver(
         nacos_source,
@@ -233,8 +244,8 @@ def build_runtime(resolved: Settings) -> Runtime:
             server_id=server_id, url=url, gate=gate
         ),
         delegation=delegation,
-        tracing=traced.tracing,
-        instrumentation_settings=traced.instrumentation_settings,
+        tracing=tracing_runtime.tracing,
+        instrumentation_settings=tracing_runtime.instrumentation_settings,
     )
 
     run_service = RunService(
@@ -301,7 +312,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         worker=worker,
         runtime_probe=runtime_probe,
         agent_id=default_agent_id,
-        tracing_runtime=traced,
+        tracing_runtime=tracing_runtime,
     )
 
 

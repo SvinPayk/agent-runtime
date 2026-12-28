@@ -67,6 +67,7 @@ class NullTracing:
         attributes: TraceAttributes | None = None,
         trace_key: str | None = None,
     ) -> AbstractContextManager[Span]:
+        """Open a no-op span context around the wrapped operation."""
         del name, attributes, trace_key
         return nullcontext(_NOOP_SPAN)
 
@@ -79,9 +80,11 @@ class NullTracing:
         end_time: datetime,
         trace_key: str | None = None,
     ) -> None:
+        """Ignore an already-finished span."""
         del name, attributes, start_time, end_time, trace_key
 
     def annotate_current_span(self, attributes: TraceAttributes) -> None:
+        """Ignore annotations for the currently active span."""
         del attributes
 
 
