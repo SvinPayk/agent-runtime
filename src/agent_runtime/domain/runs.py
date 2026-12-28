@@ -1,7 +1,8 @@
 """Domain model of a Run: statuses, transitions, task validation and usage values."""
 
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import NewType
@@ -71,6 +72,10 @@ class InvalidTaskError(ValueError):
     """Raised when a submitted Task violates the input contract."""
 
 
+class InvalidBudgetError(ValueError):
+    """Raised when a Run budget carries a non-positive or invalid limit."""
+
+
 class InvalidParentRunError(ValueError):
     """Raised when a parent_run_id is malformed or names no existing Run."""
 
@@ -133,6 +138,37 @@ class RunBudget:
     max_steps: int = 20
     max_tokens: int | None = None
     max_wall_clock_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.max_steps) is not int or self.max_steps < 1:
+            raise InvalidBudgetError("max_steps must be an integer >= 1")
+        if self.max_tokens is not None and (
+            type(self.max_tokens) is not int or self.max_tokens < 1
+        ):
+            raise InvalidBudgetError("max_tokens must be an integer >= 1")
+        if self.max_wall_clock_s is not None and (
+            type(self.max_wall_clock_s) not in (int, float)
+            or not math.isfinite(self.max_wall_clock_s)
+            or self.max_wall_clock_s <= 0
+        ):
+            raise InvalidBudgetError("max_wall_clock_s must be a finite number > 0")
+
+    def with_overrides(
+        self,
+        *,
+        max_steps: int | None = None,
+        max_tokens: int | None = None,
+        max_wall_clock_s: float | None = None,
+    ) -> "RunBudget":
+        """Return a copy with the provided non-None limits replacing the defaults."""
+        return replace(
+            self,
+            max_steps=self.max_steps if max_steps is None else max_steps,
+            max_tokens=self.max_tokens if max_tokens is None else max_tokens,
+            max_wall_clock_s=(
+                self.max_wall_clock_s if max_wall_clock_s is None else max_wall_clock_s
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

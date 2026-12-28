@@ -1,12 +1,14 @@
 """Deterministic agent-runner tests: ToolGate allow/refuse/approval without Docker or network."""
 
+import asyncio
 import json
+import time
 from datetime import timedelta
 from typing import cast
 
 import pytest
 from pydantic_ai import ModelResponse, RunContext, ToolCallPart
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, TextPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
@@ -30,18 +32,21 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
+    AgentBudgetExceededOutcome,
     AgentOutcome,
     AgentPausedOutcome,
     AgentResume,
     AgentTask,
     DeferredDecision,
+    RunUsageObserver,
 )
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
 from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.budgets import BudgetLimit
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.json import JsonValue
-from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId
+from agent_runtime.domain.runs import IdempotencyKey, RunBudget, RunId, RunUsage
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
@@ -214,13 +219,16 @@ class RunnerHarness:
         model: ModelConfig | None = None,
         mcp_servers: tuple[str, ...] = ("filesystem",),
         tools: tuple[str, ...] = (),
+        budget: RunBudget | None = None,
+        wall_clock_elapsed_s: float = 0.0,
+        usage_observer: RunUsageObserver | None = None,
     ) -> AgentTask:
         required_servers = ("filesystem",) if mcp_servers or tools else ()
         return AgentTask(
             run_id=RUN_ID,
             idempotency_key=TASK_ID,
             input="test task",
-            budget=RunBudget(),
+            budget=budget if budget is not None else RunBudget(),
             agent_id=AgentId("default"),
             instructions=instructions,
             output_schema=(output_schema if output_schema is not None else TEST_OUTPUT_SCHEMA),
@@ -230,6 +238,8 @@ class RunnerHarness:
                 tools=frozenset(tools),
             ),
             required_servers=required_servers,
+            wall_clock_elapsed_s=wall_clock_elapsed_s,
+            usage_observer=usage_observer,
         )
 
     async def run(
@@ -239,9 +249,21 @@ class RunnerHarness:
         model: ModelConfig | None = None,
         mcp_servers: tuple[str, ...] = ("filesystem",),
         tools: tuple[str, ...] = (),
+        budget: RunBudget | None = None,
+        wall_clock_elapsed_s: float = 0.0,
+        usage_observer: RunUsageObserver | None = None,
     ) -> object:
         return await self.runner.run(
-            self.task_for(instructions, output_schema, model, mcp_servers, tools)
+            self.task_for(
+                instructions,
+                output_schema,
+                model,
+                mcp_servers,
+                tools,
+                budget=budget,
+                wall_clock_elapsed_s=wall_clock_elapsed_s,
+                usage_observer=usage_observer,
+            )
         )
 
     async def resume(
@@ -250,9 +272,17 @@ class RunnerHarness:
         decisions: tuple[DeferredDecision, ...],
         *,
         mcp_servers: tuple[str, ...] = ("filesystem",),
+        budget: RunBudget | None = None,
+        wall_clock_elapsed_s: float = 0.0,
+        usage_observer: RunUsageObserver | None = None,
     ) -> object:
         return await self.runner.resume(
-            self.task_for(mcp_servers=mcp_servers),
+            self.task_for(
+                mcp_servers=mcp_servers,
+                budget=budget,
+                wall_clock_elapsed_s=wall_clock_elapsed_s,
+                usage_observer=usage_observer,
+            ),
             AgentResume(conversation=conversation, message_history=[], decisions=decisions),
         )
 
@@ -727,6 +757,206 @@ async def test_runner_reports_unreachable_mcp_server_as_mcp_server_unavailable()
     error = exc_info.value
     assert error.code == "mcp_server_unavailable"
     assert "unreachable" in error.message
+
+
+class RecordingUsageObserver:
+    """RunUsageObserver fake recording the cumulative usage snapshots it receives."""
+
+    def __init__(self) -> None:
+        self.snapshots: list[RunUsage] = []
+
+    async def record(self, usage: RunUsage) -> None:
+        self.snapshots.append(usage)
+
+
+async def test_successful_run_within_budget_completes_unchanged() -> None:
+    script = ScriptedModel([])
+    harness = RunnerHarness(script)
+    observer = RecordingUsageObserver()
+
+    result = await harness.run(
+        budget=RunBudget(max_steps=2, max_tokens=12, max_wall_clock_s=60.0),
+        usage_observer=observer,
+    )
+
+    assert isinstance(result, AgentOutcome)
+    assert_valid_output(NOTES_OUTPUT_SCHEMA, result.output)
+    assert result.usage.steps == 1
+    assert result.usage.input_tokens == 10
+    assert result.usage.output_tokens == 2
+    assert len(observer.snapshots) == 1
+    assert observer.snapshots[0] == result.usage
+
+
+async def test_step_limit_stops_agent_loop_and_returns_budget_outcome() -> None:
+    script = ScriptedModel(
+        [
+            [("call_read_1", "read_tool", {"path": "/data/a.md"})],
+            [("call_read_2", "read_tool", {"path": "/data/b.md"})],
+            [("call_read_3", "read_tool", {"path": "/data/c.md"})],
+        ]
+    )
+    harness = RunnerHarness(script)
+    observer = RecordingUsageObserver()
+
+    result = await harness.run(
+        budget=RunBudget(max_steps=2),
+        usage_observer=observer,
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.STEPS
+    assert result.error.code == "step_limit_exceeded"
+    assert result.output is not None
+    assert result.output["partial"] is True
+    assert result.usage.steps == 2
+    assert result.usage.input_tokens == 20
+    assert result.usage.output_tokens == 4
+    assert len(harness.calls) == 2
+    assert [snapshot.steps for snapshot in observer.snapshots] == [1, 2]
+    assert isinstance(result.message_history, list)
+    assert result.message_history
+
+
+async def test_token_limit_accounts_from_usage_and_returns_budget_outcome() -> None:
+    script = ScriptedModel([[("call_read", "read_tool", {"path": "/data/books.md"})]])
+    harness = RunnerHarness(script)
+    observer = RecordingUsageObserver()
+
+    result = await harness.run(
+        budget=RunBudget(max_steps=5, max_tokens=15),
+        usage_observer=observer,
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.TOKENS
+    assert result.error.code == "token_limit_exceeded"
+    assert result.output is not None
+    assert result.output["partial"] is True
+    assert result.usage.steps == 2
+    assert result.usage.input_tokens == 20
+    assert result.usage.output_tokens == 4
+    assert harness.calls == [("read_tool", {"path": "/data/books.md"})]
+    assert observer.snapshots
+    assert observer.snapshots[0].steps == 1
+    assert observer.snapshots[0].input_tokens == 10
+    assert observer.snapshots[0].output_tokens == 2
+
+
+async def test_wall_clock_deadline_interrupts_long_model_step() -> None:
+    async def slow_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(5)
+        return ModelResponse(parts=[TextPart("too late")])
+
+    clock = FakeClock()
+    audit = AuditService(InMemoryAuditRepository(), clock)
+    gate = ToolGate(
+        policy=PolicyEngine(ToolRegistry([])),
+        audit=audit,
+        hitl=make_hitl_service(clock),
+    )
+    runner = PydanticAIAgentRunner(
+        gate=gate,
+        model_factory=lambda _config: FunctionModel(slow_model),
+    )
+
+    started = time.monotonic()
+    result = await runner.run(
+        AgentTask(
+            run_id=RUN_ID,
+            idempotency_key=TASK_ID,
+            input="test task",
+            budget=RunBudget(max_steps=5, max_wall_clock_s=0.05),
+            agent_id=AgentId("default"),
+            instructions=TEST_INSTRUCTIONS,
+            output_schema=TEST_OUTPUT_SCHEMA,
+            model=ModelConfig(name="deepseek-flash"),
+        )
+    )
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.WALL_CLOCK
+    assert result.error.code == "wall_clock_limit_exceeded"
+    assert result.output == {"partial": True}
+    assert result.usage.steps == 0
+    assert isinstance(result.message_history, list)
+    assert result.message_history
+
+
+async def test_exhausted_wall_clock_stops_before_any_model_request() -> None:
+    script = ScriptedModel([])
+    harness = RunnerHarness(script)
+
+    result = await harness.run(
+        budget=RunBudget(max_steps=5, max_wall_clock_s=10.0),
+        wall_clock_elapsed_s=10.0,
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.WALL_CLOCK
+    assert result.error.code == "wall_clock_limit_exceeded"
+    assert script.seen_tools == []
+
+
+async def test_resume_from_hitl_enforces_persisted_step_budget_before_next_step() -> None:
+    script = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness = RunnerHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+
+    result = await harness.resume(
+        paused.conversation,
+        (DeferredDecision(tool_call_id="call_write", approved=True, decided_by="user"),),
+        budget=RunBudget(max_steps=1),
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.STEPS
+    assert result.error.code == "step_limit_exceeded"
+    assert result.usage == paused.usage
+    assert harness.calls == []
+    assert result.output is not None
+    assert result.output["partial"] is True
+
+
+async def test_resume_from_hitl_enforces_persisted_token_budget() -> None:
+    script = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness = RunnerHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+
+    result = await harness.resume(
+        paused.conversation,
+        (DeferredDecision(tool_call_id="call_write", approved=True, decided_by="user"),),
+        budget=RunBudget(max_steps=5, max_tokens=11),
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.TOKENS
+    assert result.error.code == "token_limit_exceeded"
+    assert result.usage == paused.usage
+    assert harness.calls == []
+
+
+async def test_resume_from_hitl_enforces_wall_clock_elapsed_before_next_step() -> None:
+    script = ScriptedModel([[("call_write", "write_tool", {"name": "Dune"})]])
+    harness = RunnerHarness(script)
+    paused = await harness.run()
+    assert isinstance(paused, AgentPausedOutcome)
+
+    result = await harness.resume(
+        paused.conversation,
+        (DeferredDecision(tool_call_id="call_write", approved=True, decided_by="user"),),
+        budget=RunBudget(max_steps=5, max_wall_clock_s=10.0),
+        wall_clock_elapsed_s=10.0,
+    )
+
+    assert isinstance(result, AgentBudgetExceededOutcome)
+    assert result.limit is BudgetLimit.WALL_CLOCK
+    assert result.error.code == "wall_clock_limit_exceeded"
+    assert harness.calls == []
 
 
 async def test_runner_rejects_unsupported_mcp_endpoint_scheme_as_mcp_server_unavailable() -> None:

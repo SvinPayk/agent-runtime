@@ -18,6 +18,14 @@ _Avoid_: сессия, джоба, инвокация
 Входная единица работы от клиента: текст запроса и бизнес-ключ идемпотентности.
 _Avoid_: заявка, промпт
 
+**Run budget**:
+Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
+_Avoid_: квота, таймаут контейнера, лимит только в памяти
+
+**Usage**:
+Накопленный расход Run в `runs.usage` — `{steps, input_tokens, output_tokens, started_at}`: `steps` считает ответы модели, токены — по usage провайдера. Обновляется по ходу Run (incremental persist после каждого ответа модели) и виден в `GET /runs/{id}`; итоговые значения сохраняются при `completed`, `failed`, `waiting_hitl` и `budget_exceeded`.
+_Avoid_: метрики, стоимость вместо usage
+
 **(A2A Task)**:
 Протокольная задача A2A 1.0, связанная с Run 1:1 (`taskId` = `run_id`): её состояние мапится на жизненный цикл Run (`SUBMITTED`→`queued`, `WORKING`→`running`, `INPUT_REQUIRED`→`waiting_hitl`, `COMPLETED`→`completed`, `FAILED`→`failed`, `CANCELED`→`cancelled`), а артефакт `output` содержит валидированный результат Run. Хранится в Postgres (`a2a_tasks`) через TaskStore рантайма и переживает рестарт контейнера; повторный `SendMessage` с тем же `messageId`/idempotency metadata возвращает ту же задачу/Run. Не путать с входным Task клиента HTTP API.
 _Avoid_: задача в памяти, отдельный от Run жизненный цикл

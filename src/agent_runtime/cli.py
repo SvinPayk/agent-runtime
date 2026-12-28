@@ -61,14 +61,35 @@ def run(
         str | None,
         typer.Option("--agent", help="Agent Profile id; defaults to the container profile."),
     ] = None,
+    max_steps: Annotated[
+        int | None,
+        typer.Option("--max-steps", help="Override the Run max_steps budget."),
+    ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option("--max-tokens", help="Override the Run max_tokens budget."),
+    ] = None,
+    max_wall_clock_s: Annotated[
+        float | None,
+        typer.Option("--max-wall-clock-s", help="Override the Run wall-clock budget in seconds."),
+    ] = None,
     base_url: UrlOption = DEFAULT_BASE_URL,
 ) -> None:
     """Submit a Task via POST /runs and print the Run id and status."""
     base = base_url.rstrip("/")
     idempotency_key = key if key is not None else f"cli-{uuid4().hex}"
-    payload: dict[str, str] = {"task": task, "idempotency_key": idempotency_key}
+    payload: dict[str, object] = {"task": task, "idempotency_key": idempotency_key}
     if agent is not None:
         payload["agent_id"] = agent
+    budget: dict[str, object] = {}
+    if max_steps is not None:
+        budget["max_steps"] = max_steps
+    if max_tokens is not None:
+        budget["max_tokens"] = max_tokens
+    if max_wall_clock_s is not None:
+        budget["max_wall_clock_s"] = max_wall_clock_s
+    if budget:
+        payload["budget"] = budget
     try:
         with httpx.Client(base_url=base, timeout=10.0) as client:
             response = client.post("/runs", json=payload)

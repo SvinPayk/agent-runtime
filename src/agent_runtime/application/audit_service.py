@@ -14,10 +14,11 @@ from agent_runtime.domain.audit import (
     AuditEventDraft,
     AuditEventType,
 )
+from agent_runtime.domain.budgets import BudgetLimit
 from agent_runtime.domain.hitl import HitlDecision, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
-from agent_runtime.domain.runs import Run, RunId
+from agent_runtime.domain.runs import Run, RunBudget, RunId, RunUsage
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
 
@@ -355,6 +356,38 @@ class AuditService:
             task_id=task_id,
             tool_name=tool_name,
             payload=payload,
+        )
+
+    async def record_budget_exceeded(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        limit: BudgetLimit,
+        budget: RunBudget,
+        usage: RunUsage,
+        error_code: str,
+    ) -> AuditEvent:
+        """Record that a Run stopped because one of its budget limits was exceeded."""
+        return await self.record_event(
+            event_type=AuditEventType.BUDGET_EXCEEDED,
+            actor=ACTOR_RUNTIME,
+            run_id=run_id,
+            task_id=task_id,
+            payload={
+                "limit": limit.value,
+                "error_code": error_code,
+                "budget": {
+                    "max_steps": budget.max_steps,
+                    "max_tokens": budget.max_tokens,
+                    "max_wall_clock_s": budget.max_wall_clock_s,
+                },
+                "usage": {
+                    "steps": usage.steps,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                },
+            },
         )
 
     async def list_for_run(self, run_id: RunId) -> list[AuditEvent]:

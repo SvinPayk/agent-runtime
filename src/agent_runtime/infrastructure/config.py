@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     mcp_servers: str = ""
     tools_config_path: Path = Path("config/tools.yaml")
     worker_poll_interval_s: float = Field(default=0.25, gt=0.0, le=60.0)
+    # Default Run budget applied when POST /runs does not override a limit.
+    run_budget_max_steps: int = Field(default=20, ge=1)
+    run_budget_max_tokens: int | None = Field(default=None, ge=1)
+    run_budget_max_wall_clock_s: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     agent_id: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     # Internal A2A server: bound in-container only, never published to the host.
     a2a_port: int = Field(default=8001, ge=1, le=65535)
@@ -108,6 +112,13 @@ class Settings(BaseSettings):
     @field_validator("llm_temperature", mode="before")
     @classmethod
     def _empty_temperature_is_default(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("run_budget_max_tokens", "run_budget_max_wall_clock_s", mode="before")
+    @classmethod
+    def _empty_budget_limit_is_unset(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
