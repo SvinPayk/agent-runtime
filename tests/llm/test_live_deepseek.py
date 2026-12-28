@@ -52,6 +52,7 @@ class MiniEvalTask:
     task: str
     expected_files: tuple[str, ...]
     allowed_source_files: tuple[str, ...]
+    expected_read_tools: tuple[str, ...] = ("read_text_file",)
 
 
 MINI_EVAL_TASKS: tuple[MiniEvalTask, ...] = (
@@ -101,6 +102,7 @@ MINI_EVAL_TASKS: tuple[MiniEvalTask, ...] = (
             "/data/hiking.md",
             "/data/coffee.md",
         ),
+        expected_read_tools=("read_text_file", "read_multiple_files"),
     ),
 )
 
@@ -183,7 +185,7 @@ def test_live_deepseek_mini_eval_task(case: MiniEvalTask) -> None:
 
     assert final.get("status") == "completed", final
     assert final["error"] is None
-    assert "read_text_file" in called_tools
+    assert any(tool in called_tools for tool in case.expected_read_tools)
     assert set(called_tools) <= ALLOWED_LIVE_TOOLS
 
     output = cast(dict[str, object], final["output"])
