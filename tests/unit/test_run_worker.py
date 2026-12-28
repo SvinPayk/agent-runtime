@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import replace
 from datetime import timedelta
 
+import pytest
 from tests.support.fakes import (
     FakeClock,
     FakeConfigSource,
@@ -25,10 +26,12 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import AgentExecutionError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
+    AgentBudgetExceededOutcome,
     AgentOutcome,
     AgentPausedOutcome,
     AgentResult,
     AgentResume,
+    AgentRunner,
     AgentTask,
     DeferredApproval,
     DeferredCallDecision,
@@ -36,10 +39,11 @@ from agent_runtime.application.ports import (
 )
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.domain.agent_config import AgentId
-from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.audit import AuditEvent, AuditEventDraft, AuditEventType
+from agent_runtime.domain.budgets import BudgetLimit, RunBudget, RunUsage
 from agent_runtime.domain.hitl import HitlKind, HitlStatus
 from agent_runtime.domain.ledger import LedgerKey, VerificationOutcome, VerificationResult
-from agent_runtime.domain.runs import JsonValue, RunId, RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, RunError, RunId, RunStatus
 
 VALID_REPORT: dict[str, JsonValue] = {
     "summary": "Notes cover books.",
@@ -108,16 +112,19 @@ async def _enqueue(
 
 def _worker(
     repository: InMemoryRunRepository,
-    runner: ScriptedRunner,
+    runner: AgentRunner,
     clock: FakeClock,
     config_source: FakeConfigSource | None = None,
     *,
     agent_id: AgentId = TEST_AGENT_ID,
     hitl: HitlService | None = None,
     poll_interval_s: float = 0.25,
+    audit: AuditService | None = None,
 ) -> RunWorker:
     if hitl is None:
         hitl = make_hitl_service(clock, run_repository=repository)
+    if audit is None:
+        audit = AuditService(repository.audit_repository, clock)
     return RunWorker(
         repository,
         runner,
@@ -126,6 +133,7 @@ def _worker(
         agent_id=agent_id,
         poll_interval_s=poll_interval_s,
         hitl=hitl,
+        audit=audit,
     )
 
 
@@ -300,7 +308,11 @@ class _HitlHarness:
         self.hitl_repository = InMemoryHitlRepository()
         self.audit_repository = InMemoryAuditRepository()
         self.audit = AuditService(self.audit_repository, clock)
-        self.runs = InMemoryRunRepository(clock, hitl_repository=self.hitl_repository)
+        self.runs = InMemoryRunRepository(
+            clock,
+            hitl_repository=self.hitl_repository,
+            audit_repository=self.audit_repository,
+        )
         self.hitl = HitlService(
             self.hitl_repository,
             clock,
@@ -392,6 +404,7 @@ async def test_worker_resumes_waiting_run_after_input_answer_and_completes() -> 
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is False
@@ -460,6 +473,7 @@ async def test_worker_resumes_waiting_run_after_confirmed_verification_and_compl
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is False
@@ -507,6 +521,7 @@ async def test_worker_resumes_waiting_run_with_resolved_approval_and_completes()
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     processed = await worker.process_next()
@@ -548,6 +563,7 @@ async def test_worker_does_not_claim_waiting_run_with_pending_approval() -> None
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
     assert await first_worker.process_next() is False
 
@@ -559,6 +575,7 @@ async def test_worker_does_not_claim_waiting_run_with_pending_approval() -> None
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
     assert await restarted_worker.process_next() is False
 
@@ -586,6 +603,7 @@ async def test_worker_expires_overdue_hitl_fails_waiting_run_and_audits() -> Non
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
     assert await worker.process_next() is False
 
@@ -635,6 +653,7 @@ async def test_worker_resume_pauses_again_when_model_requests_second_approval() 
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is True
@@ -693,6 +712,7 @@ async def test_worker_keeps_uncertain_verification_pause_waiting_without_resumin
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is False
@@ -762,6 +782,7 @@ async def test_cancelled_resume_returns_run_to_waiting_hitl() -> None:
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     processing = asyncio.create_task(worker.process_next())
@@ -796,6 +817,7 @@ async def test_worker_fails_resumed_run_when_resume_state_is_invalid() -> None:
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=harness.hitl,
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is True
@@ -1035,6 +1057,292 @@ async def test_worker_claims_only_runs_of_its_own_agent() -> None:
     assert await other_worker.process_next() is True
     assert repository.runs_by_id[other_id].status is RunStatus.COMPLETED
     assert [task.run_id for task in runner.tasks] == [own_id, other_id]
+
+
+class ObservingRunner:
+    """AgentRunner fake that reports incremental usage and blocks before completing."""
+
+    def __init__(self) -> None:
+        self.reported = asyncio.Event()
+        self.release = asyncio.Event()
+        self.tasks: list[AgentTask] = []
+
+    async def run(self, task: AgentTask) -> AgentResult:
+        self.tasks.append(task)
+        assert task.usage_observer is not None
+        await task.usage_observer.record(RunUsage(steps=1, input_tokens=10, output_tokens=2))
+        self.reported.set()
+        await self.release.wait()
+        await task.usage_observer.record(RunUsage(steps=2, input_tokens=20, output_tokens=5))
+        return AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"kind": "response"}],
+            usage=RunUsage(steps=2, input_tokens=20, output_tokens=5),
+        )
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        raise AssertionError("ObservingRunner does not resume")
+
+
+class FailingAfterUsageRunner:
+    """AgentRunner fake that reports live usage, then crashes unexpectedly."""
+
+    def __init__(self) -> None:
+        self.tasks: list[AgentTask] = []
+
+    async def run(self, task: AgentTask) -> AgentResult:
+        self.tasks.append(task)
+        assert task.usage_observer is not None
+        await task.usage_observer.record(RunUsage(steps=1, input_tokens=10, output_tokens=2))
+        raise RuntimeError("unexpected runner crash")
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        raise AssertionError("FailingAfterUsageRunner does not resume")
+
+
+async def test_unexpected_runner_exception_preserves_live_usage() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "live-usage-fail-key")
+    runner = FailingAfterUsageRunner()
+    worker = _worker(repository, runner, clock)
+
+    assert await worker.process_next() is True
+
+    failed = repository.runs_by_id[run_id]
+    assert failed.status is RunStatus.FAILED
+    assert failed.error is not None
+    assert failed.error.code == "internal_error"
+    assert failed.usage.steps == 1
+    assert failed.usage.input_tokens == 10
+    assert failed.usage.output_tokens == 2
+    assert failed.usage.started_at is not None
+    assert failed.finished_at is not None
+
+
+async def test_worker_persists_incremental_usage_while_run_is_running() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "live-usage-key")
+    runner = ObservingRunner()
+    worker = _worker(repository, runner, clock)
+
+    processing = asyncio.create_task(worker.process_next())
+    await asyncio.wait_for(runner.reported.wait(), timeout=2.0)
+
+    in_progress = repository.runs_by_id[run_id]
+    assert in_progress.status is RunStatus.RUNNING
+    assert in_progress.usage.steps == 1
+    assert in_progress.usage.input_tokens == 10
+    assert in_progress.usage.output_tokens == 2
+    assert in_progress.usage.started_at is not None
+
+    runner.release.set()
+    assert await asyncio.wait_for(processing, timeout=2.0) is True
+    completed = repository.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.usage.steps == 2
+    assert completed.usage.input_tokens == 20
+    assert completed.usage.output_tokens == 5
+    assert completed.usage.started_at == in_progress.usage.started_at
+
+
+async def test_worker_marks_budget_exceeded_with_partial_output_error_and_audit() -> None:
+    clock = FakeClock()
+    audit_repository = InMemoryAuditRepository()
+    audit = AuditService(audit_repository, clock)
+    repository = InMemoryRunRepository(clock, audit_repository=audit_repository)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-000000000001", "budget-run-key", "Read notes", clock
+        ),
+        budget=RunBudget(max_steps=5, max_tokens=100, max_wall_clock_s=30.0),
+    )
+    run_id = (await repository.create_if_absent(draft))[0].id
+    history: list[JsonValue] = [{"kind": "response", "parts": []}]
+    runner = ScriptedRunner(
+        outcome=AgentBudgetExceededOutcome(
+            limit=BudgetLimit.TOKENS,
+            output={"partial": True, "text": "halfway report"},
+            error=RunError(
+                code="token_limit_exceeded",
+                message="Run exceeded the maximum token budget (max_tokens=100)",
+            ),
+            message_history=history,
+            usage=RunUsage(steps=2, input_tokens=80, output_tokens=30),
+        )
+    )
+    worker = _worker(repository, runner, clock, audit=audit)
+
+    assert await worker.process_next() is True
+
+    stored = repository.runs_by_id[run_id]
+    assert stored.status is RunStatus.BUDGET_EXCEEDED
+    assert stored.output == {"partial": True, "text": "halfway report"}
+    assert stored.error == RunError(
+        code="token_limit_exceeded",
+        message="Run exceeded the maximum token budget (max_tokens=100)",
+    )
+    assert stored.message_history == history
+    assert stored.usage.steps == 2
+    assert stored.usage.input_tokens == 80
+    assert stored.usage.output_tokens == 30
+    assert stored.usage.started_at is not None
+    assert stored.finished_at is not None
+    events = audit_repository.events
+    assert [event.event_type for event in events] == [AuditEventType.BUDGET_EXCEEDED]
+    event = events[0]
+    assert event.actor == "runtime"
+    assert event.run_id == run_id
+    assert event.task_id == "budget-run-key"
+    assert event.payload["limit"] == "tokens"
+    assert event.payload["error_code"] == "token_limit_exceeded"
+    assert event.payload["budget"] == {
+        "max_steps": 5,
+        "max_tokens": 100,
+        "max_wall_clock_s": 30.0,
+    }
+    assert event.payload["usage"] == {
+        "steps": 2,
+        "input_tokens": 80,
+        "output_tokens": 30,
+    }
+    assert "halfway report" not in str(event.payload)
+
+
+class _FailingAuditRepository(InMemoryAuditRepository):
+    async def append(self, draft: AuditEventDraft) -> AuditEvent:
+        del draft
+        raise RuntimeError("audit insert failed")
+
+
+async def test_budget_exceeded_audit_failure_leaves_run_running_without_terminal_state() -> None:
+    clock = FakeClock()
+    audit_repository = _FailingAuditRepository()
+    repository = InMemoryRunRepository(clock, audit_repository=audit_repository)
+    audit = AuditService(audit_repository, clock)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-000000000001", "budget-atomic-key", "Read notes", clock
+        ),
+        budget=RunBudget(max_steps=5, max_tokens=100),
+    )
+    run_id = (await repository.create_if_absent(draft))[0].id
+    runner = ScriptedRunner(
+        outcome=AgentBudgetExceededOutcome(
+            limit=BudgetLimit.STEPS,
+            output={"partial": True},
+            error=RunError(code="step_limit_exceeded", message="limit"),
+            message_history=[],
+            usage=RunUsage(steps=5, input_tokens=10, output_tokens=2),
+        )
+    )
+    worker = _worker(repository, runner, clock, audit=audit)
+
+    with pytest.raises(RuntimeError, match="audit insert failed"):
+        await worker.process_next()
+
+    stored = repository.runs_by_id[run_id]
+    assert stored.status is RunStatus.RUNNING
+    assert stored.error is None
+    assert stored.finished_at is None
+    assert audit_repository.events == []
+
+
+async def test_worker_completes_run_within_budget_at_exact_boundary_without_budget_audit() -> None:
+    clock = FakeClock()
+    audit_repository = InMemoryAuditRepository()
+    audit = AuditService(audit_repository, clock)
+    repository = InMemoryRunRepository(clock, audit_repository=audit_repository)
+    budget = RunBudget(max_steps=2, max_tokens=24, max_wall_clock_s=60.0)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-000000000001", "boundary-key", "Read notes", clock
+        ),
+        budget=budget,
+    )
+    run_id = (await repository.create_if_absent(draft))[0].id
+    runner = ScriptedRunner(
+        outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[{"kind": "response"}],
+            usage=RunUsage(steps=2, input_tokens=20, output_tokens=4),
+        )
+    )
+    worker = _worker(repository, runner, clock, audit=audit)
+
+    assert await worker.process_next() is True
+
+    completed = repository.runs_by_id[run_id]
+    assert completed.status is RunStatus.COMPLETED
+    assert completed.output == VALID_REPORT
+    assert completed.error is None
+    assert completed.usage.steps == 2
+    assert completed.usage.input_tokens == 20
+    assert completed.usage.output_tokens == 4
+    assert [event.event_type for event in audit_repository.events] == []
+
+
+async def test_worker_resume_passes_stored_budget_and_elapsed_and_records_budget_exceeded() -> None:
+    clock = FakeClock()
+    harness = _HitlHarness(clock)
+    budget = RunBudget(max_steps=4, max_tokens=200, max_wall_clock_s=30.0)
+    draft = replace(
+        make_keyed_draft(
+            "00000000-0000-4000-8000-000000000001", "resume-budget-key", "Save Dune", clock
+        ),
+        budget=budget,
+    )
+    run_id = (await harness.runs.create_if_absent(draft))[0].id
+    await harness.runs.claim_next_queued(agent_id=TEST_AGENT_ID)
+    started_at = clock.now()
+    await harness.runs.pause_for_hitl(
+        run_id,
+        conversation=PAUSED_CONVERSATION,
+        message_history=PAUSED_HISTORY,
+        usage=RunUsage(steps=1, input_tokens=100, output_tokens=20, started_at=started_at),
+        updated_at=clock.now(),
+    )
+    request, _ = await harness.hitl.request_approval(
+        run_id=run_id,
+        tool_call_id="call_write_1",
+        tool_name="write_tool",
+        args={"name": "Dune"},
+    )
+    await harness.hitl.resolve_approval(request.id, approved=True, comment="ok", decided_by="user")
+    clock.advance(timedelta(seconds=40))
+    runner = ScriptedRunner(
+        resume_outcome=AgentBudgetExceededOutcome(
+            limit=BudgetLimit.WALL_CLOCK,
+            output={"partial": True},
+            error=RunError(
+                code="wall_clock_limit_exceeded",
+                message="Run exceeded the wall-clock time budget (max_wall_clock_s=30.0)",
+            ),
+            message_history=PAUSED_HISTORY,
+            usage=RunUsage(steps=1, input_tokens=100, output_tokens=20),
+        )
+    )
+    worker = _worker(harness.runs, runner, clock, hitl=harness.hitl, audit=harness.audit)
+
+    assert await worker.process_next() is True
+
+    assert len(runner.resumes) == 1
+    task, _resume = runner.resumes[0]
+    assert task.budget == budget
+    assert task.wall_clock_elapsed_s >= 40.0
+    stored = harness.runs.runs_by_id[run_id]
+    assert stored.status is RunStatus.BUDGET_EXCEEDED
+    assert stored.usage.started_at == started_at
+    assert stored.error is not None
+    assert stored.error.code == "wall_clock_limit_exceeded"
+    budget_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.BUDGET_EXCEEDED
+    ]
+    assert len(budget_events) == 1
+    assert budget_events[0].payload["limit"] == "wall_clock"
 
 
 async def test_run_forever_polls_queue_and_stops_on_event() -> None:

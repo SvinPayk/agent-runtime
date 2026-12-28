@@ -490,6 +490,7 @@ async def test_worker_persists_parent_run_waiting_hitl_without_parent_hitl_reque
         FakeConfigSource(),
         agent_id=AgentId("coordinator"),
         hitl=make_hitl_service(clock, run_repository=repository),
+        audit=AuditService(harness.audit_repository, clock),
     )
 
     assert await worker.process_next() is True

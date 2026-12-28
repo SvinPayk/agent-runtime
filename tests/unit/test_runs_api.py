@@ -35,6 +35,7 @@ from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
+from agent_runtime.domain.budgets import BudgetLimit
 from agent_runtime.domain.ledger import (
     LedgerKey,
     VerificationOutcome,
@@ -43,6 +44,7 @@ from agent_runtime.domain.ledger import (
 from agent_runtime.domain.runs import (
     InvalidParentRunError,
     JsonValue,
+    RunBudget,
     RunError,
     RunId,
     RunStatus,
@@ -70,12 +72,21 @@ class StubReadinessProbe:
 class ApiHarness:
     """Assembles the HTTP app over an in-memory repository for tests."""
 
-    def __init__(self, checks: dict[str, bool] | None = None) -> None:
+    def __init__(
+        self,
+        checks: dict[str, bool] | None = None,
+        *,
+        default_budget: RunBudget | None = None,
+    ) -> None:
         self.clock = FakeClock()
         self.hitl_repository = InMemoryHitlRepository()
-        self.repository = InMemoryRunRepository(self.clock, hitl_repository=self.hitl_repository)
-        self.ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
+        self.repository = InMemoryRunRepository(
+            self.clock,
+            hitl_repository=self.hitl_repository,
+            audit_repository=self.audit_repository,
+        )
+        self.ids = SequentialIdGenerator()
         self.audit_service = AuditService(self.audit_repository, self.clock)
         self.hitl_service = HitlService(
             self.hitl_repository,
@@ -93,6 +104,7 @@ class ApiHarness:
             self.config_source,
             make_test_resolver(self.config_source),
             TEST_AGENT_ID,
+            default_budget=default_budget,
         )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
         self.app: FastAPI = build_app(
@@ -198,6 +210,121 @@ async def test_duplicate_key_after_completion_returns_current_status() -> None:
     assert duplicate.status_code == 200
     assert duplicate.json() == {"run_id": str(run_id), "status": "completed"}
     assert len(harness.repository.runs_by_id) == 1
+
+
+async def test_submit_stores_budget_overrides_and_get_exposes_budget() -> None:
+    harness = ApiHarness(default_budget=RunBudget(max_steps=9, max_tokens=500))
+
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs",
+            json={
+                "task": "Read notes",
+                "idempotency_key": "budget-key",
+                "budget": {"max_steps": 3, "max_wall_clock_s": 12.5},
+            },
+        )
+        defaulted = await client.post(
+            "/runs",
+            json={"task": "Read notes", "idempotency_key": "default-budget-key"},
+        )
+        created_body = await client.get(f"/runs/{created.json()['run_id']}")
+        defaulted_body = await client.get(f"/runs/{defaulted.json()['run_id']}")
+
+    assert created.status_code == 202
+    assert defaulted.status_code == 202
+    created_run = harness.repository.runs_by_id[RunId(created.json()["run_id"])]
+    assert created_run.budget == RunBudget(max_steps=3, max_tokens=500, max_wall_clock_s=12.5)
+    assert created_body.json()["budget"] == {
+        "max_steps": 3,
+        "max_tokens": 500,
+        "max_wall_clock_s": 12.5,
+    }
+    defaulted_run = harness.repository.runs_by_id[RunId(defaulted.json()["run_id"])]
+    assert defaulted_run.budget == RunBudget(max_steps=9, max_tokens=500)
+    assert defaulted_body.json()["budget"] == {
+        "max_steps": 9,
+        "max_tokens": 500,
+        "max_wall_clock_s": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        {"max_steps": 0},
+        {"max_tokens": 0},
+        {"max_wall_clock_s": 0},
+        {"max_steps": "two"},
+        {"max_steps": True},
+        {"max_tokens": True},
+        {"max_wall_clock_s": True},
+        {"unknown": 1},
+    ],
+)
+async def test_submit_rejects_invalid_budget_without_creating_run(budget: object) -> None:
+    harness = ApiHarness()
+
+    async with harness.client() as client:
+        response = await client.post(
+            "/runs",
+            json={
+                "task": "Read notes",
+                "idempotency_key": "bad-budget-key",
+                "budget": budget,
+            },
+        )
+
+    assert response.status_code == 422
+    assert harness.repository.runs_by_id == {}
+
+
+async def test_get_run_exposes_budget_exceeded_partial_output_error_and_usage() -> None:
+    harness = ApiHarness()
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "over-budget-key"}
+        )
+        run_id = RunId(created.json()["run_id"])
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
+        finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
+        await harness.repository.budget_exceeded(
+            run_id,
+            output={"partial": True, "text": "halfway report"},
+            error=RunError(
+                code="token_limit_exceeded",
+                message="Run exceeded the maximum token budget (max_tokens=10)",
+            ),
+            message_history=[],
+            usage=RunUsage(
+                steps=2,
+                input_tokens=8,
+                output_tokens=4,
+                started_at=datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC),
+            ),
+            finished_at=finished,
+            audit_event=harness.audit_service.budget_exceeded_event(
+                run_id=run_id,
+                task_id="over-budget-key",
+                limit=BudgetLimit.TOKENS,
+                budget=harness.repository.runs_by_id[run_id].budget,
+                usage=RunUsage(steps=2, input_tokens=8, output_tokens=4),
+                error_code="token_limit_exceeded",
+            ),
+        )
+        response = await client.get(f"/runs/{run_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "budget_exceeded"
+    assert body["output"] == {"partial": True, "text": "halfway report"}
+    assert body["error"] == {
+        "code": "token_limit_exceeded",
+        "message": "Run exceeded the maximum token budget (max_tokens=10)",
+    }
+    assert body["usage"]["steps"] == 2
+    assert body["usage"]["input_tokens"] == 8
+    assert body["usage"]["output_tokens"] == 4
 
 
 async def test_submit_rejects_invalid_bodies_and_creates_nothing() -> None:

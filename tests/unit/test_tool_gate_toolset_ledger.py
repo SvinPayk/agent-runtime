@@ -640,6 +640,7 @@ async def test_unknown_recovery_pauses_run_through_runner_and_worker() -> None:
         FakeConfigSource(),
         agent_id=TEST_AGENT_ID,
         hitl=make_hitl_service(harness.clock, run_repository=repository),
+        audit=harness.audit,
     )
 
     assert await worker.process_next() is True

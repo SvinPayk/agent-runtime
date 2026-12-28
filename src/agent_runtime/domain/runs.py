@@ -8,6 +8,9 @@ from typing import NewType
 from uuid import UUID
 
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
+from agent_runtime.domain.budgets import InvalidBudgetError as InvalidBudgetError
+from agent_runtime.domain.budgets import RunBudget, RunUsage
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.json import JsonValue
 
 RunId = NewType("RunId", str)
@@ -124,33 +127,6 @@ def parse_task(*, task: str, idempotency_key: str) -> TaskSpec:
             " and start with a letter or digit"
         )
     return TaskSpec(task=normalized_task, idempotency_key=IdempotencyKey(idempotency_key))
-
-
-@dataclass(frozen=True, slots=True)
-class RunBudget:
-    """Limits of a single Run (stored with the Run so budgets survive restarts)."""
-
-    max_steps: int = 20
-    max_tokens: int | None = None
-    max_wall_clock_s: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RunUsage:
-    """Resource usage accumulated by a Run."""
-
-    steps: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    started_at: datetime | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RunError:
-    """Confirmed failure of a Run, exposed through the API."""
-
-    code: str
-    message: str
 
 
 @dataclass(frozen=True, slots=True)

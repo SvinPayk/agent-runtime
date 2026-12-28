@@ -1,5 +1,6 @@
 """Pydantic AI + DeepSeek adapter executing a Run with its snapshotted config and Tools."""
 
+import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from typing import Protocol, cast
@@ -7,15 +8,19 @@ from typing import Protocol, cast
 from pydantic import StrictBool
 from pydantic_ai import (
     Agent,
+    CancellationToken,
     Conversation,
     ConversationTypeAdapter,
     DeferredToolRequests,
     DeferredToolResults,
+    ModelResponse,
     ModelSettings,
+    RunContext,
     StructuredDict,
     ToolDenied,
     UsageLimits,
 )
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelAPIError,
@@ -23,11 +28,14 @@ from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
     ModelTimeoutError,
+    RunCancelled,
+    RunTimedOut,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.tools import DeferredToolApprovalResult
@@ -40,6 +48,7 @@ from agent_runtime.application.errors import (
     LedgerUncertainError,
 )
 from agent_runtime.application.ports import (
+    AgentBudgetExceededOutcome,
     AgentOutcome,
     AgentPausedOutcome,
     AgentResult,
@@ -47,12 +56,19 @@ from agent_runtime.application.ports import (
     AgentTask,
     DeferredApproval,
     DeferredCall,
+    RunUsageObserver,
 )
 from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
 from agent_runtime.domain.agent_config import ModelConfig
+from agent_runtime.domain.budgets import (
+    BudgetLimit,
+    RunUsage,
+    budget_exceeded_error,
+    exceeded_budget_limit,
+    remaining_wall_clock_s,
+)
 from agent_runtime.domain.hitl import HitlKind, metadata_hitl_kind
 from agent_runtime.domain.json import JsonValue, strip_nul, to_json_value
-from agent_runtime.domain.runs import RunUsage
 from agent_runtime.infrastructure.config import Settings
 from agent_runtime.infrastructure.json_codec import json_value_from_bytes
 from agent_runtime.infrastructure.runtime_tools import (
@@ -70,6 +86,23 @@ from agent_runtime.infrastructure.tool_gate_toolset import (
 
 type ModelFactory = Callable[[ModelConfig], Model | None]
 type ToolsetFactory = Callable[[str, str, ToolGate], AbstractToolset[AgentRunDeps]]
+
+
+class DeadlineScheduler(Protocol):
+    """Schedules the one-shot callback that enforces a Run wall-clock deadline."""
+
+    def schedule(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """Schedule callback once after delay_s seconds; return its cancel function."""
+        ...
+
+
+class AsyncioDeadlineScheduler:
+    """Production DeadlineScheduler backed by the running asyncio event loop."""
+
+    def schedule(self, delay_s: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """Schedule callback on the event loop after delay_s seconds."""
+        handle = asyncio.get_running_loop().call_later(delay_s, callback)
+        return handle.cancel
 
 
 class _HumanDecision(Protocol):
@@ -136,6 +169,131 @@ def _execution_error(code: str, message: str, exc: AgentRunError) -> AgentExecut
     )
 
 
+def _message_history_from_conversation(conversation: Conversation | None) -> JsonValue:
+    if conversation is None:
+        return []
+    conversation_json = json_value_from_bytes(ConversationTypeAdapter.dump_json(conversation))
+    if isinstance(conversation_json, dict):
+        messages = conversation_json.get("messages")
+        if isinstance(messages, list):
+            return cast(JsonValue, messages)
+    return []
+
+
+def _usage_from_conversation(conversation: Conversation | None) -> RunUsage:
+    if conversation is None:
+        return RunUsage()
+    conversation_usage = conversation.usage
+    return RunUsage(
+        steps=conversation_usage.requests,
+        input_tokens=conversation_usage.input_tokens,
+        output_tokens=conversation_usage.output_tokens,
+    )
+
+
+def _partial_output(messages: Iterable[ModelMessage]) -> dict[str, JsonValue]:
+    """Build a best-effort partial output from the last model response that completed."""
+    partial: dict[str, JsonValue] = {"partial": True}
+    for message in reversed(list(messages)):
+        if not isinstance(message, ModelResponse):
+            continue
+        texts: list[str] = []
+        tool_calls: list[JsonValue] = []
+        for part in message.parts:
+            if isinstance(part, TextPart) and part.content:
+                texts.append(part.content)
+            elif isinstance(part, ToolCallPart):
+                tool_calls.append(
+                    {
+                        "tool_name": part.tool_name,
+                        "args": to_json_value(part.args_as_dict()),
+                    }
+                )
+        if texts:
+            partial["text"] = "\n".join(texts)
+        if tool_calls:
+            partial["tool_calls"] = tool_calls
+        break
+    return partial
+
+
+class _UsageTracker:
+    """Tracks cumulative Run usage across model responses and reports progress."""
+
+    def __init__(self, *, initial: RunUsage, observer: RunUsageObserver | None) -> None:
+        self._usage = initial
+        self._observer = observer
+
+    @property
+    def usage(self) -> RunUsage:
+        return self._usage
+
+    async def record(self, response: ModelResponse) -> None:
+        request_usage = response.usage
+        self._usage = RunUsage(
+            steps=self._usage.steps + 1,
+            input_tokens=self._usage.input_tokens + request_usage.input_tokens,
+            output_tokens=self._usage.output_tokens + request_usage.output_tokens,
+        )
+        if self._observer is not None:
+            await self._observer.record(self._usage)
+
+
+def _build_usage_hooks(tracker: _UsageTracker) -> Hooks[AgentRunDeps]:
+    async def after_model_request(
+        _ctx: RunContext[AgentRunDeps],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        del request_context
+        await tracker.record(response)
+        return response
+
+    return Hooks[AgentRunDeps](after_model_request=after_model_request)
+
+
+def _budget_exceeded_outcome(
+    task: AgentTask,
+    limit: BudgetLimit,
+    *,
+    conversation: Conversation | None,
+    usage: RunUsage,
+    message_history: JsonValue | None = None,
+) -> AgentBudgetExceededOutcome:
+    messages: list[ModelMessage] = list(conversation.messages) if conversation is not None else []
+    resolved_history = (
+        message_history
+        if message_history is not None
+        else _message_history_from_conversation(conversation)
+    )
+    return AgentBudgetExceededOutcome(
+        limit=limit,
+        output=_partial_output(messages),
+        error=budget_exceeded_error(limit, task.budget),
+        message_history=resolved_history,
+        usage=usage,
+    )
+
+
+def _budget_outcome_from_error(
+    task: AgentTask,
+    limit: BudgetLimit,
+    exc: AgentRunError,
+    *,
+    fallback_usage: RunUsage,
+) -> AgentBudgetExceededOutcome:
+    conversation = exc.conversation
+    message_history, error_usage = _failure_details(exc)
+    return _budget_exceeded_outcome(
+        task,
+        limit,
+        conversation=conversation,
+        usage=error_usage if error_usage is not None else fallback_usage,
+        message_history=message_history,
+    )
+
+
 def _is_mcp_connection_failure(exc: BaseException) -> bool:
     """Whether an exception chain describes a failure to reach a selected MCP Server."""
     seen: set[int] = set()
@@ -194,12 +352,16 @@ class PydanticAIAgentRunner:
         mcp_servers: Mapping[str, str] | None = None,
         toolset_factory: ToolsetFactory | None = None,
         delegation: DelegationService | None = None,
+        deadline_scheduler: DeadlineScheduler | None = None,
     ) -> None:
         self._gate = gate
         self._model_factory = model_factory
         self._mcp_servers = dict(mcp_servers or {})
         self._toolset_factory: ToolsetFactory = toolset_factory or _default_toolset_factory
         self._delegation = delegation
+        self._deadline_scheduler: DeadlineScheduler = (
+            deadline_scheduler if deadline_scheduler is not None else AsyncioDeadlineScheduler()
+        )
 
     def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
         toolsets: list[AbstractToolset[AgentRunDeps]] = []
@@ -224,7 +386,9 @@ class PydanticAIAgentRunner:
             toolsets.append(build_ask_human_toolset(gate=gate))
         return toolsets
 
-    def _build_agent(self, task: AgentTask) -> tuple[Agent[AgentRunDeps, object], ToolGate]:
+    def _build_agent(
+        self, task: AgentTask, tracker: _UsageTracker
+    ) -> tuple[Agent[AgentRunDeps, object], ToolGate]:
         model = self._model_factory(task.model)
         if model is None:
             raise AgentExecutionError(
@@ -247,7 +411,7 @@ class PydanticAIAgentRunner:
             output_type=[structured_output, DeferredToolRequests],
             instructions=task.instructions,
             toolsets=[*toolsets, refusal_toolset],
-            capabilities=[build_policy_hooks()],
+            capabilities=[build_policy_hooks(), _build_usage_hooks(tracker)],
             deps_type=AgentRunDeps,
             model_settings=model_settings,
         )
@@ -323,11 +487,39 @@ class PydanticAIAgentRunner:
         deferred_tool_results: DeferredToolResults | None,
         resuming: bool,
     ) -> AgentResult:
-        agent, gate = self._build_agent(task)
+        initial_usage = _usage_from_conversation(conversation)
+        tracker = _UsageTracker(initial=initial_usage, observer=task.usage_observer)
+        precheck_limit = exceeded_budget_limit(task.budget, initial_usage)
+        if precheck_limit is not None:
+            return _budget_exceeded_outcome(
+                task,
+                precheck_limit,
+                conversation=conversation,
+                usage=initial_usage,
+            )
+        remaining_s = remaining_wall_clock_s(task.budget, elapsed_s=task.wall_clock_elapsed_s)
+        if remaining_s is not None and remaining_s <= 0:
+            return _budget_exceeded_outcome(
+                task,
+                BudgetLimit.WALL_CLOCK,
+                conversation=conversation,
+                usage=initial_usage,
+            )
+        agent, gate = self._build_agent(task, tracker)
         task_id = str(task.idempotency_key)
         deps = AgentRunDeps(run_id=task.run_id, task_id=task_id)
-        usage_limits = UsageLimits(request_limit=task.budget.max_steps)
+        usage_limits = UsageLimits(
+            request_limit=task.budget.max_steps,
+            total_tokens_limit=task.budget.max_tokens,
+        )
         metadata = {"run_id": str(task.run_id), "task_id": task_id}
+        cancellation_token: CancellationToken | None = None
+        cancel_deadline: Callable[[], None] | None = None
+        if remaining_s is not None:
+            cancellation_token = CancellationToken()
+            cancel_deadline = self._deadline_scheduler.schedule(
+                remaining_s, cancellation_token.cancel
+            )
         try:
             async with agent:
                 if conversation is not None:
@@ -336,6 +528,7 @@ class PydanticAIAgentRunner:
                         deferred_tool_results=deferred_tool_results,
                         deps=deps,
                         usage_limits=usage_limits,
+                        cancellation_token=cancellation_token,
                         metadata=metadata,
                     )
                 else:
@@ -343,6 +536,7 @@ class PydanticAIAgentRunner:
                         task.input,
                         deps=deps,
                         usage_limits=usage_limits,
+                        cancellation_token=cancellation_token,
                         metadata=metadata,
                     )
         except AgentExecutionError:
@@ -361,12 +555,21 @@ class PydanticAIAgentRunner:
                 message_history=[],
                 usage=RunUsage(),
             )
+        except (RunTimedOut, RunCancelled) as exc:
+            return _budget_outcome_from_error(
+                task, BudgetLimit.WALL_CLOCK, exc, fallback_usage=tracker.usage
+            )
         except UsageLimitExceeded as exc:
-            raise _execution_error(
-                "step_limit_exceeded",
-                "Run exceeded the maximum number of model steps",
-                exc,
-            ) from exc
+            conversation_for_error = exc.conversation
+            error_usage = (
+                _usage_from_conversation(conversation_for_error)
+                if conversation_for_error is not None
+                else tracker.usage
+            )
+            limit = exceeded_budget_limit(task.budget, error_usage)
+            if limit is None:
+                limit = BudgetLimit.STEPS
+            return _budget_outcome_from_error(task, limit, exc, fallback_usage=tracker.usage)
         except ModelAuthenticationError as exc:
             raise _execution_error(
                 "llm_authentication", "LLM provider rejected the API credentials", exc
@@ -407,6 +610,9 @@ class PydanticAIAgentRunner:
             raise AgentExecutionError(
                 "agent_error", f"Agent run failed: {type(exc).__name__}"
             ) from exc
+        finally:
+            if cancel_deadline is not None:
+                cancel_deadline()
 
         agent_usage = result.usage
         usage = RunUsage(

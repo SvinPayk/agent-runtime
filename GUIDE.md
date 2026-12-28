@@ -33,7 +33,8 @@
 - **A2A 1.0 сервер каждого агента**: Agent Card (из Nacos Agent Registry, с нормализацией структурных полей рантаймом) и JSON-RPC (`SendMessage`/`GetTask`) слушают внутренний порт `A2A_PORT=8001` в том же процессе, что и API; на хост он не публикуется ни у одного контейнера. A2A Task хранится в Postgres (`a2a_tasks`) и связан с Run 1:1 (`taskId` = `run_id`); артефакт `output` содержит валидированный JSON результата. Ошибка Agent Card (`agent_card_not_found`/`agent_card_invalid`/`nacos_unavailable`) не влияет на исполнение Runs и набор проверок `/ready`. Внешние auth/mTLS/OAuth, streaming, push-notifications, gRPC/REST и `CancelTask` (отмена Run — S5) вне scope; `CancelTask` отклоняется без изменения состояния.
 - Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются до решения человека**: Run останавливается в `waiting_hitl`, создаётся pending Approval, беседа и `message_history` сохраняются в `runs`. `runtime approve`/`POST /hitl/{id}/resolve` (`{"approved": true}`) возобновляет Run из сохранённой беседы (в том числе после рестарта контейнера) через ToolGate/Ledger (ровно одна запись в графе; повторный resume получает `ledger.replayed`), после чего для `non_idempotent_write` создаётся HITL `verification` с receipt (Tool, аргументы, read-back) и Run остаётся в `waiting_hitl`, пока человек не подтвердит receipt (`runtime confirm` → `completed`) или не отклонит (`confirmed: false` → `failed`/`verification_rejected`); `runtime reject` Approval не вызывает MCP, возвращает модели «Отклонено человеком…» и завершает Run валидным отчётом об отказе. Решение однократно (повтор → `409`); по истечении TTL 24 ч заявка любого вида становится `expired`, Run — `failed`/`hitl_expired`. Агент, у которого профиль выбирает `ask_human`, может задать уточняющий вопрос: создаётся HITL `kind=input`, Run ждёт в `waiting_hitl`, ответ `runtime answer`/`{"text": …}` возобновляет Run; ожидание переживает рестарт без дубля HITL.
 - **Ограничения и переносимость:** durable-слой (Postgres-репозитории, фоновый воркер, ожидание HITL, пауза родителя при `child_waiting_hitl`) остаётся за портами `application` (`RunRepository.pause_for_hitl`, `RunWorker`, `AgentRunner`, A2A-порты); контракт A2A Task ↔ Run, Agent Profile/Prompt/Skill в Nacos, Policy/ToolGate и аудит не зависят от способа оркестрации, поэтому позже durable-слой можно заменить Temporal-адаптером без переписывания A2A-клиента, профилей и API (ADR 0001, 0008, 0010, 0011). Вне scope MVP: внешняя аутентификация A2A, streaming, push-notifications, gRPC/REST, `CancelTask` (S5), auto-resume родителя при HITL-делегировании.
-- **Ledger (`S3a`/`S3b`)** работает для MCP-backed write Tool после разрешения Policy (после Approval, включая resume S4a): `claim → (read-after-crash при takeover) → MCP → complete/fail`, Lease с TTL 60 с, периодический heartbeat во время вызова MCP, takeover просроченного Lease с `attempt+1`, replay после `completed` без вызова MCP. Read-only Tool и runtime-owned `delegate_to_agent` (собственная A2A-идемпотентность) идут прежним путём. `failed` — только подтверждённая ошибка, неоднозначные исходы и ошибки сериализации результата — `uncertain` с HITL-эскалацией `verification` и паузой Run в `waiting_hitl`; `WriteVerifier`/read-after-crash поддерживает `applied | not_applied | unknown`; бюджеты, отмена, Langfuse и мини-eval — S5.
+- **Бюджеты Run (`S5a`)**: `runs.budget` хранит `{max_steps, max_tokens, max_wall_clock_s}`; дефолты — `RUN_BUDGET_MAX_STEPS`/`RUN_BUDGET_MAX_TOKENS`/`RUN_BUDGET_MAX_WALL_CLOCK_S` из env, переопределения — поле `budget` в `POST /runs` или флаги `runtime run --max-steps/--max-tokens/--max-wall-clock-s`. Лимиты шагов/токенов действуют cumulative по беседе (включая resume из HITL), wall-clock deadline прерывает долгий шаг; при превышении Run атомарно становится `budget_exceeded` и пишет audit `budget.exceeded`, а `GET /runs/{id}` показывает частичный `output`, `error` и актуальный `usage` (обновляется по ходу Run). Подробности — раздел 4.1 и [ADR 0015](docs/adr/0015-run-budget-enforcement.md).
+- **Ledger (`S3a`/`S3b`)** работает для MCP-backed write Tool после разрешения Policy (после Approval, включая resume S4a): `claim → (read-after-crash при takeover) → MCP → complete/fail`, Lease с TTL 60 с, периодический heartbeat во время вызова MCP, takeover просроченного Lease с `attempt+1`, replay после `completed` без вызова MCP. Read-only Tool и runtime-owned `delegate_to_agent` (собственная A2A-идемпотентность) идут прежним путём. `failed` — только подтверждённая ошибка, неоднозначные исходы и ошибки сериализации результата — `uncertain` с HITL-эскалацией `verification` и паузой Run в `waiting_hitl`; `WriteVerifier`/read-after-crash поддерживает `applied | not_applied | unknown`; отмена, Langfuse и мини-eval — S5.
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
 
 ## 1. Предусловия
@@ -60,6 +61,11 @@ LLM_MODEL=deepseek-flash
 LLM_THINKING=false
 LLM_TEMPERATURE=
 
+# Дефолтный бюджет нового Run (пустые лимиты токенов/wall-clock = без ограничения).
+RUN_BUDGET_MAX_STEPS=20
+RUN_BUDGET_MAX_TOKENS=
+RUN_BUDGET_MAX_WALL_CLOCK_S=
+
 MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp,memory=http://mcp-memory:3001/mcp
 
 # Профиль агента для одиночных профилей s0-s2 (dataId agent.profile.<AGENT_ID>).
@@ -85,6 +91,7 @@ NACOS_AUTH_IDENTITY_VALUE=change-me-identity-value
 - `MCP_SERVERS` — карта `id=url` через запятую (или JSON-объект) для MCP-серверов из `config/tools.yaml`. Для `s0`/`s1` без `mcp-memory` оставьте только `filesystem=...`; для `s2/s2.5+` добавьте `memory=http://mcp-memory:3001/mcp` (как в `.env.example` для s2.5 удобнее сразу указать оба сервера). Сервер, выбранный профилем, но отсутствующий в `MCP_SERVERS`, даёт структурированную ошибку `mcp_server_unavailable`.
 - `NACOS_URL`/`NACOS_NAMESPACE`/`NACOS_GROUP`/`NACOS_USERNAME`/`NACOS_PASSWORD` читает `agent-runtime`; `NACOS_CONSOLE_PORT`, `NACOS_AUTH_TOKEN`, `NACOS_AUTH_IDENTITY_KEY/VALUE` нужны локальному контейнеру Nacos. Отдача Agent Card использует оба API Nacos — Client discovery (`GET /nacos/v3/client/ai/agents`) и Admin (`GET /nacos/v3/admin/ai/agents`), — поэтому `NACOS_USERNAME`/`NACOS_PASSWORD` должны иметь право читать оба (в стенде это admin-пользователь `nacos`). Секреты храните только в `.env`; в `.env.example` — имена и локальные примеры-заглушки. `NACOS_AUTH_TOKEN` — Base64, декодирующийся минимум в 32 байта.
 - `LLM_THINKING`/`LLM_TEMPERATURE` — глобальные дефолты несекретных `model`-настроек; профиль может переопределить `name`/`thinking`/`temperature`. `LLM_BASE_URL`/`LLM_API_KEY` остаются только в env и в профиль не попадают.
+- `RUN_BUDGET_MAX_STEPS` (дефолт `20`), `RUN_BUDGET_MAX_TOKENS` и `RUN_BUDGET_MAX_WALL_CLOCK_S` — дефолтные лимиты бюджета нового Run (пустое значение optional-лимита = без ограничения); переопределяются на Task полем `budget` в `POST /runs` или флагами `runtime run --max-steps/--max-tokens/--max-wall-clock-s`.
 - `deepseek-chat` — устаревший legacy-алиас, по умолчанию используется `deepseek-flash` (см. ADR 0004).
 - `A2A_PORT` (`8001`) — внутренний порт A2A-сервера (Agent Card + JSON-RPC), не публикуется на хост; `A2A_PUBLIC_URL` — базовый URL, который рантайм нормализации всегда сам подставляет в `supportedInterfaces[0].url` Agent Card (`http://agent-<id>:8001/a2a`), независимо от значений в Nacos. В compose оба задаются сервисам автоматически; при добавлении своего агента задайте `A2A_PORT` и `A2A_PUBLIC_URL: http://agent-<new_id>:8001`. `A2A_CLIENT_TIMEOUT_S` (дефолт `60`) — таймаут исходящих A2A-вызовов координатора (чтение Agent Card + `SendMessage`), документирован в `.env.example` и передаётся в compose. `A2A_LOCAL_CARD_URL_TEMPLATE` (дефолт `http://agent-{agent_id}:{a2a_port}/.well-known/agent-card.json`) — шаблон URL Agent Card локальной цели делегирования; поддерживает обязательный `{agent_id}` и `{a2a_port}`, валидируется при загрузке Settings (абсолютный http(s) URL), документирован в `.env.example` и передаётся в compose.
 - Переменные окружения оболочки имеют приоритет над `.env` при подстановке в compose.
@@ -574,9 +581,18 @@ uv run runtime status <run_id>
 Команда `runtime run` печатает `run_id` и начальный статус `queued`, затем воркер выполняет Run. В `status` смотрите:
 
 - `agent_id`: профиль агента (`operator` для `s2.5`-оператора, если `agent_id` не передан; для заметок укажите `--agent default` или `"agent_id": "default"` в `POST /runs`);
-- `status`: `queued` → `running` → `completed` (или `failed` с `error`);
-- `output`: произвольный валидированный JSON-объект по `output_schema` профиля (для демо-заметок — `summary`, `entities`, `observations`, `sources` с файлом и цитатой);
-- `usage`: `steps`, `input_tokens`, `output_tokens`, `started_at`.
+- `status`: `queued` → `running` → `completed` (или `failed` с `error`, либо `budget_exceeded` при исчерпании бюджета);
+- `output`: произвольный валидированный JSON-объект по `output_schema` профиля (для демо-заметок — `summary`, `entities`, `observations`, `sources` с файлом и цитатой); при `budget_exceeded` может быть частичным `{"partial": true, ...}`;
+- `usage`: `steps`, `input_tokens`, `output_tokens`, `started_at` — обновляется по ходу Run и виден в `GET /runs/{id}` ещё в `running`;
+- `budget`: `max_steps`, `max_tokens`, `max_wall_clock_s`, с которыми создан Run; при `budget_exceeded` в `error` будет `step_limit_exceeded`/`token_limit_exceeded`/`wall_clock_limit_exceeded`, а в audit — `budget.exceeded`.
+
+Переопределить бюджет на один Task можно флагами CLI (или полем `budget` в `POST /runs`):
+
+```powershell
+uv run runtime run "Прочитай заметки в /data" --key budget-demo-1 --max-steps 2 --max-tokens 2000 --max-wall-clock-s 30
+uv run runtime status <run_id>   # при превышении: budget_exceeded, частичный output, error, usage
+uv run runtime audit <run_id>    # содержит budget.exceeded
+```
 
 Профиль другого агента выбирается опцией CLI `--agent <agent_id>` (или полем `agent_id` в `POST /runs`). Итоговые инструкции Run собраны из базового Prompt профиля (с подстановкой переменных) и Skills в объявленном порядке; при создании Run в `runs.profile_snapshot` сохраняются версии/хэши профиля, Prompt, Skills, итоговые инструкции, полная `output_schema` и `output_schema_sha256`. Правка Prompt/Skill/Profile/схемы в Nacos после создания Run не меняет этот Run (включая ожидающий HITL и будущий resume по снимку), но влияет на новые Runs. Если модель не смогла вернуть результат по схеме после retry, Run завершается `failed` с `error.code = "invalid_output"`, а usage/история сообщений/ошибка сохраняются для разбора.
 
@@ -935,4 +951,5 @@ docker compose --profile s2.5 down -v
 - Ledger write-вызовов: [ADR 0012](docs/adr/0012-ledger-idempotent-write-path.md) (GUIDE.md, раздел 7.1).
 - Durable Approval (approve/reject, TTL, resume после рестарта через Ledger): [ADR 0013](docs/adr/0013-durable-approval-resume.md) (GUIDE.md, разделы 4.2 и 8).
 - Input-required (`ask_human`) и Post-action verification (receipt, confirm/reject, TTL, рестарт без дублей): [ADR 0014](docs/adr/0014-input-required-and-post-action-verification.md) (GUIDE.md, разделы 4.2, 4.5 и 8).
-- Дальше: resume родителя при HITL-делегировании, S5 бюджеты/отмена/Langfuse и мини-eval.
+- Бюджеты Run (`budget_exceeded`, `budget.exceeded`, usage по ходу Run, лимиты из env/API/CLI): [ADR 0015](docs/adr/0015-run-budget-enforcement.md) (GUIDE.md, разделы 4.1 и 11).
+- Дальше: resume родителя при HITL-делегировании, S5 отмена/Langfuse и мини-eval.

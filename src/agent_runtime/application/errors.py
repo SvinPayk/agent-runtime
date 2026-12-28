@@ -3,10 +3,11 @@
 from enum import StrEnum
 
 from agent_runtime.domain.agent_config import AgentId
+from agent_runtime.domain.budgets import RunUsage
 from agent_runtime.domain.hitl import HitlKind, HitlRequestId
 from agent_runtime.domain.json import JsonValue
 from agent_runtime.domain.ledger import LedgerKey
-from agent_runtime.domain.runs import RunId, RunStatus, RunUsage
+from agent_runtime.domain.runs import RunId, RunStatus
 
 
 class RunNotFoundError(LookupError):

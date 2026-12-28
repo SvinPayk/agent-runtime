@@ -23,6 +23,7 @@ class AuditEventType(StrEnum):
     LEDGER_FAILED = "ledger.failed"
     LEDGER_UNCERTAIN = "ledger.uncertain"
     LEDGER_REPLAYED = "ledger.replayed"
+    BUDGET_EXCEEDED = "budget.exceeded"
 
 
 ACTOR_USER = "user"

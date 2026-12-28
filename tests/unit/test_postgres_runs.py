@@ -122,6 +122,20 @@ async def test_get_treats_legacy_or_unparseable_snapshot_as_absent(
     assert run.parent_run_id is None
 
 
+async def test_get_falls_back_to_safe_defaults_for_malformed_budget_values() -> None:
+    row = _run_row(LEGACY_SNAPSHOT)
+    row["budget"] = {"max_steps": 0, "max_tokens": -5, "max_wall_clock_s": "bad"}
+    engine = cast(AsyncEngine, cast(object, _FakeEngine(row)))
+    repository = PostgresRunRepository(engine)
+
+    run = await repository.get(RUN_ID)
+
+    assert run is not None
+    assert run.budget.max_steps == 20
+    assert run.budget.max_tokens is None
+    assert run.budget.max_wall_clock_s is None
+
+
 async def test_get_maps_parent_run_id_uuid_to_run_id() -> None:
     row = _run_row(LEGACY_SNAPSHOT)
     parent_id = UUID("00000000-0000-4000-8000-0000000000aa")

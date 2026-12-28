@@ -35,6 +35,9 @@ _ALL_ENV_NAMES = (
     "MCP_SERVERS",
     "TOOLS_CONFIG_PATH",
     "WORKER_POLL_INTERVAL_S",
+    "RUN_BUDGET_MAX_STEPS",
+    "RUN_BUDGET_MAX_TOKENS",
+    "RUN_BUDGET_MAX_WALL_CLOCK_S",
     "AGENT_ID",
     "A2A_PORT",
     "A2A_PUBLIC_URL",
@@ -96,6 +99,9 @@ def test_settings_reads_database_and_llm_from_environment(
     assert settings.mcp_server_urls() == {}
     assert settings.tools_config_path == Path("config/tools.yaml")
     assert settings.worker_poll_interval_s == 0.25
+    assert settings.run_budget_max_steps == 20
+    assert settings.run_budget_max_tokens is None
+    assert settings.run_budget_max_wall_clock_s is None
     assert settings.agent_id == "default"
     assert settings.a2a_port == 8001
     assert settings.a2a_client_timeout_s == 60.0
@@ -165,6 +171,9 @@ def test_settings_reads_s1_runtime_overrides(
     monkeypatch.setenv("POSTGRES_APP_PASSWORD", "custom-app-secret")
     monkeypatch.setenv("TOOLS_CONFIG_PATH", "custom/tools.yaml")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_S", "0.1")
+    monkeypatch.setenv("RUN_BUDGET_MAX_STEPS", "7")
+    monkeypatch.setenv("RUN_BUDGET_MAX_TOKENS", "2500")
+    monkeypatch.setenv("RUN_BUDGET_MAX_WALL_CLOCK_S", "15.5")
     monkeypatch.setenv("AGENT_ID", "second-agent")
     monkeypatch.setenv("A2A_CLIENT_TIMEOUT_S", "12.5")
     monkeypatch.setenv(
@@ -191,6 +200,9 @@ def test_settings_reads_s1_runtime_overrides(
     assert settings.postgres_app_password.get_secret_value() == "custom-app-secret"
     assert settings.tools_config_path == Path("custom/tools.yaml")
     assert settings.worker_poll_interval_s == 0.1
+    assert settings.run_budget_max_steps == 7
+    assert settings.run_budget_max_tokens == 2500
+    assert settings.run_budget_max_wall_clock_s == 15.5
     assert settings.agent_id == "second-agent"
     assert settings.a2a_client_timeout_s == 12.5
     assert settings.a2a_local_card_url_template == (
@@ -252,6 +264,39 @@ def test_settings_rejects_non_positive_worker_poll_interval(
         load_settings(env_file=None)
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("RUN_BUDGET_MAX_STEPS", "0"),
+        ("RUN_BUDGET_MAX_TOKENS", "0"),
+        ("RUN_BUDGET_MAX_WALL_CLOCK_S", "0"),
+    ],
+)
+def test_settings_rejects_invalid_budget_defaults(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None, name: str, value: str
+) -> None:
+    for env_name, env_value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(env_name, env_value)
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file=None)
+
+
+def test_settings_treats_empty_optional_budget_limits_as_unset(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for env_name, env_value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(env_name, env_value)
+    monkeypatch.setenv("RUN_BUDGET_MAX_TOKENS", "")
+    monkeypatch.setenv("RUN_BUDGET_MAX_WALL_CLOCK_S", "  ")
+
+    settings = load_settings(env_file=None)
+
+    assert settings.run_budget_max_tokens is None
+    assert settings.run_budget_max_wall_clock_s is None
+
+
 def test_settings_parses_mcp_servers_json_and_rejects_invalid_values(
     monkeypatch: pytest.MonkeyPatch, clean_env: None
 ) -> None:
@@ -290,6 +335,9 @@ def test_env_example_lists_every_supported_variable() -> None:
     assert "MCP_SERVERS=filesystem=http://mcp-filesystem:3001/mcp" in example
     assert "LLM_THINKING=false" in example
     assert "LLM_TEMPERATURE=\n" in example + "\n"
+    assert "RUN_BUDGET_MAX_STEPS=20" in example
+    assert "RUN_BUDGET_MAX_TOKENS=\n" in example + "\n"
+    assert "RUN_BUDGET_MAX_WALL_CLOCK_S=\n" in example + "\n"
     assert "NACOS_URL=http://nacos:8848" in example
     assert "NACOS_NAMESPACE=public" in example
     assert "NACOS_GROUP=DEFAULT_GROUP" in example

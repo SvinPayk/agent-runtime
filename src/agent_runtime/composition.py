@@ -21,6 +21,7 @@ from agent_runtime.application.run_service import RunService
 from agent_runtime.application.run_worker import RunWorker
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, parse_agent_id
+from agent_runtime.domain.budgets import RunBudget
 from agent_runtime.domain.tools import PolicyEngine
 from agent_runtime.infrastructure.a2a.app import create_a2a_app
 from agent_runtime.infrastructure.a2a.client import SdkA2AClient
@@ -223,6 +224,11 @@ def build_runtime(resolved: Settings) -> Runtime:
         config_source=nacos_source,
         agent_config=agent_config,
         default_agent_id=default_agent_id,
+        default_budget=RunBudget(
+            max_steps=resolved.run_budget_max_steps,
+            max_tokens=resolved.run_budget_max_tokens,
+            max_wall_clock_s=resolved.run_budget_max_wall_clock_s,
+        ),
     )
     a2a_service = A2AService(
         run_service=run_service,
@@ -243,6 +249,7 @@ def build_runtime(resolved: Settings) -> Runtime:
         agent_id=default_agent_id,
         poll_interval_s=resolved.worker_poll_interval_s,
         hitl=hitl_service,
+        audit=audit_service,
     )
     database_probe = PostgresReadinessProbe(engine=engine, timeout_s=resolved.readiness_timeout_s)
     nacos_probe = NacosReadinessProbe(nacos_source)

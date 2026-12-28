@@ -8,6 +8,8 @@ from typing import Protocol
 from agent_runtime.domain.a2a import A2ATaskState
 from agent_runtime.domain.agent_config import AgentId, ModelConfig, PromptVariable
 from agent_runtime.domain.audit import AuditEvent, AuditEventDraft
+from agent_runtime.domain.budgets import BudgetLimit, RunBudget, RunUsage
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import HitlDraft, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.ledger import (
     ArgsHash,
@@ -21,11 +23,8 @@ from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
     Run,
-    RunBudget,
     RunDraft,
-    RunError,
     RunId,
-    RunUsage,
 )
 from agent_runtime.domain.tools import ToolSelection
 
@@ -156,6 +155,14 @@ class IdGenerator(Protocol):
         ...
 
 
+class RunUsageObserver(Protocol):
+    """Receives incremental usage updates from a running agent loop."""
+
+    async def record(self, usage: RunUsage) -> None:
+        """Persist or forward cumulative usage observed during the Run."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class AgentTask:
     """Task handed to the runner for one Run with its snapshotted instructions, schema and tools."""
@@ -170,6 +177,8 @@ class AgentTask:
     model: ModelConfig
     tool_selection: ToolSelection = field(default_factory=ToolSelection)
     required_servers: tuple[str, ...] = ()
+    wall_clock_elapsed_s: float = 0.0
+    usage_observer: RunUsageObserver | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +238,17 @@ class AgentResume:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentBudgetExceededOutcome:
+    """Result of an agent loop stopped deterministically by a Run budget limit."""
+
+    limit: BudgetLimit
+    output: dict[str, JsonValue] | None
+    error: RunError
+    message_history: JsonValue
+    usage: RunUsage
+
+
+@dataclass(frozen=True, slots=True)
 class AgentPausedOutcome:
     """Paused result of the agent run awaiting human Approval or deferred Tool answers."""
 
@@ -239,7 +259,7 @@ class AgentPausedOutcome:
     calls: tuple[DeferredCall, ...] = ()
 
 
-type AgentResult = AgentOutcome | AgentPausedOutcome
+type AgentResult = AgentOutcome | AgentPausedOutcome | AgentBudgetExceededOutcome
 
 
 class AgentRunner(Protocol):
@@ -328,6 +348,10 @@ class RunRepository(Protocol):
         """Return waiting_hitl Runs that have an expired HITL request needing recovery."""
         ...
 
+    async def update_usage(self, run_id: RunId, *, usage: RunUsage, updated_at: datetime) -> None:
+        """Persist incremental usage of a running Run for live observability."""
+        ...
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -394,6 +418,24 @@ class RunRepository(Protocol):
         finished_at: datetime,
     ) -> None:
         """Mark a running Run failed with an error, history and usage."""
+        ...
+
+    async def budget_exceeded(
+        self,
+        run_id: RunId,
+        *,
+        output: dict[str, JsonValue] | None,
+        error: RunError,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+        audit_event: AuditEventDraft,
+    ) -> None:
+        """Atomically mark a running Run budget_exceeded and append its budget.exceeded audit.
+
+        Both the terminal Run transition and the Audit event must commit together so an audit
+        failure never leaves a terminal Run whose budget.exceeded event was lost.
+        """
         ...
 
     async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:

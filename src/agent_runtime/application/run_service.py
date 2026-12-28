@@ -7,10 +7,10 @@ from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
 from agent_runtime.domain.agent_config import AgentId, parse_agent_id
+from agent_runtime.domain.budgets import RunBudget
 from agent_runtime.domain.runs import (
     InvalidParentRunError,
     Run,
-    RunBudget,
     RunDraft,
     RunId,
     parse_parent_run_id,
@@ -38,6 +38,8 @@ class RunService:
         config_source: ConfigurationSource,
         agent_config: AgentConfigResolver,
         default_agent_id: AgentId,
+        *,
+        default_budget: RunBudget | None = None,
     ) -> None:
         self._repository = repository
         self._clock = clock
@@ -46,6 +48,12 @@ class RunService:
         self._config_source = config_source
         self._agent_config = agent_config
         self._default_agent_id = default_agent_id
+        self._default_budget = default_budget if default_budget is not None else RunBudget()
+
+    @property
+    def default_budget(self) -> RunBudget:
+        """Return the configured default budget applied to new Runs."""
+        return self._default_budget
 
     async def submit(
         self,
@@ -54,6 +62,7 @@ class RunService:
         idempotency_key: str,
         agent_id: str | None = None,
         parent_run_id: str | None = None,
+        budget: RunBudget | None = None,
     ) -> SubmitResult:
         """Validate a Task, snapshot the agent config and create a queued Run if absent."""
         spec = parse_task(task=task, idempotency_key=idempotency_key)
@@ -68,13 +77,14 @@ class RunService:
         if not await self._config_source.check_available():
             raise ConfigurationUnavailableError()
         snapshot = await self._agent_config.resolve(resolved_agent)
+        resolved_budget = budget if budget is not None else self._default_budget
         draft = RunDraft(
             id=RunId(self._ids.new_id()),
             agent_id=resolved_agent,
             idempotency_key=spec.idempotency_key,
             input=spec.task,
             profile_snapshot=snapshot,
-            budget=RunBudget(),
+            budget=resolved_budget,
             created_at=self._clock.now(),
             parent_run_id=resolved_parent,
         )

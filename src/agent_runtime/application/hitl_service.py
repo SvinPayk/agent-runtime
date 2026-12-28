@@ -21,6 +21,7 @@ from agent_runtime.application.ports import (
     RunRepository,
 )
 from agent_runtime.domain.audit import ACTOR_USER, AuditEventType
+from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import (
     DEFAULT_APPROVAL_TTL,
     HitlDecision,
@@ -41,7 +42,7 @@ from agent_runtime.domain.hitl import (
 )
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, VerificationResult
-from agent_runtime.domain.runs import Run, RunError, RunId
+from agent_runtime.domain.runs import Run, RunId
 
 
 class HitlService:
