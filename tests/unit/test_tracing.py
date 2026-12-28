@@ -28,12 +28,14 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.support.fakes import (
     FakeClock,
+    FakeConfigSource,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
     InMemoryLedgerRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_keyed_draft,
+    make_test_resolver,
 )
 from tests.support.fixtures import TEST_OUTPUT_SCHEMA, assert_valid_output
 from tests.support.llm_stub import REPORT_ARGS
@@ -49,6 +51,7 @@ from agent_runtime.application.ports import (
     DeferredCallDecision,
     DeferredDecision,
 )
+from agent_runtime.application.run_service import RunService
 from agent_runtime.application.tool_gate import ToolGate
 from agent_runtime.application.tracing import NULL_TRACING, NullTracing
 from agent_runtime.domain.agent_config import AgentId, ModelConfig
@@ -235,7 +238,10 @@ async def test_opentelemetry_tracing_records_spans_with_attributes_and_trace_key
     tracing = OpenTelemetryTracing(tracer_provider=provider)
 
     with tracing.span(
-        "root", attributes={"run.id": "run-1", "attempt": 2}, trace_key="run-1", root=True
+        "root",
+        attributes={"run.id": "run-1", "attempt": 2},
+        trace_key=RunId("run-1"),
+        root=True,
     ):
         tracing.annotate_current_span({"tool.name": "read_tool"})
         with tracing.span("child", attributes={"ledger.replayed": False}):
@@ -268,7 +274,7 @@ def test_opentelemetry_tracing_records_explicit_timestamps_and_annotations() -> 
         attributes={"hitl.kind": "approval", "hitl.outcome": "approved"},
         start_time=start,
         end_time=end,
-        trace_key="run-9",
+        trace_key=RunId("run-9"),
     )
 
     spans = exporter.get_finished_spans()
@@ -938,6 +944,78 @@ async def test_expired_hitl_crash_recovery_records_wait_span_once() -> None:
 
     assert await hitl.expire_overdue() == []
     assert [span.name for span in exporter.get_finished_spans()].count("hitl.wait") == 1
+
+
+async def test_cancelled_hitl_records_wait_span_with_cancelled_outcome() -> None:
+    provider, exporter = _in_memory_provider()
+    tracing = OpenTelemetryTracing(tracer_provider=provider)
+    clock = FakeClock(tick_s=0)
+    audit_repository = InMemoryAuditRepository()
+    hitl_repository = InMemoryHitlRepository()
+    audit = AuditService(audit_repository, clock)
+    runs = InMemoryRunRepository(
+        clock=clock, hitl_repository=hitl_repository, audit_repository=audit_repository
+    )
+    draft = make_keyed_draft(str(RUN_ID), str(TASK_ID), "trace cancelled HITL task", clock)
+    run_row, _ = await runs.create_if_absent(draft)
+    claimed = await runs.claim_next_queued(agent_id=run_row.agent_id)
+    assert claimed is not None
+    await runs.pause_for_hitl(
+        RUN_ID,
+        conversation={},
+        message_history=[],
+        usage=RunUsage(),
+        updated_at=clock.now(),
+    )
+    hitl = HitlService(
+        hitl_repository,
+        clock,
+        SequentialIdGenerator(),
+        audit=audit,
+        runs=runs,
+        tracing=tracing,
+    )
+    request, created = await hitl.request_approval(
+        run_id=RUN_ID,
+        tool_call_id="call_cancel",
+        tool_name="write_tool",
+        args={"name": "TRACE_CANCELLED_ARGS_SECRET"},
+    )
+    assert created is True
+    clock.advance(timedelta(seconds=90))
+    config_source = FakeConfigSource()
+    run_service = RunService(
+        repository=runs,
+        clock=clock,
+        ids=SequentialIdGenerator(),
+        audit=audit,
+        config_source=config_source,
+        agent_config=make_test_resolver(config_source),
+        default_agent_id=AgentId("default"),
+        hitl=hitl,
+    )
+
+    cancelled = await run_service.cancel(RUN_ID)
+
+    assert cancelled.status is RunStatus.CANCELLED
+    spans = exporter.get_finished_spans()
+    waits = [span for span in spans if span.name == "hitl.wait"]
+    assert len(waits) == 1
+    wait = waits[0]
+    attributes = wait.attributes or {}
+    assert attributes["hitl.outcome"] == "cancelled"
+    assert attributes["hitl.kind"] == "approval"
+    assert attributes["hitl.request_id"] == str(request.id)
+    assert attributes["run.id"] == str(RUN_ID)
+    assert attributes["task.id"] == str(TASK_ID)
+    assert attributes["tool.name"] == "write_tool"
+    assert attributes["hitl.waited_s"] == 90.0
+    assert _span_context(wait).trace_id == int(trace_id_for_run(RUN_ID), 16)
+    stored_request = hitl_repository.requests[request.id]
+    assert stored_request.resolved_at is not None
+    assert wait.start_time == int(request.created_at.timestamp() * 1_000_000_000)
+    assert wait.end_time == int(stored_request.resolved_at.timestamp() * 1_000_000_000)
+    assert "TRACE_CANCELLED_ARGS_SECRET" not in repr(dict(attributes))
 
 
 class _RaisingExporter(SpanExporter):

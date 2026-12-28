@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from typing import cast
 
 import pytest
+import structlog
 
 from agent_runtime.infrastructure.logging import (
     JsonFormatter,
@@ -96,3 +97,53 @@ def test_configure_json_logging_formats_root_logger_as_json() -> None:
     assert entry["event"] == "run_submitted"
     assert entry["run_id"] == "run-42"
     assert entry["agent_id"] == "default"
+
+
+@pytest.mark.usefixtures("_restore_root_logging")
+def test_structlog_logger_and_stdlib_libraries_emit_single_line_json() -> None:
+    stream = io.StringIO()
+    configure_json_logging(stream=stream, level=logging.INFO)
+
+    structlog.get_logger("agent_runtime.test.structlog").info(
+        "run_claimed", run_id="run-7", agent_id="default", resumed=True
+    )
+    logging.getLogger("uvicorn.error").info("uvicorn_event", extra={"run_id": "run-8"})
+    logging.getLogger("alembic").info("alembic_event")
+
+    entries = _json_lines(stream)
+    assert [entry["event"] for entry in entries] == [
+        "run_claimed",
+        "uvicorn_event",
+        "alembic_event",
+    ]
+    assert entries[0]["run_id"] == "run-7"
+    assert entries[0]["agent_id"] == "default"
+    assert entries[0]["resumed"] is True
+    assert entries[1]["run_id"] == "run-8"
+    assert entries[2]["run_id"] is None
+    for entry in entries:
+        timestamp = entry["timestamp"]
+        assert isinstance(timestamp, str)
+        assert timestamp.endswith("Z")
+
+
+@pytest.mark.usefixtures("_restore_root_logging")
+def test_structlog_exception_logs_only_exception_type() -> None:
+    stream = io.StringIO()
+    configure_json_logging(stream=stream, level=logging.INFO)
+    logger = structlog.get_logger("agent_runtime.test.structlog_errors")
+
+    try:
+        raise RuntimeError("secret-token=STRUCTLOG_MESSAGE_CONTENT_SECRET")
+    except RuntimeError:
+        logger.exception("run_failed_unexpected", run_id="run-1", error_type="RuntimeError")
+
+    [entry] = _json_lines(stream)
+    assert entry["event"] == "run_failed_unexpected"
+    assert entry["exception_type"] == "RuntimeError"
+    assert entry["error_type"] == "RuntimeError"
+    serialized = stream.getvalue()
+    assert "STRUCTLOG_MESSAGE_CONTENT_SECRET" not in serialized
+    assert "secret-token" not in serialized
+    assert "Traceback" not in serialized
+    assert "exc_info" not in entry

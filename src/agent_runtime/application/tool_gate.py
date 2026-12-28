@@ -2,9 +2,10 @@
 
 import asyncio
 import contextlib
-import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+
+import structlog
 
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
@@ -38,7 +39,7 @@ from agent_runtime.domain.tools import (
     ToolSpec,
 )
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 UNCERTAIN_HITL_MARKER_KEY = "ledger_uncertain"
@@ -343,7 +344,8 @@ class ToolGate:
             except Exception as exc:
                 logger.error(
                     "ledger_heartbeat_failed",
-                    extra={"idempotency_key": key, "error_type": type(exc).__name__},
+                    idempotency_key=str(key),
+                    error_type=type(exc).__name__,
                 )
 
     async def _verify_read_back(
@@ -370,12 +372,10 @@ class ToolGate:
         except Exception as exc:
             logger.error(
                 "ledger_write_verifier_failed",
-                extra={
-                    "run_id": str(run_id),
-                    "tool_name": tool_name,
-                    "verifier": verifier_name,
-                    "error_type": type(exc).__name__,
-                },
+                run_id=str(run_id),
+                tool_name=tool_name,
+                verifier=verifier_name,
+                error_type=type(exc).__name__,
             )
             return VerificationResult(outcome=VerificationOutcome.UNKNOWN)
 

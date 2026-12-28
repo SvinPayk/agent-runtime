@@ -109,6 +109,7 @@ class ApiHarness:
             make_test_resolver(self.config_source),
             TEST_AGENT_ID,
             default_budget=default_budget,
+            hitl=self.hitl_service,
         )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
         self.app: FastAPI = build_app(

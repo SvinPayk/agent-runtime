@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 from dataclasses import replace
 from datetime import timedelta
 
@@ -1176,6 +1177,58 @@ async def test_unexpected_runner_exception_preserves_live_usage() -> None:
     assert failed.usage.output_tokens == 2
     assert failed.usage.started_at is not None
     assert failed.finished_at is not None
+
+
+class CancellingBeforeUsageRunner:
+    """Runner fake that loses the cancel/usage race after the model response."""
+
+    def __init__(self, repository: InMemoryRunRepository, clock: FakeClock) -> None:
+        self._repository = repository
+        self._clock = clock
+
+    async def run(self, task: AgentTask) -> AgentResult:
+        assert task.usage_observer is not None
+        current = self._repository.runs_by_id[task.run_id]
+        assert current is not None
+        cancelled_at = self._clock.now()
+        await self._repository.cancel_run(
+            task.run_id,
+            cancelled_at=cancelled_at,
+            audit_event=AuditService(
+                self._repository.audit_repository, self._clock
+            ).run_cancelled_event(current, cancelled_at=cancelled_at),
+        )
+        await task.usage_observer.record(RunUsage(steps=1, input_tokens=10, output_tokens=2))
+        return AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[],
+            usage=RunUsage(steps=1, input_tokens=10, output_tokens=2),
+        )
+
+    async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
+        del task, resume
+        raise AssertionError("CancellingBeforeUsageRunner does not resume")
+
+
+async def test_cancel_between_model_response_and_usage_hook_is_handled_as_cancellation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "cancel-usage-race-key")
+    runner = CancellingBeforeUsageRunner(repository, clock)
+    worker = _worker(repository, runner, clock)
+
+    with caplog.at_level(logging.INFO, logger="agent_runtime.application.run_worker"):
+        processed = await worker.process_next()
+
+    assert processed is True
+    stored = repository.runs_by_id[run_id]
+    assert stored.status is RunStatus.CANCELLED
+    assert stored.error is None
+    assert stored.output is None
+    assert "run_failed_unexpected" not in caplog.text
+    assert "run_cancelled_before_persist" in caplog.text
 
 
 async def test_worker_persists_incremental_usage_while_run_is_running() -> None:

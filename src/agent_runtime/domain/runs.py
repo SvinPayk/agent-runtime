@@ -96,6 +96,13 @@ def can_transition(current: RunStatus, target: RunStatus) -> bool:
     return target in _ALLOWED_TRANSITIONS[current]
 
 
+def statuses_transitioning_to(target: RunStatus) -> frozenset[RunStatus]:
+    """Return every status whose lifecycle allows a transition to target."""
+    return frozenset(
+        current for current, targets in _ALLOWED_TRANSITIONS.items() if target in targets
+    )
+
+
 def require_transition(current: RunStatus, target: RunStatus) -> None:
     """Raise InvalidRunTransitionError when the status change is not allowed."""
     if not can_transition(current, target):

@@ -175,10 +175,12 @@ class RuntimeA2ARequestHandler(DefaultRequestHandlerV2):
             raise TaskNotFoundError(f"Task {params.id} not found") from exc
         except RunNotCancellableError as exc:
             raise TaskNotCancelableError(message=str(exc)) from exc
-        task = project_run_to_task(run, context_id=str(run.id))
         existing = await self._task_store.get(str(run.id), context)
-        if existing is not None:
-            task = project_run_to_task(run, existing=existing, context_id=existing.context_id)
+        task = project_run_to_task(
+            run,
+            existing=existing,
+            context_id=existing.context_id if existing is not None else str(run.id),
+        )
         await self._task_store.save(task, context)
         return task
 

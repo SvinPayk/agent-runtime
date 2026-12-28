@@ -1,5 +1,6 @@
 """Composition-root behavior: /ready reflects real Postgres and MCP probes."""
 
+import logging
 import socket
 
 import httpx
@@ -223,6 +224,42 @@ class _ShutdownSpyProvider(TracerProvider):
     def shutdown(self) -> None:
         self.shutdown_calls += 1
         super().shutdown()
+
+
+def test_build_runtime_logs_structured_error_type_when_tracing_shutdown_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tracing_runtime = TracingRuntime(
+        tracing=NULL_TRACING,
+        instrumentation_settings=None,
+        tracer_provider=TracerProvider(),
+    )
+
+    def fail_engine(_settings: Settings) -> None:
+        raise RuntimeError("database engine wiring failed")
+
+    def fail_shutdown(_self: TracingRuntime, timeout_millis: int = 3000) -> None:
+        del timeout_millis
+        raise RuntimeError("shutdown failed with secret-value")
+
+    def fake_build_tracing(_settings: Settings) -> TracingRuntime:
+        return tracing_runtime
+
+    monkeypatch.setattr("agent_runtime.composition.build_tracing", fake_build_tracing)
+    monkeypatch.setattr("agent_runtime.composition.create_database_engine", fail_engine)
+    monkeypatch.setattr(TracingRuntime, "shutdown", fail_shutdown)
+    settings = _settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port())
+
+    with (
+        caplog.at_level(logging.WARNING, logger="agent_runtime.composition"),
+        pytest.raises(RuntimeError, match="database engine wiring failed"),
+    ):
+        build_runtime(settings)
+
+    assert "tracing_shutdown_failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "secret-value" not in caplog.text
 
 
 async def test_app_lifespan_starts_and_stops_with_tracing_enabled_but_missing_keys() -> None:

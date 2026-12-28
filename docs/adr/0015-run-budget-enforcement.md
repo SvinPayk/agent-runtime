@@ -63,7 +63,10 @@ Run и быть виден в API, а бюджеты должны действо
   запуском runner проверяет уже накопленные usage и остаток wall-clock: если бюджет исчерпан во
   время ожидания HITL, Run сразу завершается `budget_exceeded` без нового хода модели и без
   выполнения отложенного Tool. Wall-clock сознательно считается от первого старта Run и включает
-  время ожидания человека; TTL HITL при этом остаётся отдельным механизмом.
+  время ожидания человека: если Run ждал HITL дольше `max_wall_clock_s`, resume сразу завершается
+  `budget_exceeded`/`wall_clock_limit_exceeded` без нового хода модели и без выполнения отложенного
+  Tool (накопленные usage и `started_at` сохраняются); TTL HITL при этом остаётся отдельным
+  механизмом и не продлевает wall-clock deadline.
 - **Результат превышения бюджета.** Runner возвращает `AgentBudgetExceededOutcome(limit, output,
   error, message_history, usage)` вместо `AgentExecutionError`. Частичный `output` строится
   безопасно из последнего завершённого `ModelResponse`: `{"partial": true}` плюс `text` и/или
@@ -104,7 +107,8 @@ Run и быть виден в API, а бюджеты должны действо
   + частичный `output`/`error` в `GET /runs/{id}`.
 - `usage` обновляется во время выполнения Run и виден в API до завершения; при рестарте/паузе
   HITL сохраняются прежние `started_at` и накопленные шаги/токены, лимиты продолжают действовать
-  на resume.
+  на resume. Wall-clock бюджет включает ожидание HITL: ожидание дольше `max_wall_clock_s` даёт
+  `budget_exceeded` на resume до следующего шага модели; TTL HITL проверяется отдельно.
 - Проверки: доменные тесты `RunBudget`/`exceeded_budget_limit`/`remaining_wall_clock_s`/
   `wall_clock_elapsed_s`/`budget_exceeded_error` и JSON-хелперов, `Settings` (`RUN_BUDGET_*`,
   `.env.example`), API `POST/GET /runs` (переопределения/defaults/422/`budget_exceeded`), CLI-флаги,

@@ -1,21 +1,23 @@
 """OpenTelemetry/Langfuse tracing adapter and factory."""
 
 import base64
+import copy
 import hashlib
-import logging
+from collections import OrderedDict
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
-from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import cast
 
+import structlog
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import Tracer, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
-from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
+from opentelemetry.sdk.trace.id_generator import IdGenerator
 from opentelemetry.trace import (
     NonRecordingSpan,
     Span,
@@ -28,6 +30,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 
 from agent_runtime import __version__
 from agent_runtime.application.tracing import (
+    NOOP_SPAN,
     NULL_TRACING,
     TraceAttributes,
     Tracing,
@@ -36,28 +39,49 @@ from agent_runtime.application.tracing import Span as TraceSpan
 from agent_runtime.domain.runs import RunId
 from agent_runtime.infrastructure.config import Settings
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 _SERVICE_NAME = "agent-runtime"
 _TRACER_NAME = "agent-runtime"
-
-_forced_trace_id: ContextVar[int | None] = ContextVar("agent_runtime_forced_trace_id", default=None)
-_forced_span_id: ContextVar[int | None] = ContextVar("agent_runtime_forced_span_id", default=None)
-_RANDOM_IDS = RandomIdGenerator()
+_MAX_TRACKED_ROOT_KEYS = 1024
 
 
-class RunTraceIdGenerator(IdGenerator):
-    """Use a Run's deterministic ids for its root span and random ids for child spans."""
+@dataclass(frozen=True, slots=True)
+class TraceIds:
+    """Deterministic OTel ids derived from a Run trace key."""
+
+    trace_id: int
+    root_span_id: int
+
+
+class _FixedIdGenerator(IdGenerator):
+    """One-shot IdGenerator that yields the deterministic root span ids explicitly."""
+
+    def __init__(self, ids: TraceIds) -> None:
+        self._ids = ids
 
     def generate_trace_id(self) -> int:
-        """Return the forced trace id for a Run root span, or a random id otherwise."""
-        forced = _forced_trace_id.get()
-        return forced if forced is not None else _RANDOM_IDS.generate_trace_id()
+        return self._ids.trace_id
 
     def generate_span_id(self) -> int:
-        """Return the forced span id for a Run root span, or a random id otherwise."""
-        forced = _forced_span_id.get()
-        return forced if forced is not None else _RANDOM_IDS.generate_span_id()
+        return self._ids.root_span_id
+
+
+class _BoundedRootKeys:
+    """Bounded insertion-ordered set of trace keys that already emitted their root span."""
+
+    def __init__(self, max_size: int = _MAX_TRACKED_ROOT_KEYS) -> None:
+        self._keys: OrderedDict[RunId, None] = OrderedDict()
+        self._max_size = max_size
+
+    def contains(self, key: RunId) -> bool:
+        return key in self._keys
+
+    def add(self, key: RunId) -> None:
+        self._keys[key] = None
+        self._keys.move_to_end(key)
+        while len(self._keys) > self._max_size:
+            self._keys.popitem(last=False)
 
 
 def langfuse_otlp_endpoint(host: str) -> str:
@@ -74,33 +98,29 @@ def langfuse_otlp_headers(public_key: str, secret_key: str) -> dict[str, str]:
     }
 
 
-def _trace_digest(trace_key: str) -> bytes:
+def _trace_digest(trace_key: RunId) -> bytes:
     return hashlib.sha256(f"{_SERVICE_NAME}:{trace_key}".encode()).digest()
 
 
-def _trace_ids(trace_key: str) -> tuple[int, int]:
+def _trace_ids(trace_key: RunId) -> TraceIds:
     digest = _trace_digest(trace_key)
-    return (
-        int.from_bytes(digest[:16], "big") or 1,
-        int.from_bytes(digest[16:24], "big") or 1,
+    return TraceIds(
+        trace_id=int.from_bytes(digest[:16], "big") or 1,
+        root_span_id=int.from_bytes(digest[16:24], "big") or 1,
     )
-
-
-def _trace_id_int(trace_key: str) -> int:
-    return _trace_ids(trace_key)[0]
 
 
 def trace_id_for_run(run_id: RunId) -> str:
     """Return the deterministic 32-hex OTel trace id for a Run id."""
-    return f"{_trace_id_int(run_id):032x}"
+    return f"{_trace_ids(run_id).trace_id:032x}"
 
 
-def derive_trace_context(trace_key: str) -> Context:
+def derive_trace_context(trace_key: RunId) -> Context:
     """Build an OTel context parented to the deterministic root span of a Run trace."""
-    trace_id, root_span_id = _trace_ids(trace_key)
+    ids = _trace_ids(trace_key)
     parent = SpanContext(
-        trace_id=trace_id,
-        span_id=root_span_id,
+        trace_id=ids.trace_id,
+        span_id=ids.root_span_id,
         is_remote=True,
         trace_flags=TraceFlags(TraceFlags.SAMPLED),
     )
@@ -111,16 +131,6 @@ def _unix_nanos(moment: datetime) -> int:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1_000_000_000)
-
-
-class _NoopSpanHandle:
-    """Span handle that ignores annotations after a failed span start."""
-
-    def set_attributes(self, attributes: TraceAttributes) -> None:
-        del attributes
-
-
-_NOOP_HANDLE = _NoopSpanHandle()
 
 
 class _SpanHandle:
@@ -135,25 +145,27 @@ class _SpanHandle:
             return
         try:
             self._span.set_attributes(dict(attributes))
-        except Exception:
-            logger.warning("tracing_set_attributes_failed", extra={"span_name": self._name})
+        except Exception as exc:
+            logger.warning(
+                "tracing_set_attributes_failed",
+                span_name=self._name,
+                error_type=type(exc).__name__,
+            )
 
 
 class OpenTelemetryTracing:
     """Tracing adapter emitting OTel spans from an injected TracerProvider."""
 
     def __init__(self, *, tracer_provider: TracerProvider) -> None:
-        if not isinstance(tracer_provider.id_generator, RunTraceIdGenerator):
-            tracer_provider.id_generator = RunTraceIdGenerator()
-        self._tracer = tracer_provider.get_tracer(_TRACER_NAME, __version__)
-        self._root_traces: set[str] = set()
+        self._tracer = cast(Tracer, tracer_provider.get_tracer(_TRACER_NAME, __version__))
+        self._root_keys = _BoundedRootKeys()
 
     def span(
         self,
         name: str,
         *,
         attributes: TraceAttributes | None = None,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
         root: bool = False,
     ) -> AbstractContextManager[TraceSpan]:
         """Open a recording span around the wrapped operation without raising into it."""
@@ -165,51 +177,56 @@ class OpenTelemetryTracing:
         name: str,
         *,
         attributes: TraceAttributes | None,
-        trace_key: str | None,
+        trace_key: RunId | None,
         root: bool,
     ) -> Generator[TraceSpan]:
-        use_root = root and trace_key is not None and trace_key not in self._root_traces
-        tokens: tuple[Token[int | None], Token[int | None]] | None = None
+        use_root = root and trace_key is not None and not self._root_keys.contains(trace_key)
         try:
+            tracer = self._tracer
             if use_root:
                 assert trace_key is not None
-                trace_id, root_span_id = _trace_ids(trace_key)
-                tokens = (_forced_trace_id.set(trace_id), _forced_span_id.set(root_span_id))
+                tracer = copy.copy(self._tracer)
+                tracer.id_generator = _FixedIdGenerator(_trace_ids(trace_key))
                 context: Context | None = Context()
             else:
                 context = derive_trace_context(trace_key) if trace_key is not None else None
-            try:
-                manager = self._tracer.start_as_current_span(
-                    name,
-                    attributes=dict(attributes) if attributes is not None else None,
-                    context=context,
-                    record_exception=False,
-                    set_status_on_exception=False,
-                )
-                span = manager.__enter__()
-            finally:
-                if tokens is not None:
-                    _forced_trace_id.reset(tokens[0])
-                    _forced_span_id.reset(tokens[1])
-        except Exception:
-            logger.warning("tracing_span_start_failed", extra={"span_name": name})
-            yield _NOOP_HANDLE
+            manager = tracer.start_as_current_span(
+                name,
+                attributes=dict(attributes) if attributes is not None else None,
+                context=context,
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+            span = manager.__enter__()
+        except Exception as exc:
+            logger.warning(
+                "tracing_span_start_failed", span_name=name, error_type=type(exc).__name__
+            )
+            yield NOOP_SPAN
             return
         if use_root and trace_key is not None:
-            self._root_traces.add(trace_key)
+            self._root_keys.add(trace_key)
         try:
             yield _SpanHandle(span, name=name)
         except BaseException as exc:
             try:
                 manager.__exit__(type(exc), exc, exc.__traceback__)
-            except Exception:
-                logger.warning("tracing_span_finish_failed", extra={"span_name": name})
+            except Exception as finish_exc:
+                logger.warning(
+                    "tracing_span_finish_failed",
+                    span_name=name,
+                    error_type=type(finish_exc).__name__,
+                )
             raise
         else:
             try:
                 manager.__exit__(None, None, None)
-            except Exception:
-                logger.warning("tracing_span_finish_failed", extra={"span_name": name})
+            except Exception as finish_exc:
+                logger.warning(
+                    "tracing_span_finish_failed",
+                    span_name=name,
+                    error_type=type(finish_exc).__name__,
+                )
 
     def record_span(
         self,
@@ -218,7 +235,7 @@ class OpenTelemetryTracing:
         attributes: TraceAttributes,
         start_time: datetime,
         end_time: datetime,
-        trace_key: str | None = None,
+        trace_key: RunId | None = None,
     ) -> None:
         """Record an already-finished span with explicit timestamps, never raising."""
         try:
@@ -235,10 +252,18 @@ class OpenTelemetryTracing:
             )
             try:
                 span.end(end_time=end_ns)
-            except Exception:
-                logger.warning("tracing_record_span_failed", extra={"span_name": name})
-        except Exception:
-            logger.warning("tracing_record_span_failed", extra={"span_name": name})
+            except Exception as exc:
+                logger.warning(
+                    "tracing_record_span_failed",
+                    span_name=name,
+                    error_type=type(exc).__name__,
+                )
+        except Exception as exc:
+            logger.warning(
+                "tracing_record_span_failed",
+                span_name=name,
+                error_type=type(exc).__name__,
+            )
 
     def annotate_current_span(self, attributes: TraceAttributes) -> None:
         """Attach attributes to the active recording span, ignoring disabled/failed spans."""
@@ -246,8 +271,8 @@ class OpenTelemetryTracing:
             span = get_current_span()
             if span.is_recording():
                 span.set_attributes(dict(attributes))
-        except Exception:
-            logger.warning("tracing_annotate_failed")
+        except Exception as exc:
+            logger.warning("tracing_annotate_failed", error_type=type(exc).__name__)
 
 
 @dataclass(slots=True)
@@ -270,12 +295,12 @@ class TracingRuntime:
             return
         try:
             provider.force_flush(timeout_millis)
-        except Exception:
-            logger.warning("tracing_flush_failed")
+        except Exception as exc:
+            logger.warning("tracing_flush_failed", error_type=type(exc).__name__)
         try:
             provider.shutdown()
-        except Exception:
-            logger.warning("tracing_shutdown_failed")
+        except Exception as exc:
+            logger.warning("tracing_shutdown_failed", error_type=type(exc).__name__)
 
 
 DEFAULT_BATCH_SCHEDULE_DELAY_MILLIS = 1000
@@ -302,7 +327,7 @@ def build_tracing(
             if missing:
                 logger.warning(
                     "langfuse_tracing_disabled_missing_config",
-                    extra={"missing": missing},
+                    missing=missing,
                 )
         return TracingRuntime(tracing=NULL_TRACING, instrumentation_settings=None)
     provider = tracer_provider
@@ -312,8 +337,7 @@ def build_tracing(
             provider = TracerProvider(
                 resource=Resource.create(
                     {"service.name": _SERVICE_NAME, "service.version": __version__}
-                ),
-                id_generator=RunTraceIdGenerator(),
+                )
             )
             created_provider = True
             if span_exporter is not None:
@@ -351,13 +375,13 @@ def build_tracing(
             instrumentation_settings=instrumentation_settings,
             tracer_provider=provider,
         )
-    except Exception:
-        logger.warning("langfuse_tracing_disabled_setup_failed")
+    except Exception as exc:
+        logger.warning("langfuse_tracing_disabled_setup_failed", error_type=type(exc).__name__)
         if created_provider and provider is not None:
             try:
                 provider.shutdown()
-            except Exception:
-                logger.warning("tracing_shutdown_failed")
+            except Exception as shutdown_exc:
+                logger.warning("tracing_shutdown_failed", error_type=type(shutdown_exc).__name__)
         return TracingRuntime(tracing=NULL_TRACING, instrumentation_settings=None)
 
 

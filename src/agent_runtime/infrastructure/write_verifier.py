@@ -2,10 +2,10 @@
 
 import asyncio
 import json
-import logging
 from collections.abc import Mapping
 from typing import Protocol, cast
 
+import structlog
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ToolReturn
 
@@ -18,7 +18,7 @@ from agent_runtime.domain.ledger import (
 from agent_runtime.domain.runs import RunId
 
 DEFAULT_MCP_READ_TIMEOUT_S = 10.0
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class McpReadCaller(Protocol):
@@ -114,13 +114,11 @@ class McpWriteVerifier:
             return _classify_found(response)
         except Exception as exc:
             logger.warning(
-                "MCP write verification failed; treating read-after-crash outcome as unknown",
-                extra={
-                    "run_id": run_id,
-                    "tool_name": tool_name,
-                    "verifier": verifier,
-                    "error_type": type(exc).__name__,
-                },
+                "mcp_write_verification_failed",
+                run_id=str(run_id),
+                tool_name=tool_name,
+                verifier=verifier,
+                error_type=type(exc).__name__,
             )
             return _unknown()
 
