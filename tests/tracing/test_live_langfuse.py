@@ -129,6 +129,24 @@ def _has_positive_usage(observation: dict[str, object]) -> bool:
     return False
 
 
+def _is_tool_observation(observation: dict[str, object], tool_name: str | None = None) -> bool:
+    """Match raw OTel and Langfuse v4 display names/types for a Tool call observation."""
+    name = str(observation.get("name", ""))
+    if observation.get("type") == "TOOL":
+        if tool_name is None:
+            return True
+        return name == tool_name or name.startswith(f"execute_tool {tool_name}")
+    if not name.startswith("execute_tool"):
+        return False
+    return tool_name is None or name.startswith(f"execute_tool {tool_name}")
+
+
+def _is_agent_observation(observation: dict[str, object]) -> bool:
+    """Match raw OTel and Langfuse v4 display names/types for an agent run observation."""
+    name = str(observation.get("name", ""))
+    return observation.get("type") == "AGENT" or name.startswith("invoke_agent")
+
+
 type TraceReady = Callable[[list[dict[str, object]], str], bool]
 
 
@@ -140,7 +158,11 @@ def _wait_for_observations(
     while time.monotonic() < deadline:
         response = client.get(
             "/api/public/v2/observations",
-            params={"traceId": trace_id, "fields": "core,basic,metadata", "limit": 100},
+            params={
+                "traceId": trace_id,
+                "fields": "core,basic,metadata,usage,io",
+                "limit": 100,
+            },
         )
         if response.status_code == 200:
             last = response.json()
@@ -152,13 +174,24 @@ def _wait_for_observations(
     raise AssertionError(f"Langfuse trace {trace_id} did not appear in time; last: {last}")
 
 
+def _has_chat_observation(observations: list[dict[str, object]]) -> bool:
+    return any(
+        observation.get("type") == "GENERATION"
+        or str(observation.get("name", "")).startswith("chat")
+        for observation in observations
+    )
+
+
+def _content_captured_matches(payload: str, marker: str, capture_content: bool) -> bool:
+    return marker in payload if capture_content else marker not in payload
+
+
 def _read_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> TraceReady:
     def ready(observations: list[dict[str, object]], payload: str) -> bool:
-        names = [str(observation.get("name", "")) for observation in observations]
         has_spans = (
-            any(name == "run" or name.startswith("invoke_agent") for name in names)
-            and any(name.startswith("chat") for name in names)
-            and any(name.startswith("execute_tool") for name in names)
+            any(_is_agent_observation(observation) for observation in observations)
+            and _has_chat_observation(observations)
+            and any(_is_tool_observation(observation) for observation in observations)
         )
         has_metadata = (
             "run.id" in payload
@@ -167,8 +200,12 @@ def _read_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> T
             and "tool.risk_tier" in payload
         )
         has_usage = any(_has_positive_usage(observation) for observation in observations)
-        content_ok = capture_content or marker not in payload
-        return has_spans and has_metadata and has_usage and content_ok
+        return (
+            has_spans
+            and has_metadata
+            and has_usage
+            and _content_captured_matches(payload, marker, capture_content)
+        )
 
     return ready
 
@@ -177,9 +214,11 @@ def _hitl_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> T
     def ready(observations: list[dict[str, object]], payload: str) -> bool:
         names = [str(observation.get("name", "")) for observation in observations]
         has_spans = (
-            any(name == "run" or name.startswith("invoke_agent") for name in names)
-            and any(name.startswith("chat") for name in names)
-            and any(name.startswith("execute_tool create_entities") for name in names)
+            any(_is_agent_observation(observation) for observation in observations)
+            and _has_chat_observation(observations)
+            and any(
+                _is_tool_observation(observation, "create_entities") for observation in observations
+            )
             and names.count("hitl.request") >= 2
             and names.count("hitl.wait") >= 2
         )
@@ -194,8 +233,12 @@ def _hitl_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> T
             and "ledger.replayed" in payload
         )
         has_usage = any(_has_positive_usage(observation) for observation in observations)
-        content_ok = capture_content or marker not in payload
-        return has_spans and has_metadata and has_usage and content_ok
+        return (
+            has_spans
+            and has_metadata
+            and has_usage
+            and _content_captured_matches(payload, marker, capture_content)
+        )
 
     return ready
 
@@ -286,17 +329,16 @@ def test_live_langfuse_receives_run_trace_with_metadata_and_usage(
         )
 
     names = [str(observation.get("name", "")) for observation in observations]
-    assert any(name == "run" or name.startswith("invoke_agent") for name in names), names
-    assert any(name.startswith("chat") for name in names), names
-    assert any(name.startswith("execute_tool") for name in names), names
+    assert any(_is_agent_observation(observation) for observation in observations), names
+    assert _has_chat_observation(observations), names
+    assert any(_is_tool_observation(observation) for observation in observations), names
     assert "run.id" in payload
     assert run_id in payload
     assert "task.id" in payload
     assert "tool.name" in payload
     assert "tool.risk_tier" in payload
     assert any(_has_positive_usage(observation) for observation in observations)
-    if not capture_content:
-        assert marker not in payload
+    assert _content_captured_matches(payload, marker, capture_content)
 
 
 def test_live_langfuse_receives_hitl_and_ledger_trace(live_settings: Settings) -> None:
@@ -338,9 +380,11 @@ def test_live_langfuse_receives_hitl_and_ledger_trace(live_settings: Settings) -
         )
 
     names = [str(observation.get("name", "")) for observation in observations]
-    assert any(name == "run" or name.startswith("invoke_agent") for name in names), names
-    assert any(name.startswith("chat") for name in names), names
-    assert any(name.startswith("execute_tool create_entities") for name in names), names
+    assert any(_is_agent_observation(observation) for observation in observations), names
+    assert _has_chat_observation(observations), names
+    assert any(
+        _is_tool_observation(observation, "create_entities") for observation in observations
+    ), names
     assert names.count("hitl.request") >= 2, names
     assert names.count("hitl.wait") >= 2, names
     assert "run.id" in payload
@@ -356,5 +400,4 @@ def test_live_langfuse_receives_hitl_and_ledger_trace(live_settings: Settings) -
     assert "tool.risk_tier" in payload
     assert "non_idempotent_write" in payload
     assert "ledger.replayed" in payload
-    if not capture_content:
-        assert marker not in payload
+    assert _content_captured_matches(payload, marker, capture_content)

@@ -118,15 +118,17 @@ def _settings_missing(field: str) -> Settings:
     return _settings(langfuse_secret_key=SecretStr("   "))
 
 
+def _disabled_settings() -> Settings:
+    return _settings(
+        langfuse_tracing_enabled=False,
+        langfuse_host="",
+        langfuse_public_key=SecretStr(""),
+        langfuse_secret_key=SecretStr(""),
+    )
+
+
 def test_tracing_disabled_by_default_creates_no_provider_or_instrumentation() -> None:
-    settings = Settings(
-        postgres_user="agent_runtime",
-        postgres_password=SecretStr("test-password"),
-        postgres_app_user="agent_runtime_app",
-        postgres_app_password=SecretStr("test-app-password"),
-        postgres_db="agent_runtime",
-        nacos_password=SecretStr("test-nacos-password"),
-    )  # pyright: ignore[reportCallIssue]
+    settings = _disabled_settings()
 
     runtime = build_tracing(settings)
 
@@ -630,14 +632,7 @@ async def test_capture_content_true_exports_message_content_markers() -> None:
 async def test_disabled_tracing_exports_no_spans_for_run() -> None:
     provider, exporter = _in_memory_provider()
     disabled_runtime = build_tracing(
-        Settings(
-            postgres_user="agent_runtime",
-            postgres_password=SecretStr("test-password"),
-            postgres_app_user="agent_runtime_app",
-            postgres_app_password=SecretStr("test-app-password"),
-            postgres_db="agent_runtime",
-            nacos_password=SecretStr("test-nacos-password"),
-        ),  # pyright: ignore[reportCallIssue]
+        _disabled_settings(),
         tracer_provider=provider,
         meter_provider=MeterProvider(),
     )
