@@ -43,7 +43,7 @@ from agent_runtime.domain.hitl import (
     InputAnswer,
     VerificationResolution,
 )
-from agent_runtime.domain.runs import InvalidTaskError, RunId
+from agent_runtime.domain.runs import InvalidBudgetError, InvalidTaskError, RunId
 
 type Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -108,13 +108,17 @@ def build_app(
         payload: SubmitRunRequest, response: Response
     ) -> SubmitRunResponse | JSONResponse:
         """Submit a Task; 202 creates a queued Run, 200 replays the existing Run."""
+        budget = payload.budget
         try:
             result = await run_service.submit(
                 task=payload.task,
                 idempotency_key=payload.idempotency_key,
                 agent_id=payload.agent_id,
+                max_steps=budget.max_steps if budget is not None else None,
+                max_tokens=budget.max_tokens if budget is not None else None,
+                max_wall_clock_s=budget.max_wall_clock_s if budget is not None else None,
             )
-        except (InvalidTaskError, InvalidAgentIdError) as exc:
+        except (InvalidBudgetError, InvalidTaskError, InvalidAgentIdError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (ConfigurationUnavailableError, AgentConfigurationError) as exc:
             body = ApiErrorResponse(error=ApiErrorDetail(code=exc.code, message=exc.message))

@@ -1,5 +1,6 @@
 """Postgres RunRepository adapter using SQLAlchemy Core over the Alembic-managed schema."""
 
+import math
 from collections.abc import Mapping
 from datetime import datetime
 from typing import cast
@@ -61,19 +62,30 @@ def _optional_datetime(value: object, field: str) -> datetime | None:
     return _require_datetime(value, field)
 
 
+def _valid_positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _valid_wall_clock(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
 def _parse_budget(value: object) -> RunBudget:
     if not isinstance(value, Mapping):
         return RunBudget()
     budget = cast(Mapping[str, object], value)
-    max_steps_raw = budget.get("max_steps")
-    max_tokens_raw = budget.get("max_tokens")
-    wall_clock_raw = budget.get("max_wall_clock_s")
+    max_steps = _valid_positive_int(budget.get("max_steps"))
     return RunBudget(
-        max_steps=max_steps_raw if isinstance(max_steps_raw, int) else _DEFAULT_MAX_STEPS,
-        max_tokens=max_tokens_raw if isinstance(max_tokens_raw, int) else None,
-        max_wall_clock_s=float(wall_clock_raw)
-        if isinstance(wall_clock_raw, (int, float))
-        else None,
+        max_steps=max_steps if max_steps is not None else _DEFAULT_MAX_STEPS,
+        max_tokens=_valid_positive_int(budget.get("max_tokens")),
+        max_wall_clock_s=_valid_wall_clock(budget.get("max_wall_clock_s")),
     )
 
 
@@ -388,6 +400,22 @@ class PostgresRunRepository:
             rows = (await connection.execute(stmt)).mappings().all()
         return [_row_to_run(row) for row in rows]
 
+    async def update_usage(self, run_id: RunId, *, usage: RunUsage, updated_at: datetime) -> None:
+        """Persist incremental usage of a running Run for live observability."""
+        stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status == RunStatus.RUNNING.value,
+            )
+            .values(usage=_serialize_usage(usage), updated_at=updated_at)
+            .returning(runs_table.c.id)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).one_or_none()
+        if row is None:
+            raise RunStateConflictError(f"Run {run_id} is not running")
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -550,6 +578,27 @@ class PostgresRunRepository:
             finished_at=finished_at,
         )
 
+    async def budget_exceeded(
+        self,
+        run_id: RunId,
+        *,
+        output: dict[str, JsonValue] | None,
+        error: RunError,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+    ) -> None:
+        """Persist a budget-exceeded Run with partial output, error, history and usage."""
+        await self._finish(
+            run_id,
+            status=RunStatus.BUDGET_EXCEEDED,
+            output=_serialize_output(output) if output is not None else None,
+            error=_serialize_error(error),
+            message_history=message_history,
+            usage=usage,
+            finished_at=finished_at,
+        )
+
     async def requeue(self, run_id: RunId, *, updated_at: datetime) -> None:
         """Return a running Run to queued state (graceful worker shutdown)."""
         stmt = (
@@ -571,7 +620,7 @@ class PostgresRunRepository:
         run_id: RunId,
         *,
         status: RunStatus,
-        output: JsonValue,
+        output: JsonValue | None,
         error: dict[str, JsonValue] | None,
         message_history: JsonValue,
         usage: RunUsage,

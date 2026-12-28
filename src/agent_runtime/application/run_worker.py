@@ -5,12 +5,14 @@ import logging
 from dataclasses import replace
 from datetime import datetime
 
+from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     AgentExecutionError,
     ConfigurationUnavailableError,
 )
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
+    AgentBudgetExceededOutcome,
     AgentPausedOutcome,
     AgentResume,
     AgentRunner,
@@ -20,10 +22,34 @@ from agent_runtime.application.ports import (
     RunRepository,
 )
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
-from agent_runtime.domain.runs import JsonValue, Run, RunError, RunUsage
+from agent_runtime.domain.runs import JsonValue, Run, RunError, RunId, RunUsage
 from agent_runtime.domain.tools import ToolSelection
 
 logger = logging.getLogger(__name__)
+
+
+class _RunUsageProgress:
+    """RunUsageObserver that persists incremental usage of the currently running Run."""
+
+    def __init__(
+        self,
+        repository: RunRepository,
+        *,
+        run_id: RunId,
+        started_at: datetime,
+        clock: Clock,
+    ) -> None:
+        self._repository = repository
+        self._run_id = run_id
+        self._started_at = started_at
+        self._clock = clock
+
+    async def record(self, usage: RunUsage) -> None:
+        await self._repository.update_usage(
+            self._run_id,
+            usage=replace(usage, started_at=self._started_at),
+            updated_at=self._clock.now(),
+        )
 
 
 def _execution_error_details(
@@ -47,6 +73,7 @@ class RunWorker:
         agent_id: AgentId,
         hitl: HitlService,
         poll_interval_s: float = 0.25,
+        audit: AuditService | None = None,
     ) -> None:
         self._repository = repository
         self._runner = runner
@@ -55,6 +82,7 @@ class RunWorker:
         self._agent_id = agent_id
         self._poll_interval_s = poll_interval_s
         self._hitl = hitl
+        self._audit = audit
         self._recovered = False
 
     async def recover_interrupted_runs(self) -> None:
@@ -92,7 +120,12 @@ class RunWorker:
                 )
             if not await self._config_source.check_available():
                 raise ConfigurationUnavailableError()
-            task = self._task_for(run, snapshot)
+            task = self._task_for(
+                run,
+                snapshot,
+                usage_started_at=usage_started_at,
+                current_time=started_at,
+            )
             if resumed:
                 decisions = await self._hitl.resolved_approval_decisions(run.id)
                 call_decisions = await self._hitl.resolved_call_decisions(run.id)
@@ -132,6 +165,27 @@ class RunWorker:
             )
             return True
 
+        if isinstance(outcome, AgentBudgetExceededOutcome):
+            stored_usage = replace(outcome.usage, started_at=usage_started_at)
+            await self._repository.budget_exceeded(
+                run.id,
+                output=outcome.output,
+                error=outcome.error,
+                message_history=outcome.message_history,
+                usage=stored_usage,
+                finished_at=self._clock.now(),
+            )
+            if self._audit is not None:
+                await self._audit.record_budget_exceeded(
+                    run_id=run.id,
+                    task_id=str(run.idempotency_key),
+                    limit=outcome.limit,
+                    budget=run.budget,
+                    usage=stored_usage,
+                    error_code=outcome.error.code,
+                )
+            return True
+
         if isinstance(outcome, AgentPausedOutcome):
             await self._repository.pause_for_hitl(
                 run.id,
@@ -152,7 +206,17 @@ class RunWorker:
         )
         return True
 
-    def _task_for(self, run: Run, snapshot: ProfileSnapshot) -> AgentTask:
+    def _task_for(
+        self,
+        run: Run,
+        snapshot: ProfileSnapshot,
+        *,
+        usage_started_at: datetime,
+        current_time: datetime,
+    ) -> AgentTask:
+        elapsed_s = 0.0
+        if run.budget.max_wall_clock_s is not None:
+            elapsed_s = max(0.0, (current_time - usage_started_at).total_seconds())
         return AgentTask(
             run_id=run.id,
             idempotency_key=run.idempotency_key,
@@ -167,6 +231,13 @@ class RunWorker:
                 tools=frozenset(snapshot.tools),
             ),
             required_servers=snapshot.required_servers,
+            wall_clock_elapsed_s=elapsed_s,
+            usage_observer=_RunUsageProgress(
+                self._repository,
+                run_id=run.id,
+                started_at=usage_started_at,
+                clock=self._clock,
+            ),
         )
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:

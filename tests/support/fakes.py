@@ -196,6 +196,10 @@ class InMemoryRunRepository:
             key=lambda run: (run.updated_at, run.id),
         )
 
+    async def update_usage(self, run_id: RunId, *, usage: RunUsage, updated_at: datetime) -> None:
+        current = self._require_running(run_id)
+        self.runs_by_id[run_id] = replace(current, usage=usage, updated_at=updated_at)
+
     async def pause_for_hitl(
         self,
         run_id: RunId,
@@ -323,6 +327,29 @@ class InMemoryRunRepository:
             current,
             status=RunStatus.FAILED,
             output=None,
+            error=error,
+            message_history=message_history,
+            usage=usage,
+            updated_at=finished_at,
+            finished_at=finished_at,
+        )
+
+    async def budget_exceeded(
+        self,
+        run_id: RunId,
+        *,
+        output: dict[str, JsonValue] | None,
+        error: RunError,
+        message_history: JsonValue,
+        usage: RunUsage,
+        finished_at: datetime,
+    ) -> None:
+        current = self._require_running(run_id)
+        require_transition(current.status, RunStatus.BUDGET_EXCEEDED)
+        self.runs_by_id[run_id] = replace(
+            current,
+            status=RunStatus.BUDGET_EXCEEDED,
+            output=output,
             error=error,
             message_history=message_history,
             usage=usage,

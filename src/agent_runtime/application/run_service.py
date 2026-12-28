@@ -38,6 +38,8 @@ class RunService:
         config_source: ConfigurationSource,
         agent_config: AgentConfigResolver,
         default_agent_id: AgentId,
+        *,
+        default_budget: RunBudget | None = None,
     ) -> None:
         self._repository = repository
         self._clock = clock
@@ -46,6 +48,12 @@ class RunService:
         self._config_source = config_source
         self._agent_config = agent_config
         self._default_agent_id = default_agent_id
+        self._default_budget = default_budget if default_budget is not None else RunBudget()
+
+    @property
+    def default_budget(self) -> RunBudget:
+        """Return the configured default budget applied to new Runs."""
+        return self._default_budget
 
     async def submit(
         self,
@@ -54,6 +62,10 @@ class RunService:
         idempotency_key: str,
         agent_id: str | None = None,
         parent_run_id: str | None = None,
+        budget: RunBudget | None = None,
+        max_steps: int | None = None,
+        max_tokens: int | None = None,
+        max_wall_clock_s: float | None = None,
     ) -> SubmitResult:
         """Validate a Task, snapshot the agent config and create a queued Run if absent."""
         spec = parse_task(task=task, idempotency_key=idempotency_key)
@@ -68,13 +80,22 @@ class RunService:
         if not await self._config_source.check_available():
             raise ConfigurationUnavailableError()
         snapshot = await self._agent_config.resolve(resolved_agent)
+        resolved_budget = (
+            budget
+            if budget is not None
+            else self._default_budget.with_overrides(
+                max_steps=max_steps,
+                max_tokens=max_tokens,
+                max_wall_clock_s=max_wall_clock_s,
+            )
+        )
         draft = RunDraft(
             id=RunId(self._ids.new_id()),
             agent_id=resolved_agent,
             idempotency_key=spec.idempotency_key,
             input=spec.task,
             profile_snapshot=snapshot,
-            budget=RunBudget(),
+            budget=resolved_budget,
             created_at=self._clock.now(),
             parent_run_id=resolved_parent,
         )

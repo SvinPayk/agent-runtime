@@ -15,7 +15,7 @@ from agent_runtime.domain.hitl import (
     InputAnswer,
     VerificationResolution,
 )
-from agent_runtime.domain.runs import JsonValue, Run, RunStatus, RunUsage
+from agent_runtime.domain.runs import JsonValue, Run, RunBudget, RunStatus, RunUsage
 
 
 class HealthResponse(BaseModel):
@@ -44,6 +44,16 @@ class ApiErrorResponse(BaseModel):
     error: ApiErrorDetail
 
 
+class SubmitRunBudget(BaseModel):
+    """Optional per-Run budget overrides; omitted fields use the configured defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_steps: int | None = Field(default=None, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_wall_clock_s: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+
+
 class SubmitRunRequest(BaseModel):
     """Request body for POST /runs."""
 
@@ -52,6 +62,7 @@ class SubmitRunRequest(BaseModel):
     task: str
     idempotency_key: str
     agent_id: str | None = None
+    budget: SubmitRunBudget | None = None
 
 
 class SubmitRunResponse(BaseModel):
@@ -80,6 +91,23 @@ class RunUsageResponse(BaseModel):
         )
 
 
+class RunBudgetResponse(BaseModel):
+    """Limits stored with a Run."""
+
+    max_steps: int
+    max_tokens: int | None
+    max_wall_clock_s: float | None
+
+    @classmethod
+    def from_budget(cls, budget: RunBudget) -> "RunBudgetResponse":
+        """Map domain budget to the API schema."""
+        return cls(
+            max_steps=budget.max_steps,
+            max_tokens=budget.max_tokens,
+            max_wall_clock_s=budget.max_wall_clock_s,
+        )
+
+
 class RunErrorResponse(BaseModel):
     """Confirmed Run failure exposed through the API."""
 
@@ -96,6 +124,7 @@ class RunResponse(BaseModel):
     status: RunStatus
     output: dict[str, JsonValue] | None
     usage: RunUsageResponse
+    budget: RunBudgetResponse
     error: RunErrorResponse | None
     created_at: datetime
     updated_at: datetime
@@ -111,6 +140,7 @@ class RunResponse(BaseModel):
             status=run.status,
             output=run.output,
             usage=RunUsageResponse.from_usage(run.usage),
+            budget=RunBudgetResponse.from_budget(run.budget),
             error=(
                 RunErrorResponse(code=run.error.code, message=run.error.message)
                 if run.error is not None
