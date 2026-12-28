@@ -26,8 +26,13 @@ class Tracing(Protocol):
         *,
         attributes: TraceAttributes | None = None,
         trace_key: str | None = None,
+        root: bool = False,
     ) -> AbstractContextManager[Span]:
-        """Open a context-managed span around the wrapped operation."""
+        """Open a context-managed span around the wrapped operation.
+
+        ``trace_key`` groups spans into one deterministic trace. ``root=True`` marks the
+        span as the real trace root so Langfuse can render the whole trace tree under it.
+        """
         ...
 
     def record_span(
@@ -66,9 +71,10 @@ class NullTracing:
         *,
         attributes: TraceAttributes | None = None,
         trace_key: str | None = None,
+        root: bool = False,
     ) -> AbstractContextManager[Span]:
         """Open a no-op span context around the wrapped operation."""
-        del name, attributes, trace_key
+        del name, attributes, trace_key, root
         return nullcontext(_NOOP_SPAN)
 
     def record_span(

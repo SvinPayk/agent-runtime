@@ -5,6 +5,7 @@ import hashlib
 import logging
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -14,6 +15,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import (
     NonRecordingSpan,
     Span,
@@ -38,6 +40,24 @@ logger = logging.getLogger(__name__)
 
 _SERVICE_NAME = "agent-runtime"
 _TRACER_NAME = "agent-runtime"
+
+_forced_trace_id: ContextVar[int | None] = ContextVar("agent_runtime_forced_trace_id", default=None)
+_forced_span_id: ContextVar[int | None] = ContextVar("agent_runtime_forced_span_id", default=None)
+_RANDOM_IDS = RandomIdGenerator()
+
+
+class RunTraceIdGenerator(IdGenerator):
+    """Use a Run's deterministic ids for its root span and random ids for child spans."""
+
+    def generate_trace_id(self) -> int:
+        """Return the forced trace id for a Run root span, or a random id otherwise."""
+        forced = _forced_trace_id.get()
+        return forced if forced is not None else _RANDOM_IDS.generate_trace_id()
+
+    def generate_span_id(self) -> int:
+        """Return the forced span id for a Run root span, or a random id otherwise."""
+        forced = _forced_span_id.get()
+        return forced if forced is not None else _RANDOM_IDS.generate_span_id()
 
 
 def langfuse_otlp_endpoint(host: str) -> str:
@@ -76,11 +96,11 @@ def trace_id_for_run(run_id: RunId) -> str:
 
 
 def derive_trace_context(trace_key: str) -> Context:
-    """Build an OTel context carrying a deterministic trace id for a Run key."""
-    trace_id, span_id = _trace_ids(trace_key)
+    """Build an OTel context parented to the deterministic root span of a Run trace."""
+    trace_id, root_span_id = _trace_ids(trace_key)
     parent = SpanContext(
         trace_id=trace_id,
-        span_id=span_id,
+        span_id=root_span_id,
         is_remote=True,
         trace_flags=TraceFlags(TraceFlags.SAMPLED),
     )
@@ -123,7 +143,10 @@ class OpenTelemetryTracing:
     """Tracing adapter emitting OTel spans from an injected TracerProvider."""
 
     def __init__(self, *, tracer_provider: TracerProvider) -> None:
+        if not isinstance(tracer_provider.id_generator, RunTraceIdGenerator):
+            tracer_provider.id_generator = RunTraceIdGenerator()
         self._tracer = tracer_provider.get_tracer(_TRACER_NAME, __version__)
+        self._root_traces: set[str] = set()
 
     def span(
         self,
@@ -131,9 +154,10 @@ class OpenTelemetryTracing:
         *,
         attributes: TraceAttributes | None = None,
         trace_key: str | None = None,
+        root: bool = False,
     ) -> AbstractContextManager[TraceSpan]:
         """Open a recording span around the wrapped operation without raising into it."""
-        return self._span_context(name, attributes=attributes, trace_key=trace_key)
+        return self._span_context(name, attributes=attributes, trace_key=trace_key, root=root)
 
     @contextmanager
     def _span_context(
@@ -142,21 +166,37 @@ class OpenTelemetryTracing:
         *,
         attributes: TraceAttributes | None,
         trace_key: str | None,
+        root: bool,
     ) -> Generator[TraceSpan]:
+        use_root = root and trace_key is not None and trace_key not in self._root_traces
+        tokens: tuple[Token[int | None], Token[int | None]] | None = None
         try:
-            context = derive_trace_context(trace_key) if trace_key is not None else None
-            manager = self._tracer.start_as_current_span(
-                name,
-                attributes=dict(attributes) if attributes is not None else None,
-                context=context,
-                record_exception=False,
-                set_status_on_exception=False,
-            )
-            span = manager.__enter__()
+            if use_root:
+                assert trace_key is not None
+                trace_id, root_span_id = _trace_ids(trace_key)
+                tokens = (_forced_trace_id.set(trace_id), _forced_span_id.set(root_span_id))
+                context: Context | None = Context()
+            else:
+                context = derive_trace_context(trace_key) if trace_key is not None else None
+            try:
+                manager = self._tracer.start_as_current_span(
+                    name,
+                    attributes=dict(attributes) if attributes is not None else None,
+                    context=context,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                )
+                span = manager.__enter__()
+            finally:
+                if tokens is not None:
+                    _forced_trace_id.reset(tokens[0])
+                    _forced_span_id.reset(tokens[1])
         except Exception:
             logger.warning("tracing_span_start_failed", extra={"span_name": name})
             yield _NOOP_HANDLE
             return
+        if use_root and trace_key is not None:
+            self._root_traces.add(trace_key)
         try:
             yield _SpanHandle(span, name=name)
         except BaseException as exc:
@@ -272,7 +312,8 @@ def build_tracing(
             provider = TracerProvider(
                 resource=Resource.create(
                     {"service.name": _SERVICE_NAME, "service.version": __version__}
-                )
+                ),
+                id_generator=RunTraceIdGenerator(),
             )
             created_provider = True
             if span_exporter is not None:

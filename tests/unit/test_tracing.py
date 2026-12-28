@@ -234,7 +234,9 @@ async def test_opentelemetry_tracing_records_spans_with_attributes_and_trace_key
     provider, exporter = _in_memory_provider()
     tracing = OpenTelemetryTracing(tracer_provider=provider)
 
-    with tracing.span("root", attributes={"run.id": "run-1", "attempt": 2}, trace_key="run-1"):
+    with tracing.span(
+        "root", attributes={"run.id": "run-1", "attempt": 2}, trace_key="run-1", root=True
+    ):
         tracing.annotate_current_span({"tool.name": "read_tool"})
         with tracing.span("child", attributes={"ledger.replayed": False}):
             pass
@@ -242,6 +244,7 @@ async def test_opentelemetry_tracing_records_spans_with_attributes_and_trace_key
     spans = {span.name: span for span in exporter.get_finished_spans()}
     root = spans["root"]
     child = spans["child"]
+    assert root.parent is None
     assert root.attributes is not None
     assert root.attributes["run.id"] == "run-1"
     assert root.attributes["attempt"] == 2
@@ -686,9 +689,18 @@ async def test_approval_flow_trace_has_hitl_request_wait_spans_and_ledger_replay
     root_spans = [span for span in spans if span.name == "run"]
     assert len(root_spans) == 3
     assert [span.attributes["run.resumed"] for span in root_spans] == [False, True, True]  # pyright: ignore[reportOptionalSubscript]
+    run_root = root_spans[0]
+    assert run_root.parent is None
+    root_span_id = _span_context(run_root).span_id
+    for resumed_run in root_spans[1:]:
+        assert resumed_run.parent is not None
+        assert resumed_run.parent.span_id == root_span_id
 
     request_spans = {span.name: span for span in spans if span.name == "hitl.request"}
     assert [span.name for span in spans].count("hitl.request") == 2
+    for hitl_span in (span for span in spans if span.name.startswith("hitl.")):
+        assert hitl_span.parent is not None
+        assert hitl_span.parent.span_id == root_span_id
     approval_request_spans = [
         span
         for span in spans

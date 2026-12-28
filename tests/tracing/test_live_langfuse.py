@@ -186,12 +186,34 @@ def _content_captured_matches(payload: str, marker: str, capture_content: bool) 
     return marker in payload if capture_content else marker not in payload
 
 
+def _run_root_observation(observations: list[dict[str, object]]) -> dict[str, object] | None:
+    for observation in observations:
+        if observation.get("name") == "run" and observation.get("isRootObservation") is True:
+            return observation
+    return None
+
+
+def _hitl_observations_are_nested(observations: list[dict[str, object]]) -> bool:
+    root = _run_root_observation(observations)
+    if root is None:
+        return False
+    hitls = [
+        observation
+        for observation in observations
+        if str(observation.get("name", "")).startswith("hitl.")
+    ]
+    return bool(hitls) and all(
+        observation.get("parentObservationId") == root.get("id") for observation in hitls
+    )
+
+
 def _read_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> TraceReady:
     def ready(observations: list[dict[str, object]], payload: str) -> bool:
         has_spans = (
             any(_is_agent_observation(observation) for observation in observations)
             and _has_chat_observation(observations)
             and any(_is_tool_observation(observation) for observation in observations)
+            and _run_root_observation(observations) is not None
         )
         has_metadata = (
             "run.id" in payload
@@ -221,6 +243,7 @@ def _hitl_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> T
             )
             and names.count("hitl.request") >= 2
             and names.count("hitl.wait") >= 2
+            and _run_root_observation(observations) is not None
         )
         has_metadata = (
             "run.id" in payload
@@ -237,6 +260,7 @@ def _hitl_trace_ready(*, trace_id: str, marker: str, capture_content: bool) -> T
             has_spans
             and has_metadata
             and has_usage
+            and _hitl_observations_are_nested(observations)
             and _content_captured_matches(payload, marker, capture_content)
         )
 
@@ -332,6 +356,7 @@ def test_live_langfuse_receives_run_trace_with_metadata_and_usage(
     assert any(_is_agent_observation(observation) for observation in observations), names
     assert _has_chat_observation(observations), names
     assert any(_is_tool_observation(observation) for observation in observations), names
+    assert _run_root_observation(observations) is not None, observations
     assert "run.id" in payload
     assert run_id in payload
     assert "task.id" in payload
@@ -387,6 +412,7 @@ def test_live_langfuse_receives_hitl_and_ledger_trace(live_settings: Settings) -
     ), names
     assert names.count("hitl.request") >= 2, names
     assert names.count("hitl.wait") >= 2, names
+    assert _hitl_observations_are_nested(observations), observations
     assert "run.id" in payload
     assert run_id in payload
     assert "task.id" in payload

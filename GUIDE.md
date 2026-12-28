@@ -732,10 +732,10 @@ docker compose --profile s5 up -d --build --wait
 
 Что видно в Langfuse Cloud (все сегменты Run имеют один trace id, вычисленный из `run_id`, поэтому пауза/resume/рестарт и HITL-ожидания не распадаются на разные трейсы):
 
-- `run` — корневой спан сегмента Run (`run.id`, `task.id`, `run.agent.id`, `run.resumed`); при resume создаётся новый `run` с `run.resumed=true` в том же трейсе;
+- `run` — настоящий корневой спан трейса первого сегмента Run (`run.id`, `task.id`, `run.agent.id`, `run.resumed=false`, `isRootObservation=true`); при resume создаётся дочерний `run` с `run.resumed=true` в том же трейсе;
 - `invoke_agent agent-<id>` → `chat <model>` (usage `gen_ai.usage.input_tokens`/`output_tokens`, определения Tool) → `execute_tool <tool>` (`tool.name`, `tool.risk_tier`, `run.id`, `task.id`, `ledger.replayed`: `false` при выполнении записи и `true` при replay из Ledger);
-- `hitl.request` — при создании pending-запроса (`approval`/`input`/`verification`, `hitl.kind`, `hitl.request_id`, `tool.name`, `run.id`, `task.id`); идемпотентный повтор запроса спан не дублирует;
-- `hitl.wait` — при решении, истечении TTL или восстановлении уже истёкшего запроса с осиротевшим Run (без дублей между путями) с реальными временными метками ожидания (`start_time=created_at`, `end_time=resolved_at|now`), `hitl.outcome` (`approved`/`rejected`/`answered`/`confirmed`/`expired`), `hitl.waited_s`, `hitl.kind`, `tool.name`, `run.id`, `task.id`.
+- `hitl.request` — дочерний спан корневого `run` при создании pending-запроса (`approval`/`input`/`verification`, `hitl.kind`, `hitl.request_id`, `tool.name`, `run.id`, `task.id`); идемпотентный повтор запроса спан не дублирует;
+- `hitl.wait` — дочерний спан корневого `run` при решении, истечении TTL или восстановлении уже истёкшего запроса с осиротевшим Run (без дублей между путями) с реальными временными метками ожидания (`start_time=created_at`, `end_time=resolved_at|now`), `hitl.outcome` (`approved`/`rejected`/`answered`/`confirmed`/`expired`), `hitl.waited_s`, `hitl.kind`, `tool.name`, `run.id`, `task.id`.
 
 Содержимое сообщений, аргументов Tool, результатов и финального ответа по умолчанию не экспортируется (`LANGFUSE_CAPTURE_CONTENT=false`): Pydantic AI получает `include_content=false`/`include_binary_content=false`/`include_message_history=false`, а HITL-спаны содержат только ID/виды/имена/времена. `LANGFUSE_CAPTURE_CONTENT=true` явно разрешает отправку содержимого, включая binary content (`include_binary_content=true`; структурные `gen_ai.input.messages`/`output.messages` без текста при `false` остаются — это метаданные). Не кладите секреты в текст задач, если включаете захват содержимого.
 

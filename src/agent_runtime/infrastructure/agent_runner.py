@@ -504,7 +504,12 @@ class PydanticAIAgentRunner:
             "run.agent.id": str(task.agent_id),
             "run.resumed": resuming,
         }
-        with self._tracing.span("run", attributes=attributes, trace_key=str(task.run_id)):
+        with self._tracing.span(
+            "run",
+            attributes=attributes,
+            trace_key=str(task.run_id),
+            root=not resuming,
+        ):
             return await self._execute_inner(
                 task,
                 conversation=conversation,
