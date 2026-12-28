@@ -22,6 +22,7 @@ from agent_runtime.domain.runs import JsonValue, RunId
 from agent_runtime.domain.tools import (
     PolicyDecision,
     PolicyEngine,
+    PolicyEvaluation,
     RiskTier,
     ToolRegistry,
     ToolSpec,
@@ -100,6 +101,40 @@ async def test_allow_decision_authorizes_call_and_records_tool_called_audit() ->
     assert event.payload == {"decision": "allow", "risk_tier": "read_only"}
     # Tool arguments (which may contain note content) never enter the audit payload.
     assert "/data/books.md" not in json.dumps(event.payload)
+
+
+class _CountingPolicyEngine(PolicyEngine):
+    def __init__(self, registry: ToolRegistry) -> None:
+        super().__init__(registry)
+        self.evaluate_calls = 0
+
+    def evaluate(self, tool_name: str) -> PolicyEvaluation:
+        self.evaluate_calls += 1
+        return super().evaluate(tool_name)
+
+
+async def test_authorize_call_evaluates_policy_once_despite_span_annotation() -> None:
+    h = GateHarness()
+    policy = _CountingPolicyEngine(
+        ToolRegistry(
+            [
+                ToolSpec(
+                    name="read_notes",
+                    server_id="filesystem",
+                    risk_tier=RiskTier.READ_ONLY,
+                    policy=PolicyDecision.ALLOW,
+                )
+            ]
+        )
+    )
+    gate = ToolGate(policy=policy, audit=h.audit, hitl=h.hitl)
+
+    refusal = await gate.authorize_call(
+        run_id=RUN_ID, task_id=TASK_ID, tool_name="read_notes", args={"path": "/data/books.md"}
+    )
+
+    assert refusal is None
+    assert policy.evaluate_calls == 1
 
 
 @pytest.mark.parametrize(

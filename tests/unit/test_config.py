@@ -110,6 +110,7 @@ def test_settings_reads_database_and_llm_from_environment(
     )
     assert settings.langfuse_tracing_enabled is False
     assert settings.langfuse_capture_content is False
+    assert settings.langfuse_tracing_active is False
     assert settings.nacos_url == "http://nacos:8848"
     assert settings.nacos_namespace == "public"
     assert settings.nacos_group == "DEFAULT_GROUP"
@@ -120,12 +121,75 @@ def test_settings_reads_database_and_llm_from_environment(
 def test_settings_repr_hides_secrets(monkeypatch: pytest.MonkeyPatch, clean_env: None) -> None:
     for name, value in _REQUIRED_ENV.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test-public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test-secret")
 
     settings = load_settings(env_file=None)
 
     assert "test-password" not in repr(settings)
     assert "test-app-password" not in repr(settings)
     assert "test-nacos-password" not in repr(settings)
+    assert "pk-lf-test-public" not in repr(settings)
+    assert "sk-lf-test-secret" not in repr(settings)
+
+
+def test_settings_langfuse_tracing_active_requires_flag_host_and_keys(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    assert load_settings(env_file=None).langfuse_tracing_active is True
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "   ")
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "false")
+    assert load_settings(env_file=None).langfuse_tracing_active is False
+
+
+def test_settings_normalizes_langfuse_host_and_marks_invalid_host(
+    monkeypatch: pytest.MonkeyPatch, clean_env: None
+) -> None:
+    for name, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LANGFUSE_HOST", "  https://cloud.langfuse.com/  ")
+
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == "https://cloud.langfuse.com"
+    assert settings.langfuse_host_valid is True
+
+    monkeypatch.setenv("LANGFUSE_HOST", "   ")
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == ""
+    assert settings.langfuse_host_valid is True
+
+    # Malformed host never breaks startup, especially while tracing is disabled.
+    monkeypatch.setenv("LANGFUSE_HOST", "cloud.langfuse.com")
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host == "cloud.langfuse.com"
+    assert settings.langfuse_host_valid is False
+    assert settings.langfuse_tracing_active is False
+
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    settings = load_settings(env_file=None)
+    assert settings.langfuse_host_valid is False
+    assert settings.langfuse_tracing_active is False
 
 
 def test_settings_requires_postgres_credentials(clean_env: None) -> None:

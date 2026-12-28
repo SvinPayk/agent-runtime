@@ -158,8 +158,28 @@ def build_policy_refusal_toolset(gate: ToolGate) -> FunctionToolset[AgentRunDeps
     return FunctionToolset[AgentRunDeps](tools=[policy_refusal], id="runtime-policy")
 
 
-def build_policy_hooks() -> Hooks[AgentRunDeps]:
-    """Hide the refusal helper from the model and rewrite disallowed calls into refusals."""
+def build_policy_hooks(gate: ToolGate) -> Hooks[AgentRunDeps]:
+    """Annotate Tool spans with Policy risk tier and hide/rewrite disallowed Tool calls.
+
+    ``before_tool_execute`` attaches ``run.id``/``task.id``/``tool.name``/``tool.risk_tier`` to
+    the active Pydantic AI Tool span (including deferred Approval calls), while the model-request
+    hooks hide the refusal helper tool and rewrite disallowed calls into refusals.
+    """
+
+    def before_tool_execute(
+        ctx: RunContext[AgentRunDeps],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, object],
+    ) -> dict[str, object]:
+        del tool_def
+        gate.annotate_tool_call(
+            run_id=ctx.deps.run_id,
+            task_id=ctx.deps.task_id,
+            tool_name=call.tool_name,
+        )
+        return args
 
     def before_model_request(
         _ctx: RunContext[AgentRunDeps], request_context: ModelRequestContext
@@ -202,4 +222,5 @@ def build_policy_hooks() -> Hooks[AgentRunDeps]:
     return Hooks[AgentRunDeps](
         before_model_request=before_model_request,
         after_model_request=after_model_request,
+        before_tool_execute=before_tool_execute,
     )

@@ -11,6 +11,8 @@ dependencies = [
     "fastapi>=0.168.5",
     "httpx>=0.29.0",
     "jsonschema>=4.26.0",
+    "opentelemetry-exporter-otlp-proto-http==1.46.2",
+    "opentelemetry-sdk==1.46.2",
     "pydantic-ai-slim[mcp,openai]==2.84.0",
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0,<7",

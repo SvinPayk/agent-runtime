@@ -26,6 +26,10 @@ _Avoid_: квота, таймаут контейнера, лимит тольк�
 Накопленный расход Run в `runs.usage` — `{steps, input_tokens, output_tokens, started_at}`: `steps` считает ответы модели, токены — по usage провайдера. Обновляется по ходу Run (incremental persist после каждого ответа модели) и виден в `GET /runs/{id}`; итоговые значения сохраняются при `completed`, `failed`, `waiting_hitl` и `budget_exceeded`.
 _Avoid_: метрики, стоимость вместо usage
 
+**Trace (трейс Run)**:
+Набор OTel-спанов одного Run, экспортируемый по OTLP/HTTP в Langfuse Cloud при `LANGFUSE_TRACING_ENABLED=true` и заданных `LANGFUSE_HOST`/`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`: корневой спан `run`, спаны Pydantic AI `invoke_agent`/`chat`/`execute_tool`, а также `hitl.request` и `hitl.wait` с явными временными метками ожидания/решения/истечения; все сегменты Run (пауза/resume/рестарт) и HITL-ожидания разделяют детерминированный trace id, вычисленный из `run_id`. Обязательные атрибуты — `run.id`, `task.id`, `hitl.kind`, `tool.name`, `tool.risk_tier`, `ledger.replayed`; usage и метаданные инструментов передаются всегда, а содержимое сообщений/аргументов/результатов — только при `LANGFUSE_CAPTURE_CONTENT=true` (по умолчанию `false`). При выключенном флаге или неполных ключах трейсинг деградирует в no-op, а ошибки экспорта не влияют на Run и его статус. См. ADR 0002 и ADR 0016.
+_Avoid_: аудит-событие, лог, замена Audit event
+
 **(A2A Task)**:
 Протокольная задача A2A 1.0, связанная с Run 1:1 (`taskId` = `run_id`): её состояние мапится на жизненный цикл Run (`SUBMITTED`→`queued`, `WORKING`→`running`, `INPUT_REQUIRED`→`waiting_hitl`, `COMPLETED`→`completed`, `FAILED`→`failed`, `CANCELED`→`cancelled`), а артефакт `output` содержит валидированный результат Run. Хранится в Postgres (`a2a_tasks`) через TaskStore рантайма и переживает рестарт контейнера; повторный `SendMessage` с тем же `messageId`/idempotency metadata возвращает ту же задачу/Run. Не путать с входным Task клиента HTTP API.
 _Avoid_: задача в памяти, отдельный от Run жизненный цикл

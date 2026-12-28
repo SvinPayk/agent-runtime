@@ -20,7 +20,7 @@ from pydantic_ai import (
     ToolDenied,
     UsageLimits,
 )
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import AgentCapability, Hooks, Instrumentation
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelAPIError,
@@ -37,6 +37,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.deepseek import DeepSeekChatModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.tools import DeferredToolApprovalResult
 from pydantic_ai.toolsets import AbstractToolset
@@ -59,6 +60,7 @@ from agent_runtime.application.ports import (
     RunUsageObserver,
 )
 from agent_runtime.application.tool_gate import ToolGate, UncertainHitlMarker
+from agent_runtime.application.tracing import NULL_TRACING, Tracing
 from agent_runtime.domain.agent_config import ModelConfig
 from agent_runtime.domain.budgets import (
     BudgetLimit,
@@ -353,6 +355,8 @@ class PydanticAIAgentRunner:
         toolset_factory: ToolsetFactory | None = None,
         delegation: DelegationService | None = None,
         deadline_scheduler: DeadlineScheduler | None = None,
+        tracing: Tracing = NULL_TRACING,
+        instrumentation_settings: InstrumentationSettings | None = None,
     ) -> None:
         self._gate = gate
         self._model_factory = model_factory
@@ -362,6 +366,8 @@ class PydanticAIAgentRunner:
         self._deadline_scheduler: DeadlineScheduler = (
             deadline_scheduler if deadline_scheduler is not None else AsyncioDeadlineScheduler()
         )
+        self._tracing = tracing
+        self._instrumentation_settings = instrumentation_settings
 
     def _toolsets_for(self, task: AgentTask, gate: ToolGate) -> list[AbstractToolset[AgentRunDeps]]:
         toolsets: list[AbstractToolset[AgentRunDeps]] = []
@@ -406,12 +412,17 @@ class PydanticAIAgentRunner:
                 thinking=task.model.thinking,
                 temperature=task.model.temperature,
             )
+        capabilities: list[AgentCapability[AgentRunDeps]] = []
+        if self._instrumentation_settings is not None:
+            capabilities.append(Instrumentation(settings=self._instrumentation_settings))
+        capabilities.extend([build_policy_hooks(gate), _build_usage_hooks(tracker)])
         agent: Agent[AgentRunDeps, object] = Agent(
             model,
             output_type=[structured_output, DeferredToolRequests],
             instructions=task.instructions,
             toolsets=[*toolsets, refusal_toolset],
-            capabilities=[build_policy_hooks(), _build_usage_hooks(tracker)],
+            name=f"agent-{task.agent_id}",
+            capabilities=capabilities,
             deps_type=AgentRunDeps,
             model_settings=model_settings,
         )
@@ -480,6 +491,33 @@ class PydanticAIAgentRunner:
         )
 
     async def _execute(
+        self,
+        task: AgentTask,
+        *,
+        conversation: Conversation | None,
+        deferred_tool_results: DeferredToolResults | None,
+        resuming: bool,
+    ) -> AgentResult:
+        attributes: dict[str, str | bool] = {
+            "run.id": str(task.run_id),
+            "task.id": str(task.idempotency_key),
+            "run.agent.id": str(task.agent_id),
+            "run.resumed": resuming,
+        }
+        with self._tracing.span(
+            "run",
+            attributes=attributes,
+            trace_key=str(task.run_id),
+            root=not resuming,
+        ):
+            return await self._execute_inner(
+                task,
+                conversation=conversation,
+                deferred_tool_results=deferred_tool_results,
+                resuming=resuming,
+            )
+
+    async def _execute_inner(
         self,
         task: AgentTask,
         *,

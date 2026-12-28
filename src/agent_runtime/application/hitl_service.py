@@ -20,6 +20,7 @@ from agent_runtime.application.ports import (
     IdGenerator,
     RunRepository,
 )
+from agent_runtime.application.tracing import NULL_TRACING, TraceValue, Tracing
 from agent_runtime.domain.audit import ACTOR_USER, AuditEventType
 from agent_runtime.domain.errors import RunError
 from agent_runtime.domain.hitl import (
@@ -31,6 +32,7 @@ from agent_runtime.domain.hitl import (
     HitlRequestId,
     HitlResolutionVerdict,
     HitlStatus,
+    HitlWaitOutcome,
     VerificationReason,
     approval_response,
     clean_approval_comment,
@@ -56,12 +58,14 @@ class HitlService:
         *,
         audit: AuditService,
         runs: RunRepository,
+        tracing: Tracing = NULL_TRACING,
     ) -> None:
         self._repository = repository
         self._clock = clock
         self._ids = ids
         self._audit = audit
         self._runs = runs
+        self._tracing = tracing
 
     async def request_approval(
         self,
@@ -349,6 +353,12 @@ class HitlService:
             decision=decision,
             decided_by=decided_by,
         )
+        self._record_wait_span(
+            run=run,
+            request=resolved,
+            outcome=HitlWaitOutcome(decision.value),
+            end_time=resolved.resolved_at or resolved_now,
+        )
         return resolved
 
     async def _expire_on_resolve(self, hitl_id: HitlRequestId, *, now: datetime) -> None:
@@ -363,6 +373,12 @@ class HitlService:
 
     async def _after_expired(self, request: HitlRequest, *, now: datetime) -> None:
         run = await self._runs.get(request.run_id)
+        # Record the wait span before the audit marker: recovery treats the audit event as proof
+        # that this expired HITL wait was already observed, so a crash in between re-emits the span
+        # instead of silently dropping it.
+        self._record_wait_span(
+            run=run, request=request, outcome=HitlWaitOutcome.EXPIRED, end_time=now
+        )
         await self._audit.record_hitl_expired(
             run_id=request.run_id,
             task_id=_task_id(run),
@@ -388,6 +404,12 @@ class HitlService:
             for request in requests:
                 if request.id in audited_ids:
                     continue
+                self._record_wait_span(
+                    run=run,
+                    request=request,
+                    outcome=HitlWaitOutcome.EXPIRED,
+                    end_time=now,
+                )
                 await self._audit.record_hitl_expired(
                     run_id=request.run_id,
                     task_id=_task_id(run),
@@ -425,7 +447,68 @@ class HitlService:
             expires_at=created_at + DEFAULT_APPROVAL_TTL,
             created_at=created_at,
         )
-        return await self._repository.create_if_absent(draft)
+        request, created = await self._repository.create_if_absent(draft)
+        if created:
+            run = await self._runs.get(run_id)
+            self._tracing.record_span(
+                "hitl.request",
+                attributes=_hitl_span_attributes(
+                    run_id=run_id,
+                    kind=request.kind,
+                    request_id=request.id,
+                    tool_name=request.tool_name,
+                    task_id=_task_id(run),
+                ),
+                start_time=created_at,
+                end_time=created_at,
+                trace_key=str(run_id),
+            )
+        return request, created
+
+    def _record_wait_span(
+        self,
+        *,
+        run: Run | None,
+        request: HitlRequest,
+        outcome: HitlWaitOutcome,
+        end_time: datetime,
+    ) -> None:
+        attributes = _hitl_span_attributes(
+            run_id=request.run_id,
+            kind=request.kind,
+            request_id=request.id,
+            tool_name=request.tool_name,
+            task_id=_task_id(run),
+        )
+        attributes["hitl.outcome"] = outcome.value
+        attributes["hitl.waited_s"] = max(0.0, (end_time - request.created_at).total_seconds())
+        self._tracing.record_span(
+            "hitl.wait",
+            attributes=attributes,
+            start_time=request.created_at,
+            end_time=end_time,
+            trace_key=str(request.run_id),
+        )
+
+
+def _hitl_span_attributes(
+    *,
+    run_id: RunId,
+    kind: HitlKind,
+    request_id: HitlRequestId,
+    tool_name: str | None,
+    task_id: str | None,
+) -> dict[str, TraceValue]:
+    attributes: dict[str, TraceValue] = {
+        "run.id": str(run_id),
+        "hitl.kind": kind.value,
+        "hitl.request_id": str(request_id),
+    }
+    if task_id is not None:
+        attributes["task.id"] = task_id
+    if tool_name:
+        attributes["tool.name"] = tool_name
+    return attributes
 
 
 def _verification_call_id(tool_call_id: str | None, idempotency_key: LedgerKey) -> str:

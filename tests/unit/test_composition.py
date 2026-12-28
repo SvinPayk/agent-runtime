@@ -3,10 +3,14 @@
 import socket
 
 import httpx
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
 from pydantic import SecretStr
 
-from agent_runtime.composition import create_app
+from agent_runtime.application.tracing import NULL_TRACING
+from agent_runtime.composition import build_runtime, create_app
 from agent_runtime.infrastructure.config import Settings
+from agent_runtime.infrastructure.tracing import TracingRuntime
 
 
 def _unused_local_port() -> int:
@@ -103,6 +107,136 @@ async def test_ready_checks_memory_when_memory_url_is_configured() -> None:
 
 async def test_composition_starts_and_stops_worker_with_lifespan() -> None:
     app = create_app(_settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port()))
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+
+
+async def test_build_runtime_wires_langfuse_tracing_when_configured() -> None:
+    settings = _settings(
+        postgres_port=_unused_local_port(), mcp_port=_unused_local_port()
+    ).model_copy(
+        update={
+            "langfuse_tracing_enabled": True,
+            "langfuse_host": f"http://127.0.0.1:{_unused_local_port()}",
+            "langfuse_public_key": SecretStr("pk-lf-test"),
+            "langfuse_secret_key": SecretStr("sk-lf-test"),
+        }
+    )
+
+    runtime = build_runtime(settings)
+    try:
+        assert runtime.tracing_runtime.enabled is True
+        assert runtime.tracing_runtime.instrumentation_settings is not None
+    finally:
+        runtime.tracing_runtime.shutdown(100)
+        await runtime.engine.dispose()
+        await runtime.nacos_source.aclose()
+        await runtime.agent_registry.aclose()
+
+
+async def test_build_runtime_degrades_to_disabled_tracing_when_keys_are_missing() -> None:
+    settings = _settings(
+        postgres_port=_unused_local_port(), mcp_port=_unused_local_port()
+    ).model_copy(
+        update={
+            "langfuse_tracing_enabled": True,
+            "langfuse_host": "https://cloud.langfuse.com",
+            "langfuse_public_key": SecretStr(""),
+            "langfuse_secret_key": SecretStr(""),
+        }
+    )
+
+    runtime = build_runtime(settings)
+    try:
+        assert runtime.tracing_runtime.enabled is False
+        assert runtime.tracing_runtime.instrumentation_settings is None
+    finally:
+        runtime.tracing_runtime.shutdown(100)
+        await runtime.engine.dispose()
+        await runtime.nacos_source.aclose()
+        await runtime.agent_registry.aclose()
+
+
+async def test_app_lifespan_starts_and_stops_with_tracing_enabled_and_keys() -> None:
+    settings = _settings(
+        postgres_port=_unused_local_port(), mcp_port=_unused_local_port()
+    ).model_copy(
+        update={
+            "langfuse_tracing_enabled": True,
+            "langfuse_host": f"http://127.0.0.1:{_unused_local_port()}",
+            "langfuse_public_key": SecretStr("pk-lf-test"),
+            "langfuse_secret_key": SecretStr("sk-lf-test"),
+        }
+    )
+    app = create_app(settings)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+
+
+def test_build_runtime_shuts_down_tracing_when_subsequent_wiring_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _ShutdownSpyProvider()
+    tracing_runtime = TracingRuntime(
+        tracing=NULL_TRACING,
+        instrumentation_settings=None,
+        tracer_provider=provider,
+    )
+
+    def fail_engine(_settings: Settings) -> None:
+        raise RuntimeError("database engine wiring failed")
+
+    def fake_build_tracing(_settings: Settings) -> TracingRuntime:
+        return tracing_runtime
+
+    monkeypatch.setattr("agent_runtime.composition.build_tracing", fake_build_tracing)
+    monkeypatch.setattr("agent_runtime.composition.create_database_engine", fail_engine)
+    settings = _settings(postgres_port=_unused_local_port(), mcp_port=_unused_local_port())
+
+    with pytest.raises(RuntimeError, match="database engine wiring failed"):
+        build_runtime(settings)
+
+    assert provider.shutdown_calls == 1
+
+
+class _ShutdownSpyProvider(TracerProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.shutdown_calls = 0
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
+        super().shutdown()
+
+
+async def test_app_lifespan_starts_and_stops_with_tracing_enabled_but_missing_keys() -> None:
+    settings = _settings(
+        postgres_port=_unused_local_port(), mcp_port=_unused_local_port()
+    ).model_copy(
+        update={
+            "langfuse_tracing_enabled": True,
+            "langfuse_host": "https://cloud.langfuse.com",
+            "langfuse_public_key": SecretStr(""),
+            "langfuse_secret_key": SecretStr(""),
+        }
+    )
+    app = create_app(settings)
 
     async with (
         app.router.lifespan_context(app),

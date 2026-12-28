@@ -16,6 +16,7 @@ from agent_runtime.application.errors import (
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ledger_service import LedgerClaimKind, LedgerService
 from agent_runtime.application.ports import WriteVerifier
+from agent_runtime.application.tracing import NULL_TRACING, TraceValue, Tracing
 from agent_runtime.domain.hitl import HitlRequest, HitlRequestId
 from agent_runtime.domain.json import JsonValue, to_json_value
 from agent_runtime.domain.ledger import (
@@ -106,12 +107,14 @@ class ToolGate:
         hitl: HitlService,
         ledger: LedgerService | None = None,
         verifier: WriteVerifier | None = None,
+        tracing: Tracing = NULL_TRACING,
     ) -> None:
         self._policy = policy
         self._audit = audit
         self._hitl = hitl
         self._ledger = ledger
         self._verifier = verifier
+        self._tracing = tracing
 
     def scoped(self, selection: ToolSelection) -> "ToolGate":
         """Return a ToolGate narrowed to one Agent Profile's Tool selection."""
@@ -121,7 +124,31 @@ class ToolGate:
             hitl=self._hitl,
             ledger=self._ledger,
             verifier=self._verifier,
+            tracing=self._tracing,
         )
+
+    def annotate_tool_call(
+        self,
+        *,
+        run_id: RunId,
+        task_id: str,
+        tool_name: str,
+        evaluation: PolicyEvaluation | None = None,
+    ) -> None:
+        """Attach Run, Task, Tool and Risk tier attributes to the active tool span.
+
+        ``evaluation`` lets callers that already evaluated the Policy for the same Tool pass
+        it in instead of evaluating twice.
+        """
+        resolved = self._policy.evaluate(tool_name) if evaluation is None else evaluation
+        attributes: dict[str, TraceValue] = {
+            "run.id": str(run_id),
+            "task.id": task_id,
+            "tool.name": tool_name,
+        }
+        if resolved.risk_tier is not None:
+            attributes["tool.risk_tier"] = resolved.risk_tier.value
+        self._tracing.annotate_current_span(attributes)
 
     def uses_ledger(self, tool_name: str) -> bool:
         """Whether a Tool call goes through the Ledger.
@@ -170,6 +197,7 @@ class ToolGate:
         ledger = self._ledger
         if ledger is None:
             raise RuntimeError("Ledger is not configured for this ToolGate")
+        self._tracing.annotate_current_span({"ledger.replayed": False})
         claim = await ledger.claim(run_id=run_id, task_id=task_id, tool_name=tool_name, args=args)
         if claim.kind is LedgerClaimKind.CLAIMED:
             owner_id = claim.owner_id
@@ -274,6 +302,7 @@ class ToolGate:
             finally:
                 await _stop_heartbeat(heartbeat_task)
         if claim.kind is LedgerClaimKind.REPLAYED:
+            self._tracing.annotate_current_span({"ledger.replayed": True})
             return ToolExecution(
                 result=claim.entry.result,
                 invoked=False,
@@ -433,6 +462,12 @@ class ToolGate:
         defer them via Pydantic AI, and a direct call fails closed with a refusal.
         """
         evaluation = self._policy.evaluate(tool_name)
+        self.annotate_tool_call(
+            run_id=run_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            evaluation=evaluation,
+        )
         if evaluation.decision is PolicyDecision.ALLOW:
             return None
         if evaluation.decision is PolicyDecision.REQUIRE_APPROVAL and approved:
