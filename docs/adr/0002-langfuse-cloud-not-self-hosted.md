@@ -8,7 +8,7 @@
 
 ## Решение
 
-Для MVP трейсы идут в **Langfuse Cloud** по OTLP/HTTP (env: `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`), трейсинг можно полностью выключить флагом. По умолчанию содержимое сообщений не отправляется (`LANGFUSE_CAPTURE_CONTENT=false`) — только метаданные и usage. Аудит и состояние живут локально в Postgres (`audit_events`).
+Для MVP трейсы идут в **Langfuse Cloud** по OTLP/HTTP (env: `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`), трейсинг можно полностью выключить флагом. По умолчанию содержимое сообщений не отправляется (`LANGFUSE_CAPTURE_CONTENT=false`) — только метаданные и usage. Аудит и состояние живут локально в Postgres (`audit_events`). Реализация OTel-адаптера, порта `Tracing`, атрибутов спанов и изоляции сбоев экспорта — [ADR 0016](0016-langfuse-otel-tracing.md).
 
 Self-hosted Langfuse вынесен в опциональный post-MVP слайс S6 с предусловием: перенести disk image Docker Desktop на `D:` (128 ГБ свободно) или добавить память.
 

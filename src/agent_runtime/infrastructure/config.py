@@ -129,6 +129,24 @@ class Settings(BaseSettings):
         parse_mcp_servers(value)
         return value
 
+    @field_validator("langfuse_host")
+    @classmethod
+    def _validate_langfuse_host(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        if normalized and not normalized.startswith(("http://", "https://")):
+            raise ValueError("LANGFUSE_HOST must start with http:// or https://")
+        return normalized
+
+    @property
+    def langfuse_tracing_active(self) -> bool:
+        """Whether tracing is enabled with a host and both project keys configured."""
+        return (
+            self.langfuse_tracing_enabled
+            and bool(self.langfuse_host.strip())
+            and bool(self.langfuse_public_key.get_secret_value().strip())
+            and bool(self.langfuse_secret_key.get_secret_value().strip())
+        )
+
     @field_validator("a2a_local_card_url_template")
     @classmethod
     def _validate_local_card_url_template(cls, value: str) -> str:
