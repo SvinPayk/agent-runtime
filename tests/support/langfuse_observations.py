@@ -46,7 +46,10 @@ def observation_attributes(observation: Mapping[str, object]) -> dict[str, objec
     for container_key in ("attributes", "metadata"):
         nested = _as_object(observation.get(container_key))
         if nested is not None:
-            attributes.update(nested)
+            for key, value in nested.items():
+                attributes.setdefault(key, value)
+                if key.startswith("attributes."):
+                    attributes.setdefault(key.removeprefix("attributes."), value)
     for key in _ATTRIBUTE_KEYS:
         if key in observation and observation[key] is not None:
             attributes.setdefault(key, observation[key])

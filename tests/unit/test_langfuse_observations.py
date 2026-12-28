@@ -70,6 +70,23 @@ def test_observation_attributes_reads_nested_and_top_level_fields_only() -> None
     assert "input" not in attributes
 
 
+def test_observation_attributes_accepts_langfuse_prefixed_metadata_keys() -> None:
+    observations = _read_trace()
+    observations[0]["metadata"] = {
+        "attributes.run.id": RUN_ID,
+        "attributes.task.id": TASK_ID,
+        "attributes.run.resumed": "false",
+    }
+    observations[2]["metadata"] = {
+        "attributes.run.id": RUN_ID,
+        "attributes.task.id": TASK_ID,
+        "attributes.tool.name": "read_text_file",
+        "attributes.tool.risk_tier": "read_only",
+    }
+
+    assert read_trace_attribute_problems(observations, run_id=RUN_ID, trace_id=TRACE_ID) == []
+
+
 def test_read_trace_attributes_are_validated_per_observation() -> None:
     observations = _read_trace()
     assert read_trace_attribute_problems(observations, run_id=RUN_ID, trace_id=TRACE_ID) == []
