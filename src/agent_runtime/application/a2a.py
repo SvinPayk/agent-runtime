@@ -82,3 +82,8 @@ class A2AService:
         if run is None:
             raise RunNotFoundError(RunId(task_id))
         return run
+
+    async def cancel_task(self, agent_id: AgentId, task_id: str) -> Run:
+        """Cancel the Run behind an A2A task id owned by this agent."""
+        run = await self.require_task_run(agent_id, task_id)
+        return await self._run_service.cancel(run.id)

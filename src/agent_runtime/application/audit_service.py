@@ -1,6 +1,7 @@
 """AuditService: records append-only Audit events without note content or secrets."""
 
 from collections.abc import Mapping
+from datetime import datetime
 
 from agent_runtime.application.ports import AuditRepository, Clock
 from agent_runtime.domain.agent_config import (
@@ -24,7 +25,7 @@ from agent_runtime.domain.budgets import (
 from agent_runtime.domain.hitl import HitlDecision, HitlRequest, HitlRequestId, HitlStatus
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, LedgerStatus
-from agent_runtime.domain.runs import Run, RunId
+from agent_runtime.domain.runs import Run, RunId, RunStatus
 from agent_runtime.domain.tools import PolicyDecision, PolicyEvaluation, RiskTier
 
 
@@ -76,6 +77,21 @@ class AuditService:
             run_id=run.id,
             task_id=str(run.idempotency_key),
             payload=payload,
+        )
+
+    def run_cancelled_event(self, run: Run, *, cancelled_at: datetime) -> AuditEventDraft:
+        """Build the run.cancelled event persisted atomically with the cancel transition."""
+        return AuditEventDraft(
+            occurred_at=cancelled_at,
+            run_id=run.id,
+            task_id=str(run.idempotency_key),
+            event_type=AuditEventType.RUN_CANCELLED,
+            actor=ACTOR_USER,
+            tool_name=None,
+            hitl_request_id=None,
+            payload=sanitize_json_object(
+                {"status": RunStatus.CANCELLED.value, "agent_id": str(run.agent_id)}
+            ),
         )
 
     async def record_policy_denied(

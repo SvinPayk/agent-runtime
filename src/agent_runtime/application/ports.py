@@ -25,6 +25,7 @@ from agent_runtime.domain.runs import (
     Run,
     RunDraft,
     RunId,
+    RunStatus,
 )
 from agent_runtime.domain.tools import ToolSelection
 
@@ -326,6 +327,25 @@ class RunRepository(Protocol):
         """Fetch a Run by id, or None when it does not exist."""
         ...
 
+    async def get_status(self, run_id: RunId) -> RunStatus | None:
+        """Fetch only the current status of a Run, or None when it does not exist."""
+        ...
+
+    async def cancel_run(
+        self,
+        run_id: RunId,
+        *,
+        cancelled_at: datetime,
+        audit_event: AuditEventDraft,
+    ) -> Run | None:
+        """Atomically cancel a queued/running/waiting_hitl Run.
+
+        Closes pending HITL requests of the Run as cancelled, releases claimed Ledger
+        Lease(s) of the Run, and appends the run.cancelled Audit event in one transaction.
+        Returns the cancelled Run, or None when the Run is absent or already terminal.
+        """
+        ...
+
     async def get_by_idempotency_key(
         self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
     ) -> Run | None:
@@ -531,6 +551,16 @@ class LedgerRepository(Protocol):
         lease_expires_at: datetime,
     ) -> LedgerEntry | None:
         """Extend the Lease of a claimed row only when owner_id matches, or return None."""
+        ...
+
+    async def release_lease(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        released_at: datetime,
+    ) -> LedgerEntry | None:
+        """Release a claimed Lease owned by owner_id, expiring it at released_at."""
         ...
 
     async def complete(

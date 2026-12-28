@@ -24,6 +24,7 @@
 | **S2.5b-8** | HITL при A2A-делегировании: дочерний write-вызов с `require_approval` → дочерний Run `waiting_hitl`, A2A Task `TASK_STATE_INPUT_REQUIRED`, один pending Approval с аргументами и TTL 24 часа, `memory.jsonl` пуст/не создан; родительский Run видит `input-required`/`waiting_hitl`, не завершается успешно и не обходит Approval (`delegate_to_agent` после аудита поднимает `DelegationHitlPendingError` → `AgentPausedOutcome` без второго хода модели → родитель `waiting_hitl` без родительского HITL); Approval решает человек (решение и resume ребёнка — S4a, родителя — S4b); повторные `SendMessage`/`POST /runs` идемпотентны, TaskStore/Run переживают рестарт; audit фиксирует делегирование, ожидание Approval и отсутствие write; ADR 0011. Финальная приёмка S2.5 (a+b) пройдена. |
 | **S5a** | Бюджеты Run: `runs.budget`/`runs.usage`, лимиты шагов/токенов/wall-clock из env/API/CLI, детерминированный `budget_exceeded` + audit `budget.exceeded` + частичный `output`/`error`, live usage по ходу Run и сохранение лимитов после resume из HITL; ADR 0015. |
 | **S5b** | Трейсинг Langfuse: OTel-спаны Pydantic AI и Runtime → OTLP/HTTP → Langfuse Cloud при `LANGFUSE_TRACING_ENABLED=true` и ключах; атрибуты `run.id`, `task.id`, `hitl.kind`, `tool.name`, `tool.risk_tier`, `ledger.replayed`; по умолчанию `LANGFUSE_CAPTURE_CONTENT=false` (только метаданные/usage); без ключей/с выключенным флагом no-op, ошибки экспорта не ломают Run; HITL `hitl.request`/`hitl.wait` и tool-спаны в одном трейсе; ADR 0016. |
+| **S5c** | Отмена Run в любой момент (`POST /runs/{id}/cancel`, CLI `cancel`, A2A `CancelTask`): `queued/running/waiting_hitl` → `cancelled`, pending HITL закрываются (`cancelled`, поздний `resolve` → `409`), Lease Ledger освобождается для takeover/read-after-crash, audit `run.cancelled`, воркер прерывает текущий шаг и не перезаписывает `cancelled`; graceful shutdown воркера (текущая операция завершается или Run возвращается в `queued`/`waiting_hitl`, Lease освобождается/протухает); структурные JSON-логи с `run_id` без секретов/содержимого; мини-eval `pytest -m llm` (4 фиксированные задачи DeepSeek); воспроизведение с нуля по README на профиле `s5`; ADR 0017. |
 
 Важно понимать границы текущего состояния:
 
@@ -32,12 +33,13 @@
 - **Multi-agent контейнеры (`s2.5`)**: каждый Agent Profile обслуживается своим Docker-контейнером из одного generic-образа (`AGENT_ID=operator|default|minimal|coordinator`), наружу на loopback опубликован API только у `agent-operator`; остальные агенты доступны только во внутренней сети. Воркер каждого контейнера выбирает из общей таблицы `runs` только строки своего `agent_id`; чужой Run останется `queued`, пока его контейнер не запущен.
 - **Coordinator Agent (`s2.5b-7`)**: `agent-coordinator` — обычный контейнер того же образа с профилем `agent.profile.coordinator` (Prompt/Skills/`output_schema` в Nacos), который выбирает только runtime-Tool `delegate_to_agent` и не имеет доступа к MCP-инструментам других агентов. Делегирование всегда идёт по A2A HTTP (даже между локальными контейнерами), дочерний Run получает `parent_run_id` и `agent_id` цели, повторный вызов с тем же idempotency key переиспользует того же ребёнка (разные ключи создают разные дочерние Runs даже при одинаковом тексте задачи), а внешний A2A-агент регистрируется в Nacos через `agent_card_url` в Agent Profile. Связь parent/child видна в `GET /runs/{id}` и audit-цепочке; неизвестный агент/недоступный эндпоинт дают структурированную ошибку Tool без падения родительского Run. Подробности — раздел 3.3 и [ADR 0010](docs/adr/0010-coordinator-a2a-delegation.md).
 - **HITL-делегирование (`s2.5b-8`)**: если делегированный ребёнок на write-вызове с `require_approval` уходит в `waiting_hitl`, его A2A Task становится `TASK_STATE_INPUT_REQUIRED`, создаётся pending Approval ребёнка, а родительский Run также переходит в `waiting_hitl` без успешного `output` и без собственного HITL-запроса. Модель родителя не получает Tool-result для финального ответа (второго хода модели нет); Approval ребёнка остаётся человеческим и решается через API/CLI (S4a: approve возобновляет ребёнка через Ledger, reject завершает его отчётом об отказе), а родительский Run с маркером `delegation_hitl` остаётся в `waiting_hitl` до отдельного resume родителя (вне тикета #8). Подробности — раздел 3.4 и [ADR 0011](docs/adr/0011-hitl-delegation-parent-pause.md).
-- **A2A 1.0 сервер каждого агента**: Agent Card (из Nacos Agent Registry, с нормализацией структурных полей рантаймом) и JSON-RPC (`SendMessage`/`GetTask`) слушают внутренний порт `A2A_PORT=8001` в том же процессе, что и API; на хост он не публикуется ни у одного контейнера. A2A Task хранится в Postgres (`a2a_tasks`) и связан с Run 1:1 (`taskId` = `run_id`); артефакт `output` содержит валидированный JSON результата. Ошибка Agent Card (`agent_card_not_found`/`agent_card_invalid`/`nacos_unavailable`) не влияет на исполнение Runs и набор проверок `/ready`. Внешние auth/mTLS/OAuth, streaming, push-notifications, gRPC/REST и `CancelTask` (отмена Run — S5) вне scope; `CancelTask` отклоняется без изменения состояния.
+- **A2A 1.0 сервер каждого агента**: Agent Card (из Nacos Agent Registry, с нормализацией структурных полей рантаймом) и JSON-RPC (`SendMessage`/`GetTask`/`CancelTask`) слушают внутренний порт `A2A_PORT=8001` в том же процессе, что и API; на хост он не публикуется ни у одного контейнера. A2A Task хранится в Postgres (`a2a_tasks`) и связан с Run 1:1 (`taskId` = `run_id`); артефакт `output` содержит валидированный JSON результата. `CancelTask` отменяет Run и возвращает задачу в `TASK_STATE_CANCELED` (неизвестный/чужой task — `TaskNotFoundError`, терминальный — `TaskNotCancelableError`). Ошибка Agent Card (`agent_card_not_found`/`agent_card_invalid`/`nacos_unavailable`) не влияет на исполнение Runs и набор проверок `/ready`. Внешние auth/mTLS/OAuth, streaming, push-notifications, gRPC/REST вне scope.
 - Write-вызовы `mcp-memory` (`create_entities`, `add_observations`) **не исполняются до решения человека**: Run останавливается в `waiting_hitl`, создаётся pending Approval, беседа и `message_history` сохраняются в `runs`. `runtime approve`/`POST /hitl/{id}/resolve` (`{"approved": true}`) возобновляет Run из сохранённой беседы (в том числе после рестарта контейнера) через ToolGate/Ledger (ровно одна запись в графе; повторный resume получает `ledger.replayed`), после чего для `non_idempotent_write` создаётся HITL `verification` с receipt (Tool, аргументы, read-back) и Run остаётся в `waiting_hitl`, пока человек не подтвердит receipt (`runtime confirm` → `completed`) или не отклонит (`confirmed: false` → `failed`/`verification_rejected`); `runtime reject` Approval не вызывает MCP, возвращает модели «Отклонено человеком…» и завершает Run валидным отчётом об отказе. Решение однократно (повтор → `409`); по истечении TTL 24 ч заявка любого вида становится `expired`, Run — `failed`/`hitl_expired`. Агент, у которого профиль выбирает `ask_human`, может задать уточняющий вопрос: создаётся HITL `kind=input`, Run ждёт в `waiting_hitl`, ответ `runtime answer`/`{"text": …}` возобновляет Run; ожидание переживает рестарт без дубля HITL.
-- **Ограничения и переносимость:** durable-слой (Postgres-репозитории, фоновый воркер, ожидание HITL, пауза родителя при `child_waiting_hitl`) остаётся за портами `application` (`RunRepository.pause_for_hitl`, `RunWorker`, `AgentRunner`, A2A-порты); контракт A2A Task ↔ Run, Agent Profile/Prompt/Skill в Nacos, Policy/ToolGate и аудит не зависят от способа оркестрации, поэтому позже durable-слой можно заменить Temporal-адаптером без переписывания A2A-клиента, профилей и API (ADR 0001, 0008, 0010, 0011). Вне scope MVP: внешняя аутентификация A2A, streaming, push-notifications, gRPC/REST, `CancelTask` (S5), auto-resume родителя при HITL-делегировании.
-- **Бюджеты Run (`S5a`)**: `runs.budget` хранит `{max_steps, max_tokens, max_wall_clock_s}`; дефолты — `RUN_BUDGET_MAX_STEPS`/`RUN_BUDGET_MAX_TOKENS`/`RUN_BUDGET_MAX_WALL_CLOCK_S` из env, переопределения — поле `budget` в `POST /runs` или флаги `runtime run --max-steps/--max-tokens/--max-wall-clock-s`. Лимиты шагов/токенов действуют cumulative по беседе (включая resume из HITL), wall-clock deadline прерывает долгий шаг; при превышении Run атомарно становится `budget_exceeded` и пишет audit `budget.exceeded`, а `GET /runs/{id}` показывает частичный `output`, `error` и актуальный `usage` (обновляется по ходу Run). Подробности — раздел 4.1 и [ADR 0015](docs/adr/0015-run-budget-enforcement.md).
-- **Ledger (`S3a`/`S3b`)** работает для MCP-backed write Tool после разрешения Policy (после Approval, включая resume S4a): `claim → (read-after-crash при takeover) → MCP → complete/fail`, Lease с TTL 60 с, периодический heartbeat во время вызова MCP, takeover просроченного Lease с `attempt+1`, replay после `completed` без вызова MCP. Read-only Tool и runtime-owned `delegate_to_agent` (собственная A2A-идемпотентность) идут прежним путём. `failed` — только подтверждённая ошибка, неоднозначные исходы и ошибки сериализации результата — `uncertain` с HITL-эскалацией `verification` и паузой Run в `waiting_hitl`; `WriteVerifier`/read-after-crash поддерживает `applied | not_applied | unknown`; отмена Run и мини-eval — оставшиеся части S5.
+- **Ограничения и переносимость:** durable-слой (Postgres-репозитории, фоновый воркер, ожидание HITL, пауза родителя при `child_waiting_hitl`, отмена Run) остаётся за портами `application` (`RunRepository.pause_for_hitl`/`cancel_run`, `RunWorker`, `AgentRunner`, A2A-порты); контракт A2A Task ↔ Run, Agent Profile/Prompt/Skill в Nacos, Policy/ToolGate и аудит не зависят от способа оркестрации, поэтому позже durable-слой можно заменить Temporal-адаптером без переписывания A2A-клиента, профилей и API (ADR 0001, 0008, 0010, 0011, 0017). Вне scope MVP: внешняя аутентификация A2A, streaming, push-notifications, gRPC/REST, auto-resume родителя при HITL-делегировании.
+- **Бюджеты Run (`S5a`)**: `runs.budget` хранит `{max_steps, max_tokens, max_wall_clock_s}`; дефолты — `RUN_BUDGET_MAX_STEPS`/`RUN_BUDGET_MAX_TOKENS`/`RUN_BUDGET_MAX_WALL_CLOCK_S` из env, переопределения — поле `budget` в `POST /runs` или флаги `runtime run --max-steps/--max-tokens/--max-wall-clock-s`. Лимиты шагов/токенов действуют cumulative по беседе (включая resume из HITL), wall-clock deadline прерывает долгий шаг и считается с первого старта Run, включая время ожидания HITL: если ожидание дольше `max_wall_clock_s`, resume сразу даёт `budget_exceeded`/`wall_clock_limit_exceeded` до следующего шага модели и без выполнения отложенного Tool (TTL HITL отдельный); при превышении Run атомарно становится `budget_exceeded` и пишет audit `budget.exceeded`, а `GET /runs/{id}` показывает частичный `output`, `error` и актуальный `usage` (обновляется по ходу Run). Подробности — раздел 4.1 и [ADR 0015](docs/adr/0015-run-budget-enforcement.md).
+- **Ledger (`S3a`/`S3b`)** работает для MCP-backed write Tool после разрешения Policy (после Approval, включая resume S4a): `claim → (read-after-crash при takeover) → MCP → complete/fail`, Lease с TTL 60 с, периодический heartbeat во время вызова MCP, takeover просроченного Lease с `attempt+1`, replay после `completed` без вызова MCP. Read-only Tool и runtime-owned `delegate_to_agent` (собственная A2A-идемпотентность) идут прежним путём. `failed` — только подтверждённая ошибка, неоднозначные исходы и ошибки сериализации результата — `uncertain` с HITL-эскалацией `verification` и паузой Run в `waiting_hitl`; `WriteVerifier`/read-after-crash поддерживает `applied | not_applied | unknown`. При отмене Run или остановке воркера Lease освобождается/протухает, а takeover выполняет read-after-crash.
 - **Трейсинг Langfuse (`S5b`)**: при `LANGFUSE_TRACING_ENABLED=true` и заданных ключах спаны Run уходят в Langfuse Cloud по OTLP/HTTP; по умолчанию содержимое сообщений не отправляется, а без ключей/флага стенд работает как обычно. Подробности — раздел 4.6 и [ADR 0016](docs/adr/0016-langfuse-otel-tracing.md).
+- **Отмена, shutdown, логи и мини-eval (`S5c`)**: `POST /runs/{id}/cancel`/CLI `cancel`/A2A `CancelTask` переводят Run в `cancelled`, закрывают pending HITL, освобождают Lease и пишут audit `run.cancelled`; остановка контейнера не оставляет Run/Lease зависшими; логи — JSON с `run_id` без секретов/содержимого; `pytest -m llm` — 4 фиксированные живые задачи DeepSeek. Подробности — раздел 4.7 и [ADR 0017](docs/adr/0017-run-cancellation-graceful-shutdown-json-logs.md).
 - Живой DeepSeek требует `LLM_API_KEY`. Без ключа стенд запускается, но Run завершится `failed` с `llm_not_configured`; для проверки без ключа есть scripted LLM stub и e2e-тесты.
 
 ## 1. Предусловия
@@ -587,7 +589,7 @@ uv run runtime status <run_id>
 - `status`: `queued` → `running` → `completed` (или `failed` с `error`, либо `budget_exceeded` при исчерпании бюджета);
 - `output`: произвольный валидированный JSON-объект по `output_schema` профиля (для демо-заметок — `summary`, `entities`, `observations`, `sources` с файлом и цитатой); при `budget_exceeded` может быть частичным `{"partial": true, ...}`;
 - `usage`: `steps`, `input_tokens`, `output_tokens`, `started_at` — обновляется по ходу Run и виден в `GET /runs/{id}` ещё в `running`;
-- `budget`: `max_steps`, `max_tokens`, `max_wall_clock_s`, с которыми создан Run; при `budget_exceeded` в `error` будет `step_limit_exceeded`/`token_limit_exceeded`/`wall_clock_limit_exceeded`, а в audit — `budget.exceeded`.
+- `budget`: `max_steps`, `max_tokens`, `max_wall_clock_s`, с которыми создан Run; при `budget_exceeded` в `error` будет `step_limit_exceeded`/`token_limit_exceeded`/`wall_clock_limit_exceeded`, а в audit — `budget.exceeded`. Wall-clock считается от `usage.started_at` (первый старт Run) и включает время ожидания человека: если Run ждал HITL дольше `max_wall_clock_s`, resume сразу завершается `budget_exceeded`/`wall_clock_limit_exceeded` без нового хода модели и без выполнения отложенного Tool; TTL HITL (24 ч) — отдельный механизм.
 
 Переопределить бюджет на один Task можно флагами CLI (или полем `budget` в `POST /runs`):
 
@@ -735,7 +737,7 @@ docker compose --profile s5 up -d --build --wait
 - `run` — настоящий корневой спан трейса первого сегмента Run (`run.id`, `task.id`, `run.agent.id`, `run.resumed=false`, `isRootObservation=true`); при resume создаётся дочерний `run` с `run.resumed=true` в том же трейсе;
 - `invoke_agent agent-<id>` → `chat <model>` (usage `gen_ai.usage.input_tokens`/`output_tokens`, определения Tool) → `execute_tool <tool>` (`tool.name`, `tool.risk_tier`, `run.id`, `task.id`, `ledger.replayed`: `false` при выполнении записи и `true` при replay из Ledger);
 - `hitl.request` — дочерний спан корневого `run` при создании pending-запроса (`approval`/`input`/`verification`, `hitl.kind`, `hitl.request_id`, `tool.name`, `run.id`, `task.id`); идемпотентный повтор запроса спан не дублирует;
-- `hitl.wait` — дочерний спан корневого `run` при решении, истечении TTL или восстановлении уже истёкшего запроса с осиротевшим Run (без дублей между путями) с реальными временными метками ожидания (`start_time=created_at`, `end_time=resolved_at|now`), `hitl.outcome` (`approved`/`rejected`/`answered`/`confirmed`/`expired`), `hitl.waited_s`, `hitl.kind`, `tool.name`, `run.id`, `task.id`.
+- `hitl.wait` — дочерний спан корневого `run` при решении, истечении TTL, отмене Run (закрытые pending HITL получают `hitl.outcome=cancelled`) или восстановлении уже истёкшего запроса с осиротевшим Run (без дублей между путями) с реальными временными метками ожидания (`start_time=created_at`, `end_time=resolved_at|now`), `hitl.outcome` (`approved`/`rejected`/`answered`/`confirmed`/`expired`/`cancelled`), `hitl.waited_s`, `hitl.kind`, `tool.name`, `run.id`, `task.id`. Корневой span `run` получает детерминированные trace/span id явно через одноразовый tracer с фиксированным id generator (без глобальных ContextVar и мутации id generator провайдера); список уже выпущенных корней ограничен 1024 ключами.
 
 Содержимое сообщений, аргументов Tool, результатов и финального ответа по умолчанию не экспортируется (`LANGFUSE_CAPTURE_CONTENT=false`): Pydantic AI получает `include_content=false`/`include_binary_content=false`/`include_message_history=false`, а HITL-спаны содержат только ID/виды/имена/времена. `LANGFUSE_CAPTURE_CONTENT=true` явно разрешает отправку содержимого, включая binary content (`include_binary_content=true`; структурные `gen_ai.input.messages`/`output.messages` без текста при `false` остаются — это метаданные). Не кладите секреты в текст задач, если включаете захват содержимого.
 
@@ -748,7 +750,43 @@ docker compose --profile s5 up -d --build --wait
 uv run pytest -m tracing
 ```
 
-`tests/tracing/test_live_langfuse.py` читает настройки через `load_settings` (env важнее `.env`) и пропускается, если настройки не загружаются, `LANGFUSE_TRACING_ENABLED` не `true` или ключи/host пусты. Первый сценарий отправляет read Run, ждёт появления трейса через Langfuse Observations API v2 и проверяет спаны `run`/`invoke_agent`/`chat`/`execute_tool`, атрибуты `run.id`/`task.id`/`tool.name`/`tool.risk_tier`, usage и отсутствие маркера содержимого при `LANGFUSE_CAPTURE_CONTENT=false`. Второй сценарий (при scripted LLM stub `LLM_BASE_URL` и `memory` в `MCP_SERVERS`) проводит approval → verification через API и проверяет `hitl.request`/`hitl.wait`, `hitl.kind`/`hitl.outcome`, `tool.risk_tier` и `ledger.replayed`; иначе он пропускается с явной причиной. Если Langfuse Cloud изменит схему auth для прямого OTLP (например, потребует Bearer + `langfuse-project-id`), это правится в одной функции `langfuse_otlp_headers` (ADR 0016).
+`tests/tracing/test_live_langfuse.py` читает настройки через `load_settings` (env важнее `.env`) и пропускается, если настройки не загружаются, `LANGFUSE_TRACING_ENABLED` не `true` или ключи/host пусты. Первый сценарий отправляет read Run, ждёт появления трейса через Langfuse Observations API v2 и проверяет по каждому observation/типу спана: `run.id`/`task.id`/`run.resumed` на корневом `run`, `tool.name`/`tool.risk_tier`/`run.id`/`task.id` на tool-observations, usage и отсутствие маркера содержимого при `LANGFUSE_CAPTURE_CONTENT=false`. Второй сценарий (при scripted LLM stub `LLM_BASE_URL` и `memory` в `MCP_SERVERS`) проводит approval → verification через API и проверяет по конкретным observations `hitl.request`/`hitl.wait` (`hitl.kind`/`hitl.outcome`/`hitl.request_id`/`hitl.waited_s`/`tool.name`) и tool `create_entities` (`tool.risk_tier=non_idempotent_write`, `ledger.replayed`); иначе он пропускается с явной причиной. Детерминированные хелперы проверки observations и их unit-тесты (`tests/unit/test_langfuse_observations.py`) не требуют живого Langfuse. Если Langfuse Cloud изменит схему auth для прямого OTLP (например, потребует Bearer + `langfuse-project-id`), это правится в одной функции `langfuse_otlp_headers` (ADR 0016).
+
+### 4.7. Отмена Run, graceful shutdown, JSON-логи и мини-eval (`S5c`)
+
+**Отмена.** Run можно отменить в любой момент:
+
+```powershell
+# CLI (тонкий HTTP-клиент) или HTTP API
+uv run runtime run "Прочитай заметки в /data и сохрани сущности в граф знаний" --key cancel-demo-1
+uv run runtime status <run_id>        # queued/running/waiting_hitl
+uv run runtime cancel <run_id>        # 200, status=cancelled, finished_at заполнен
+# curl.exe -s -X POST http://127.0.0.1:8000/runs/<run_id>/cancel
+```
+
+- Отменяются `queued`, `running` и `waiting_hitl` Run: статус атомарно становится `cancelled`, `output`/`error` пусты, `finished_at` заполнен; пишется audit `run.cancelled` (`actor=user`, payload `{status, agent_id}`).
+- Pending HITL-запросы Run закрываются статусом `cancelled` (`GET /hitl?status=cancelled`), `GET /hitl?status=pending` их больше не показывает, поздний `resolve` возвращает `409`, а в трейсе пишется `hitl.wait` с `hitl.outcome=cancelled`. Статус `cancelled` — намеренное расширение базовых статусов HITL (`pending`/`resolved`/`expired`) из спецификации #1 (см. ADR 0017 и GLOSSARY «Cancelled HITL»).
+- Claimed Lease Ledger этого Run освобождается в той же транзакции (`owner_id=NULL`, `lease_expires_at` = момент отмены): следующий takeover сразу выполняет read-after-crash (см. раздел 7.1).
+- Воркер раз в ~0.25 с сверяет durable-статус выполняемого Run; при `cancelled` он отменяет задачу агента (включая MCP/Ledger-шаг, который освобождает Lease в `except CancelledError`) и не перезаписывает терминальный статус результатом/ошибкой/паузой. Работает и когда отмену делает другой контейнер (`agent-operator` → `agent-default` в `s2.5`).
+- Терминальный Run (`completed`/`failed`/`budget_exceeded`/`cancelled`) отменить нельзя → `409`; неизвестный id → `404`; невалидный UUID → `422`.
+- A2A `CancelTask` (`POST /a2a` на внутреннем `:8001`, операция `CancelTask` с `A2A-Version: 1.0`) отменяет Run своей задачи и возвращает `TASK_STATE_CANCELED` (`GetTask`/повторный `SendMessage` видят тот же статус через Postgres TaskStore).
+
+**Graceful shutdown.** При `docker compose stop agent-runtime` (или `agent-operator` в `s2.5`) контейнер получает `SIGTERM`: lifespan выставляет `stop_event`, ждёт завершения текущей операции до 10 с, а по таймауту отменяет задачу воркера. Прерванный `queued` Run возвращается в `queued`, прерванный resume — в `waiting_hitl`, `ToolGate` освобождает Lease, heartbeat останавливается; после `up -d --wait` Run продолжает обрабатываться (или остаётся ждать HITL) и не зависает. Проверка:
+
+```powershell
+docker compose --profile s5 stop agent-runtime
+docker compose --profile s5 up -d --wait
+uv run runtime status <run_id>        # не завис в running; queued/waiting_hitl/completed
+```
+
+**Структурные JSON-логи.** Логи пишутся через `structlog`; stdlib-логи `uvicorn*`/`alembic`/`sqlalchemy.engine` и сторонних библиотек проходят тот же processor chain (`ProcessorFormatter`). Процесс пишет по одной JSON-строке на событие в stderr (`docker compose logs`): обязательные поля `timestamp`, `level`, `logger`, `event`, `run_id` (`null` вне Run) и безопасные метаданные (`agent_id`, `tool_name`, `error_code`, `error_type`, `steps`/токены, `hitl_request_id` и т.п.) со стабильными event-ключами. Сообщения/ответы, текст задач, содержимое заметок, аргументы/результаты Tool, секреты и тексты исключений в логи не попадают (для исключений пишется только `exception_type`).
+
+```powershell
+docker compose --profile s5 logs --no-color agent-runtime | Select-String "<run_id>"
+# {"timestamp":"2026-...Z","level":"info","logger":"agent_runtime.application.run_service","event":"run_submitted","run_id":"...","agent_id":"default","created":true,"status":"queued"}
+```
+
+**Мини-eval (`pytest -m llm`).** `tests/llm/test_live_deepseek.py` содержит 4 фиксированные задачи по демо-заметкам (`books`, `travel`, `recipes`, `all-notes`). Для каждой проверяются: `completed` Run, вызов ожидаемого инструмента чтения (`read_text_file` в audit `tool.called`), валидный по `NOTES_OUTPUT_SCHEMA` `output`, точные цитаты из разрешённых файлов заметок и ненулевой usage. Без `LLM_API_KEY` или при `LLM_BASE_URL` на локальный stub тесты пропускаются; сбор (`uv run pytest --collect-only -m llm`) работает без ключа. Для прогона поднимите `--profile s5` с живым DeepSeek в `.env` и заведённым `agent.profile.default` (раздел 3.2), затем `uv run pytest -m llm`.
 
 ## 5. Сценарий B — без ключа DeepSeek (scripted stub)
 
@@ -906,8 +944,9 @@ uv run pytest -m e2e tests/e2e/test_s3_ledger.py
 | `GET` | `/ready` | готовность Postgres + Nacos + MCP-серверов, выбранных профилем контейнера (`mcp_<server_id>`), `503` если что-то недоступно |
 | `POST` | `/runs` `{agent_id?, task, idempotency_key}` | создать Task/Run: `202` новый, `200` повторный ключ в рамках агента, `422` невалидный `agent_id`/`task`, `503` `nacos_unavailable`/`mcp_server_unavailable` или структурированная ошибка конфигурации (`agent_profile_not_found`/`agent_profile_invalid`/`output_schema_invalid`/`prompt_not_found`/`skill_not_found`/`prompt_variable_missing`/`skill_invalid`) |
 | `GET` | `/runs/{run_id}` | `agent_id`, статус, `output` (валидированный JSON-объект по `output_schema`), `usage`, `error` |
+| `POST` | `/runs/{run_id}/cancel` | отменить `queued`/`running`/`waiting_hitl` Run: `200` с обновлённым Run (`status=cancelled`), pending HITL → `cancelled`, Lease освобождён, audit `run.cancelled`; `404` неизвестный, `409` уже терминальный, `422` невалидный UUID |
 | `GET` | `/runs/{run_id}/audit` | упорядоченная цепочка Audit event Run |
-| `GET` | `/hitl?status=pending` | очередь HITL-запросов (`status`: `pending`/`resolved`/`expired`) |
+| `GET` | `/hitl?status=pending` | очередь HITL-запросов (`status`: `pending`/`resolved`/`expired` + намеренно расширенный `cancelled`) |
 | `POST` | `/hitl/{hitl_id}/resolve` `{approved: bool, comment?}` / `{text: string}` / `{confirmed: bool, comment?}` | однократное kind-специфичное решение: Approval (`approved`), input-required (`text`), verification (`confirmed`); `200` с обновлённой заявкой; `404` неизвестный id, `409` уже решено или истекло, `422` невалидное тело или kind не подходит телу |
 
 Пример через `curl.exe`:
@@ -925,6 +964,7 @@ curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Typ
   -d '{"text":"ответ человека"}'
 curl.exe -s -X POST http://127.0.0.1:8000/hitl/<hitl_id>/resolve -H "Content-Type: application/json" `
   -d '{"confirmed":true,"comment":"ok"}'
+curl.exe -s -X POST http://127.0.0.1:8000/runs/<run_id>/cancel
 curl.exe -s http://127.0.0.1:8000/runs/<run_id>/audit
 ```
 
@@ -937,6 +977,7 @@ CLI — тонкий HTTP-клиент (можно запускать на хо�
 | `runtime health` | проверить `/health` и `/ready` |
 | `runtime run "<текст>" [--key <key>] [--agent <agent_id>]` | отправить Task и напечатать `run_id`/`status` |
 | `runtime status <run_id>` | показать JSON Run |
+| `runtime cancel <run_id>` | отменить Run (`POST /runs/{run_id}/cancel`; `409` для терминального → код возврата 1) |
 | `runtime audit <run_id>` | показать цепочку Audit event |
 | `runtime inbox` | показать pending HITL-очередь |
 | `runtime approve <hitl_id> [--comment <text>]` | одобрить Approval (однократно; повтор/истечение → код возврата 1) |
@@ -959,7 +1000,7 @@ uv run ruff format --check .
 uv run pyright
 uv run pytest                 # детерминированные unit-тесты по умолчанию, без сети/DeepSeek/Docker/Langfuse
 uv run pytest -m e2e          # e2e-тесты против поднятого s2.5/s5-стенда (со stub)
-uv run pytest -m llm          # живой DeepSeek; пропускается без LLM_API_KEY
+uv run pytest -m llm          # мини-eval на живом DeepSeek (4 фиксированные задачи); пропускается без LLM_API_KEY
 uv run pytest -m tracing      # живой Langfuse Cloud; пропускается без LANGFUSE_* и флага
 ```
 
@@ -973,6 +1014,8 @@ S4b Input-required и Post-action verification (`tests/e2e/test_s4_input_verific
 
 S5b «трейсинг выключен» (`tests/e2e/test_s5_tracing.py`, профиль `s5` или `s2.5` с `LANGFUSE_TRACING_ENABLED=false` или пустыми ключами и scripted stub): `/health` `200`, Run проходит и завершается `completed` с валидным `NotesReport`; детерминированные unit-тесты `tests/unit/test_tracing.py` покрывают disabled/missing-keys/invalid-host, content suppression/capture, атрибуты и HITL/Ledger-спаны (включая восстановление истёкшего HITL), ошибки экспорта и shutdown; опциональный `tests/tracing/test_live_langfuse.py` (`pytest -m tracing`) проверяет живой Langfuse Cloud (read Run и, при stub + memory MCP, HITL approval/verification).
 
+S5c отмена, shutdown и логи (`tests/e2e/test_s5_cancel.py`, профиль `s5` или `s2.5` со scripted stub): отмена `waiting_hitl` Run (pending HITL → `cancelled`, поздний `resolve` → `409`, audit `run.cancelled`), отмена `running` Run во время заблокированного ответа stub (воркер прерывает шаг и не перезаписывает `cancelled`), CLI `runtime cancel`, логи контейнера — JSON-строки с `run_id` без текста задачи/секретов; unit-тесты `tests/unit/test_logging.py`, `tests/unit/test_runs_api.py` (cancel queued/running/waiting_hitl, Lease, 409/404/422), `tests/unit/test_cli.py` (`cancel`), `tests/unit/test_run_worker.py` (отмена in-flight Run и graceful shutdown), `tests/unit/test_tool_gate_ledger.py` (освобождение Lease) и `tests/unit/test_a2a_service.py` (`CancelTask`); `pytest -m llm` — 4 фиксированные живые задачи DeepSeek.
+
 ## 10. Остановка и сброс
 
 ```powershell
@@ -981,6 +1024,9 @@ docker compose --profile s2.5 down
 
 # Полный сброс: удалить контейнеры, сети и тома pgdata/memory-data/nacos-data
 docker compose --profile s2.5 down -v
+
+# То же для финального стенда S5 (README.md, «Быстрый старт S5»)
+docker compose --profile s5 down -v
 ```
 
 ## 11. Куда смотреть дальше
@@ -995,4 +1041,5 @@ docker compose --profile s2.5 down -v
 - Input-required (`ask_human`) и Post-action verification (receipt, confirm/reject, TTL, рестарт без дублей): [ADR 0014](docs/adr/0014-input-required-and-post-action-verification.md) (GUIDE.md, разделы 4.2, 4.5 и 8).
 - Бюджеты Run (`budget_exceeded`, `budget.exceeded`, usage по ходу Run, лимиты из env/API/CLI): [ADR 0015](docs/adr/0015-run-budget-enforcement.md) (GUIDE.md, разделы 4.1 и 11).
 - Трейсинг Langfuse (OTLP/HTTP, порт `Tracing`, content suppression, HITL/tool-спаны, изоляция сбоев): [ADR 0016](docs/adr/0016-langfuse-otel-tracing.md) (GUIDE.md, раздел 4.6).
-- Дальше: resume родителя при HITL-делегировании, S5 отмена Run и мини-eval.
+- Отмена Run, graceful shutdown, JSON-логи и мини-eval: [ADR 0017](docs/adr/0017-run-cancellation-graceful-shutdown-json-logs.md) (GUIDE.md, раздел 4.7).
+- Дальше (post-MVP): resume родителя при HITL-делегировании, Temporal-адаптер durable-слоя.

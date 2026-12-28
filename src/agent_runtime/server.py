@@ -9,6 +9,7 @@ import uvicorn
 
 from agent_runtime.composition import build_runtime
 from agent_runtime.infrastructure.config import Settings, load_settings
+from agent_runtime.infrastructure.logging import configure_json_logging
 
 API_PORT = 8000
 
@@ -24,10 +25,12 @@ class _SignalledServer(uvicorn.Server):
 async def _serve(settings: Settings) -> None:
     runtime = build_runtime(settings)
     api_server = _SignalledServer(
-        uvicorn.Config(runtime.build_api_app(), host="0.0.0.0", port=API_PORT)
+        uvicorn.Config(runtime.build_api_app(), host="0.0.0.0", port=API_PORT, log_config=None)
     )
     a2a_server = _SignalledServer(
-        uvicorn.Config(runtime.build_a2a_app(), host="0.0.0.0", port=settings.a2a_port)
+        uvicorn.Config(
+            runtime.build_a2a_app(), host="0.0.0.0", port=settings.a2a_port, log_config=None
+        )
     )
     tasks = [
         asyncio.create_task(api_server.serve(), name="api-server"),
@@ -53,6 +56,7 @@ async def _serve(settings: Settings) -> None:
 
 def main() -> None:
     """Load settings and serve both ASGI applications until shutdown."""
+    configure_json_logging()
     asyncio.run(_serve(load_settings()))
 
 

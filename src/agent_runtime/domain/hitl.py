@@ -29,17 +29,19 @@ class HitlStatus(StrEnum):
     PENDING = "pending"
     RESOLVED = "resolved"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
     @property
     def is_terminal(self) -> bool:
         """Whether no further transition is possible from this status."""
-        return self in (HitlStatus.RESOLVED, HitlStatus.EXPIRED)
+        return self in (HitlStatus.RESOLVED, HitlStatus.EXPIRED, HitlStatus.CANCELLED)
 
 
 _HITL_TRANSITIONS: dict[HitlStatus, frozenset[HitlStatus]] = {
-    HitlStatus.PENDING: frozenset({HitlStatus.RESOLVED, HitlStatus.EXPIRED}),
+    HitlStatus.PENDING: frozenset({HitlStatus.RESOLVED, HitlStatus.EXPIRED, HitlStatus.CANCELLED}),
     HitlStatus.RESOLVED: frozenset(),
     HitlStatus.EXPIRED: frozenset(),
+    HitlStatus.CANCELLED: frozenset(),
 }
 
 
@@ -98,6 +100,7 @@ class HitlResolutionVerdict(StrEnum):
     UNSUPPORTED_REQUEST = "unsupported_request"
     ALREADY_RESOLVED = "already_resolved"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class HitlDecision(StrEnum):
@@ -117,6 +120,7 @@ class HitlWaitOutcome(StrEnum):
     ANSWERED = "answered"
     CONFIRMED = "confirmed"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class VerificationReason(StrEnum):
@@ -196,6 +200,8 @@ def resolution_verdict(
         return HitlResolutionVerdict.UNSUPPORTED_REQUEST
     if request.status is HitlStatus.RESOLVED:
         return HitlResolutionVerdict.ALREADY_RESOLVED
+    if request.status is HitlStatus.CANCELLED:
+        return HitlResolutionVerdict.CANCELLED
     if request.status is HitlStatus.EXPIRED or is_hitl_expired(request, now=now):
         return HitlResolutionVerdict.EXPIRED
     return HitlResolutionVerdict.ALLOWED

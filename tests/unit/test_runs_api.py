@@ -11,6 +11,7 @@ from tests.support.fakes import (
     FakeClock,
     InMemoryAuditRepository,
     InMemoryHitlRepository,
+    InMemoryLedgerRepository,
     InMemoryRunRepository,
     SequentialIdGenerator,
     make_test_config_source,
@@ -32,6 +33,7 @@ from tests.support.fixtures import (
 from agent_runtime.api.app import build_app
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.hitl_service import HitlService
+from agent_runtime.application.ledger_service import LedgerService
 from agent_runtime.application.ports import ConfigDocument
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.audit import AuditEventType
@@ -81,10 +83,12 @@ class ApiHarness:
         self.clock = FakeClock()
         self.hitl_repository = InMemoryHitlRepository()
         self.audit_repository = InMemoryAuditRepository()
+        self.ledger_repository = InMemoryLedgerRepository()
         self.repository = InMemoryRunRepository(
             self.clock,
             hitl_repository=self.hitl_repository,
             audit_repository=self.audit_repository,
+            ledger_repository=self.ledger_repository,
         )
         self.ids = SequentialIdGenerator()
         self.audit_service = AuditService(self.audit_repository, self.clock)
@@ -105,6 +109,7 @@ class ApiHarness:
             make_test_resolver(self.config_source),
             TEST_AGENT_ID,
             default_budget=default_budget,
+            hitl=self.hitl_service,
         )
         self.probe = StubReadinessProbe(checks or {"database": True, "mcp": True})
         self.app: FastAPI = build_app(
@@ -747,6 +752,142 @@ async def test_missing_or_invalid_agent_profile_returns_structured_503() -> None
     assert TEST_PROMPT_KEY in missing_prompt.json()["error"]["message"]
     assert harness.repository.runs_by_id == {}
     assert harness.audit_repository.events == []
+
+
+async def test_cancel_queued_run_returns_cancelled_run_and_audit_event() -> None:
+    harness = ApiHarness()
+
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "cancel-queued-key"}
+        )
+        run_id = created.json()["run_id"]
+        cancelled = await client.post(f"/runs/{run_id}/cancel")
+        fetched = await client.get(f"/runs/{run_id}")
+
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["run_id"] == run_id
+    assert body["status"] == "cancelled"
+    assert body["output"] is None
+    assert body["error"] is None
+    assert body["finished_at"] is not None
+    assert fetched.json()["status"] == "cancelled"
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.RUN_CREATED,
+        AuditEventType.RUN_CANCELLED,
+    ]
+    event = harness.audit_repository.events[-1]
+    assert event.actor == "user"
+    assert event.run_id == run_id
+    assert event.task_id == "cancel-queued-key"
+    assert event.payload["status"] == "cancelled"
+
+
+async def test_cancel_waiting_hitl_run_closes_pending_requests() -> None:
+    harness = ApiHarness()
+    run_id, hitl_id = await _waiting_approval(harness, key="cancel-hitl-key")
+
+    async with harness.client() as client:
+        cancelled = await client.post(f"/runs/{run_id}/cancel")
+        pending = await client.get("/hitl", params={"status": "pending"})
+        closed = await client.get("/hitl", params={"status": "cancelled"})
+        late_resolve = await client.post(f"/hitl/{hitl_id}/resolve", json={"approved": True})
+
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    assert pending.json() == []
+    assert [item["id"] for item in closed.json()] == [hitl_id]
+    assert closed.json()[0]["status"] == "cancelled"
+    assert late_resolve.status_code == 409
+    stored = harness.hitl_repository.requests[hitl_id]
+    assert stored.status.value == "cancelled"
+    assert stored.resolved_at is not None
+
+
+async def test_cancel_running_run_releases_claimed_ledger_lease() -> None:
+    harness = ApiHarness()
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Save Dune", "idempotency_key": "cancel-running-key"}
+        )
+        run_id = RunId(created.json()["run_id"])
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
+        ledger_service = LedgerService(
+            harness.ledger_repository, harness.audit_service, harness.clock, harness.ids
+        )
+        claim = await ledger_service.claim(
+            run_id=run_id,
+            task_id="cancel-running-key",
+            tool_name="create_entities",
+            args={"entities": [{"name": "Dune"}]},
+        )
+        assert claim.owner_id is not None
+        key = claim.entry.idempotency_key
+        owner = claim.owner_id
+
+        cancelled = await client.post(f"/runs/{run_id}/cancel")
+
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    entry = harness.ledger_repository.entries[key]
+    assert entry.status.value == "claimed"
+    assert entry.owner_id is None
+    assert entry.lease_expires_at is not None
+    assert entry.lease_expires_at <= harness.clock.now()
+    # The released Lease is immediately take-overable with a new attempt.
+    takeover = await harness.ledger_repository.takeover(
+        idempotency_key=key,
+        run_id=run_id,
+        task_id="cancel-running-key",
+        tool_name="create_entities",
+        args_hash=entry.args_hash,
+        owner_id=type(owner)("new-owner"),
+        now=harness.clock.now(),
+        lease_expires_at=harness.clock.now() + timedelta(seconds=60),
+    )
+    assert takeover is not None
+    assert takeover.attempt == 2
+
+
+async def test_cancel_terminal_or_unknown_run_returns_409_404_422() -> None:
+    harness = ApiHarness()
+    async with harness.client() as client:
+        created = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "cancel-terminal-key"}
+        )
+        run_id = RunId(created.json()["run_id"])
+        await harness.repository.claim_next_queued(agent_id=TEST_AGENT_ID)
+        finished = datetime(2026, 12, 27, 12, 5, 0, tzinfo=UTC)
+        await harness.repository.complete(
+            run_id,
+            output=VALID_OUTPUT,
+            message_history=[],
+            usage=RunUsage(steps=1, input_tokens=10, output_tokens=2, started_at=finished),
+            finished_at=finished,
+        )
+        terminal = await client.post(f"/runs/{run_id}/cancel")
+        unknown = await client.post("/runs/00000000-0000-4000-8000-999999999999/cancel")
+        malformed = await client.post("/runs/not-a-uuid/cancel")
+
+        second_created = await client.post(
+            "/runs", json={"task": "Read notes", "idempotency_key": "cancel-twice-key"}
+        )
+        second_id = second_created.json()["run_id"]
+        first_cancel = await client.post(f"/runs/{second_id}/cancel")
+        second_cancel = await client.post(f"/runs/{second_id}/cancel")
+
+    assert terminal.status_code == 409
+    assert unknown.status_code == 404
+    assert malformed.status_code == 422
+    assert first_cancel.status_code == 200
+    assert second_cancel.status_code == 409
+    cancelled_events = [
+        event
+        for event in harness.audit_repository.events
+        if event.event_type is AuditEventType.RUN_CANCELLED
+    ]
+    assert len(cancelled_events) == 1
 
 
 async def test_hitl_endpoint_returns_pending_queue_and_rejects_unknown_status() -> None:

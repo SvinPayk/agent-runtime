@@ -1,11 +1,11 @@
 """Composition root: the single place that wires settings, adapters and the HTTP/A2A apps."""
 
 import asyncio
-import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 
+import structlog
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -55,7 +55,7 @@ from agent_runtime.infrastructure.write_verifier import (
     PydanticAIMcpReadCaller,
 )
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 WORKER_SHUTDOWN_TIMEOUT_S = 10.0
 TRACING_SHUTDOWN_TIMEOUT_MS = 3000
@@ -125,6 +125,7 @@ class Runtime:
             try:
                 yield
             finally:
+                logger.info("runtime_shutdown_started", agent_id=str(self.agent_id))
                 stop_event.set()
                 try:
                     await asyncio.wait_for(
@@ -141,11 +142,17 @@ class Runtime:
                         ),
                         timeout=TRACING_SHUTDOWN_WAIT_S,
                     )
-                except Exception:
-                    logger.warning("Tracing shutdown did not finish cleanly")
+                except Exception as exc:
+                    event = (
+                        "tracing_shutdown_timed_out"
+                        if isinstance(exc, TimeoutError)
+                        else "tracing_shutdown_failed"
+                    )
+                    logger.warning(event, error_type=type(exc).__name__)
                 await self.engine.dispose()
                 await self.nacos_source.aclose()
                 await self.agent_registry.aclose()
+                logger.info("runtime_shutdown_completed", agent_id=str(self.agent_id))
 
         return lifespan
 
@@ -158,8 +165,8 @@ def build_runtime(resolved: Settings) -> Runtime:
     except BaseException:
         try:
             tracing_runtime.shutdown(TRACING_SHUTDOWN_TIMEOUT_MS)
-        except Exception:
-            logger.warning("Tracing shutdown did not finish cleanly")
+        except Exception as exc:
+            logger.warning("tracing_shutdown_failed", error_type=type(exc).__name__)
         raise
 
 
@@ -261,6 +268,7 @@ def _build_runtime(resolved: Settings, tracing_runtime: TracingRuntime) -> Runti
             max_tokens=resolved.run_budget_max_tokens,
             max_wall_clock_s=resolved.run_budget_max_wall_clock_s,
         ),
+        hitl=hitl_service,
     )
     a2a_service = A2AService(
         run_service=run_service,

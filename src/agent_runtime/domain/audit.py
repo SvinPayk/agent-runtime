@@ -12,6 +12,7 @@ class AuditEventType(StrEnum):
     """Event types written to the append-only audit chain."""
 
     RUN_CREATED = "run.created"
+    RUN_CANCELLED = "run.cancelled"
     POLICY_DENIED = "policy.denied"
     POLICY_APPROVAL_REQUIRED = "policy.approval_required"
     HITL_REQUESTED = "hitl.requested"

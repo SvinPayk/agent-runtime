@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from datetime import datetime
 
+import structlog
+
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     HitlConflictError,
@@ -45,6 +47,15 @@ from agent_runtime.domain.hitl import (
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, VerificationResult
 from agent_runtime.domain.runs import Run, RunId
+
+logger = structlog.get_logger(__name__)
+
+_DECISION_WAIT_OUTCOME: dict[HitlDecision, HitlWaitOutcome] = {
+    HitlDecision.APPROVED: HitlWaitOutcome.APPROVED,
+    HitlDecision.REJECTED: HitlWaitOutcome.REJECTED,
+    HitlDecision.ANSWERED: HitlWaitOutcome.ANSWERED,
+    HitlDecision.CONFIRMED: HitlWaitOutcome.CONFIRMED,
+}
 
 
 class HitlService:
@@ -175,6 +186,19 @@ class HitlService:
     async def list_for_run(self, run_id: RunId) -> list[HitlRequest]:
         """Return every HITL request of a Run, oldest first."""
         return await self._repository.list_by_run(run_id)
+
+    async def record_cancelled_waits(self, *, run: Run, cancelled_at: datetime) -> None:
+        """Record hitl.wait spans with outcome cancelled for HITL closed by Run cancellation."""
+        requests = await self._repository.list_by_run(run.id)
+        for request in requests:
+            if request.status is not HitlStatus.CANCELLED:
+                continue
+            self._record_wait_span(
+                run=run,
+                request=request,
+                outcome=HitlWaitOutcome.CANCELLED,
+                end_time=request.resolved_at or cancelled_at,
+            )
 
     async def resolve_approval(
         self,
@@ -318,6 +342,8 @@ class HitlService:
             )
         if result is HitlResolutionVerdict.ALREADY_RESOLVED:
             raise HitlConflictError()
+        if result is HitlResolutionVerdict.CANCELLED:
+            raise HitlConflictError(f"HITL request {hitl_id} was cancelled with its Run")
         if result is HitlResolutionVerdict.EXPIRED:
             await self._expire_on_resolve(hitl_id, now=resolved_now)
             raise HitlExpiredError(hitl_id)
@@ -356,8 +382,15 @@ class HitlService:
         self._record_wait_span(
             run=run,
             request=resolved,
-            outcome=HitlWaitOutcome(decision.value),
+            outcome=_DECISION_WAIT_OUTCOME[decision],
             end_time=resolved.resolved_at or resolved_now,
+        )
+        logger.info(
+            "hitl_resolved",
+            run_id=str(resolved.run_id),
+            hitl_request_id=str(resolved.id),
+            kind=resolved.kind.value,
+            decision=decision.value,
         )
         return resolved
 
@@ -385,6 +418,12 @@ class HitlService:
             request=request,
         )
         await self._fail_waiting_run(request=request, now=now)
+        logger.info(
+            "hitl_expired",
+            run_id=str(request.run_id),
+            hitl_request_id=str(request.id),
+            kind=request.kind.value,
+        )
 
     async def _recover_expired_waiting_runs(self, *, now: datetime) -> None:
         for run in await self._runs.list_waiting_hitl_with_expired_hitl():
@@ -461,7 +500,13 @@ class HitlService:
                 ),
                 start_time=created_at,
                 end_time=created_at,
-                trace_key=str(run_id),
+                trace_key=run_id,
+            )
+            logger.info(
+                "hitl_requested",
+                run_id=str(run_id),
+                hitl_request_id=str(request.id),
+                kind=request.kind.value,
             )
         return request, created
 
@@ -487,7 +532,7 @@ class HitlService:
             attributes=attributes,
             start_time=request.created_at,
             end_time=end_time,
-            trace_key=str(request.run_id),
+            trace_key=request.run_id,
         )
 
 

@@ -30,6 +30,7 @@ from agent_runtime.application.errors import (
     HitlInvalidResolutionError,
     HitlNotFoundError,
     HitlUnsupportedKindError,
+    RunNotCancellableError,
     RunNotFoundError,
 )
 from agent_runtime.application.hitl_service import HitlService
@@ -142,6 +143,25 @@ def build_app(
             run = await run_service.get(RunId(str(run_id)))
         except RunNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Run not found") from exc
+        return RunResponse.from_run(run)
+
+    @app.post(
+        "/runs/{run_id}/cancel",
+        response_model=RunResponse,
+        responses={
+            404: {"description": "Run not found"},
+            409: {"description": "Run is already terminal and cannot be cancelled"},
+        },
+        tags=["runs"],
+    )
+    async def cancel_run(run_id: UUID) -> RunResponse:
+        """Cancel a queued, running or waiting HITL Run and close its pending HITL requests."""
+        try:
+            run = await run_service.cancel(RunId(str(run_id)))
+        except RunNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Run not found") from exc
+        except RunNotCancellableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return RunResponse.from_run(run)
 
     @app.get(

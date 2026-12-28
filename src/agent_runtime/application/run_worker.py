@@ -1,19 +1,24 @@
 """RunWorker: the single background worker that executes queued Runs."""
 
 import asyncio
-import logging
+import contextlib
+from collections.abc import Coroutine
 from dataclasses import replace
 from datetime import datetime
+
+import structlog
 
 from agent_runtime.application.audit_service import AuditService
 from agent_runtime.application.errors import (
     AgentExecutionError,
     ConfigurationUnavailableError,
+    RunStateConflictError,
 )
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.ports import (
     AgentBudgetExceededOutcome,
     AgentPausedOutcome,
+    AgentResult,
     AgentResume,
     AgentRunner,
     AgentTask,
@@ -24,10 +29,10 @@ from agent_runtime.application.ports import (
 from agent_runtime.domain.agent_config import AgentId, ProfileSnapshot
 from agent_runtime.domain.budgets import RunUsage, wall_clock_elapsed_s
 from agent_runtime.domain.errors import RunError
-from agent_runtime.domain.runs import JsonValue, Run, RunId
+from agent_runtime.domain.runs import JsonValue, Run, RunId, RunStatus
 from agent_runtime.domain.tools import ToolSelection
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class _RunUsageProgress:
@@ -47,11 +52,17 @@ class _RunUsageProgress:
         self._clock = clock
 
     async def record(self, usage: RunUsage) -> None:
-        await self._repository.update_usage(
-            self._run_id,
-            usage=replace(usage, started_at=self._started_at),
-            updated_at=self._clock.now(),
-        )
+        try:
+            await self._repository.update_usage(
+                self._run_id,
+                usage=replace(usage, started_at=self._started_at),
+                updated_at=self._clock.now(),
+            )
+        except RunStateConflictError:
+            # Best-effort live usage must never turn a concurrent cancellation/terminal
+            # transition into an unexpected runner failure; the worker observes the durable
+            # Run status and owns the cancellation path.
+            return
 
 
 def _execution_error_details(
@@ -76,13 +87,17 @@ class RunWorker:
         hitl: HitlService,
         audit: AuditService,
         poll_interval_s: float = 0.25,
+        cancel_poll_interval_s: float = 0.25,
     ) -> None:
+        if cancel_poll_interval_s <= 0:
+            raise ValueError("cancel_poll_interval_s must be positive")
         self._repository = repository
         self._runner = runner
         self._clock = clock
         self._config_source = config_source
         self._agent_id = agent_id
         self._poll_interval_s = poll_interval_s
+        self._cancel_poll_interval_s = cancel_poll_interval_s
         self._hitl = hitl
         self._audit = audit
         self._recovered = False
@@ -108,6 +123,12 @@ class RunWorker:
             resumed = run is not None
         if run is None:
             return False
+        logger.info(
+            "run_claimed",
+            run_id=str(run.id),
+            agent_id=str(run.agent_id),
+            resumed=resumed,
+        )
 
         started_at = self._clock.now()
         usage_started_at = (
@@ -131,42 +152,141 @@ class RunWorker:
             if resumed:
                 decisions = await self._hitl.resolved_approval_decisions(run.id)
                 call_decisions = await self._hitl.resolved_call_decisions(run.id)
-                outcome = await self._runner.resume(
-                    task,
-                    AgentResume(
-                        conversation=run.conversation,
-                        message_history=run.message_history,
-                        decisions=decisions,
-                        call_decisions=call_decisions,
+                outcome = await self._execute_agent(
+                    run,
+                    self._runner.resume(
+                        task,
+                        AgentResume(
+                            conversation=run.conversation,
+                            message_history=run.message_history,
+                            decisions=decisions,
+                            call_decisions=call_decisions,
+                        ),
                     ),
                 )
             else:
-                outcome = await self._runner.run(task)
+                outcome = await self._execute_agent(run, self._runner.run(task))
         except asyncio.CancelledError:
             await self._requeue_after_cancel(run, resumed=resumed)
             raise
         except (AgentExecutionError, ConfigurationUnavailableError) as exc:
             message_history, usage = _execution_error_details(exc)
-            await self._fail(
-                run,
-                error=RunError(code=exc.code, message=exc.message),
-                started_at=usage_started_at,
-                message_history=message_history,
-                usage=usage,
-            )
+            try:
+                await self._fail(
+                    run,
+                    error=RunError(code=exc.code, message=exc.message),
+                    started_at=usage_started_at,
+                    message_history=message_history,
+                    usage=usage,
+                )
+            except RunStateConflictError:
+                if await self._handle_cancelled_conflict(run.id):
+                    return True
+                raise
             return True
         except Exception as exc:
-            logger.exception("Unexpected agent runner failure", extra={"run_id": run.id})
-            await self._fail(
-                run,
-                error=RunError(
-                    code="internal_error",
-                    message=f"Unexpected runtime error: {type(exc).__name__}",
-                ),
-                started_at=usage_started_at,
+            logger.error(
+                "run_failed_unexpected",
+                run_id=str(run.id),
+                error_type=type(exc).__name__,
             )
+            try:
+                await self._fail(
+                    run,
+                    error=RunError(
+                        code="internal_error",
+                        message=f"Unexpected runtime error: {type(exc).__name__}",
+                    ),
+                    started_at=usage_started_at,
+                )
+            except RunStateConflictError:
+                if await self._handle_cancelled_conflict(run.id):
+                    return True
+                raise
             return True
 
+        if outcome is None:
+            return True
+
+        try:
+            return await self._apply_outcome(
+                run,
+                outcome,
+                usage_started_at=usage_started_at,
+            )
+        except RunStateConflictError:
+            if await self._handle_cancelled_conflict(
+                run.id, log_event="run_cancelled_before_persist"
+            ):
+                return True
+            raise
+
+    async def _execute_agent(
+        self, run: Run, coroutine: Coroutine[object, object, AgentResult]
+    ) -> AgentResult | None:
+        """Run the agent while watching durable Run state; return None if cancelled."""
+        if await self._run_was_cancelled(run.id):
+            coroutine.close()
+            logger.info("run_cancelled_before_start", run_id=str(run.id))
+            return None
+        agent_task: asyncio.Task[AgentResult] = asyncio.create_task(coroutine)
+        try:
+            while True:
+                done, _pending = await asyncio.wait(
+                    {agent_task}, timeout=self._cancel_poll_interval_s
+                )
+                if done:
+                    return await agent_task
+                try:
+                    status = await self._repository.get_status(run.id)
+                except Exception as exc:
+                    logger.error(
+                        "run_cancel_status_check_failed",
+                        run_id=str(run.id),
+                        error_type=type(exc).__name__,
+                    )
+                    continue
+                if status is RunStatus.CANCELLED:
+                    agent_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await agent_task
+                    logger.info("run_cancelled_detected", run_id=str(run.id))
+                    return None
+        except asyncio.CancelledError:
+            if not agent_task.done():
+                agent_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await agent_task
+            raise
+
+    async def _run_was_cancelled(self, run_id: RunId) -> bool:
+        try:
+            return await self._repository.get_status(run_id) is RunStatus.CANCELLED
+        except Exception as exc:
+            logger.error(
+                "run_cancel_status_check_failed",
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
+            )
+            return False
+
+    async def _handle_cancelled_conflict(
+        self, run_id: RunId, *, log_event: str | None = None
+    ) -> bool:
+        """Return True when RunStateConflictError came from a concurrent cancellation."""
+        if not await self._run_was_cancelled(run_id):
+            return False
+        if log_event is not None:
+            logger.info(log_event, run_id=str(run_id))
+        return True
+
+    async def _apply_outcome(
+        self,
+        run: Run,
+        outcome: AgentResult,
+        *,
+        usage_started_at: datetime,
+    ) -> bool:
         if isinstance(outcome, AgentBudgetExceededOutcome):
             stored_usage = replace(outcome.usage, started_at=usage_started_at)
             audit_event = self._audit.budget_exceeded_event(
@@ -186,6 +306,11 @@ class RunWorker:
                 finished_at=self._clock.now(),
                 audit_event=audit_event,
             )
+            logger.info(
+                "run_budget_exceeded",
+                run_id=str(run.id),
+                error_code=outcome.error.code,
+            )
             return True
 
         if isinstance(outcome, AgentPausedOutcome):
@@ -196,6 +321,7 @@ class RunWorker:
                 usage=replace(outcome.usage, started_at=usage_started_at),
                 updated_at=self._clock.now(),
             )
+            logger.info("run_paused", run_id=str(run.id))
             return True
 
         finished_at = self._clock.now()
@@ -205,6 +331,13 @@ class RunWorker:
             message_history=outcome.message_history,
             usage=replace(outcome.usage, started_at=usage_started_at),
             finished_at=finished_at,
+        )
+        logger.info(
+            "run_completed",
+            run_id=str(run.id),
+            steps=outcome.usage.steps,
+            input_tokens=outcome.usage.input_tokens,
+            output_tokens=outcome.usage.output_tokens,
         )
         return True
 
@@ -244,13 +377,18 @@ class RunWorker:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         """Poll queued Runs until stop_event is set, surviving transient poll errors."""
+        logger.info("run_worker_started", agent_id=str(self._agent_id))
         while not stop_event.is_set():
             try:
                 processed = await self.process_next()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("Run worker poll failed")
+            except Exception as exc:
+                logger.error(
+                    "run_worker_poll_failed",
+                    agent_id=str(self._agent_id),
+                    error_type=type(exc).__name__,
+                )
                 processed = False
             if processed:
                 continue
@@ -258,6 +396,7 @@ class RunWorker:
                 await asyncio.wait_for(stop_event.wait(), timeout=self._poll_interval_s)
             except TimeoutError:
                 continue
+        logger.info("run_worker_stopped", agent_id=str(self._agent_id))
 
     async def _fail(
         self,
@@ -281,6 +420,11 @@ class RunWorker:
             usage=replace(resolved_usage, started_at=resolved_started_at),
             finished_at=finished_at,
         )
+        logger.warning(
+            "run_failed",
+            run_id=str(run.id),
+            error_code=error.code,
+        )
 
     async def _requeue_after_cancel(self, run: Run, *, resumed: bool) -> None:
         try:
@@ -288,7 +432,14 @@ class RunWorker:
                 await self._repository.release_resumed(run.id, updated_at=self._clock.now())
             else:
                 await self._repository.requeue(run.id, updated_at=self._clock.now())
-        except Exception:
-            logger.exception(
-                "Failed to release Run after worker cancellation", extra={"run_id": run.id}
+            logger.info(
+                "run_released_after_shutdown",
+                run_id=str(run.id),
+                resumed=resumed,
+            )
+        except Exception as exc:
+            logger.error(
+                "run_release_after_shutdown_failed",
+                run_id=str(run.id),
+                error_type=type(exc).__name__,
             )

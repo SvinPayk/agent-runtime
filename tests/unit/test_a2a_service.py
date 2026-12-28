@@ -18,6 +18,7 @@ from tests.support.fakes import (
 
 from agent_runtime.application.a2a import A2AService
 from agent_runtime.application.audit_service import AuditService
+from agent_runtime.application.errors import RunNotCancellableError, RunNotFoundError
 from agent_runtime.application.hitl_service import HitlService
 from agent_runtime.application.run_service import RunService
 from agent_runtime.domain.agent_config import AgentId
@@ -34,9 +35,9 @@ from agent_runtime.infrastructure.a2a.handler import RunBackedRequestContextBuil
 class _Harness:
     def __init__(self) -> None:
         self.clock = FakeClock()
-        self.repository = InMemoryRunRepository(self.clock)
-        self.ids = SequentialIdGenerator()
         self.audit_repository = InMemoryAuditRepository()
+        self.repository = InMemoryRunRepository(self.clock, audit_repository=self.audit_repository)
+        self.ids = SequentialIdGenerator()
         self.audit = AuditService(self.audit_repository, self.clock)
         self.hitl = HitlService(
             InMemoryHitlRepository(),
@@ -195,6 +196,27 @@ async def test_request_context_builder_extracts_parent_run_id_metadata() -> None
     child = harness.repository.runs_by_id[RunId(context.task_id or "")]
     assert child.parent_run_id == parent.run.id
     assert child.idempotency_key == "child-message-1"
+
+
+async def test_cancel_task_cancels_run_and_rejects_foreign_or_terminal_tasks() -> None:
+    harness = _Harness()
+    submitted = await harness.run_service.submit(
+        task="Read notes", idempotency_key="a2a-cancel-key", agent_id="default"
+    )
+    run_id = submitted.run.id
+
+    cancelled = await harness.service.cancel_task(AgentId("default"), str(run_id))
+
+    assert cancelled.status is RunStatus.CANCELLED
+    assert harness.repository.runs_by_id[run_id].status is RunStatus.CANCELLED
+    assert [event.event_type for event in harness.audit_repository.events] == [
+        AuditEventType.RUN_CREATED,
+        AuditEventType.RUN_CANCELLED,
+    ]
+    with pytest.raises(RunNotFoundError):
+        await harness.service.cancel_task(AgentId("other-agent"), str(run_id))
+    with pytest.raises(RunNotCancellableError):
+        await harness.service.cancel_task(AgentId("default"), str(run_id))
 
 
 async def test_request_context_builder_maps_invalid_parent_run_to_invalid_params() -> None:

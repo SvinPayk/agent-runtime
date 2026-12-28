@@ -34,6 +34,7 @@ from agent_runtime.domain.hitl import (
     VerificationReason,
 )
 from agent_runtime.domain.json import sanitize_json_value, to_json_object
+from agent_runtime.domain.ledger import LedgerStatus
 from agent_runtime.domain.runs import (
     IdempotencyKey,
     JsonValue,
@@ -41,11 +42,16 @@ from agent_runtime.domain.runs import (
     RunDraft,
     RunId,
     RunStatus,
+    statuses_transitioning_to,
 )
 from agent_runtime.infrastructure.json_codec import as_json_value
 from agent_runtime.infrastructure.postgres_audit import insert_audit_event
 from agent_runtime.infrastructure.postgres_hitl import hitl_request_from_row
-from agent_runtime.infrastructure.postgres_tables import hitl_requests_table, runs_table
+from agent_runtime.infrastructure.postgres_tables import (
+    hitl_requests_table,
+    runs_table,
+    tool_ledger_table,
+)
 
 
 def _require_str(value: object, field: str) -> str:
@@ -203,6 +209,71 @@ class PostgresRunRepository:
         async with self._engine.connect() as connection:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_run(row)
+
+    async def get_status(self, run_id: RunId) -> RunStatus | None:
+        """Fetch only the current status of a Run."""
+        stmt = select(runs_table.c.status).where(runs_table.c.id == _uuid(run_id))
+        async with self._engine.connect() as connection:
+            value = (await connection.execute(stmt)).scalar_one_or_none()
+        if not isinstance(value, str):
+            return None
+        return RunStatus(value)
+
+    async def cancel_run(
+        self,
+        run_id: RunId,
+        *,
+        cancelled_at: datetime,
+        audit_event: AuditEventDraft,
+    ) -> Run | None:
+        """Atomically cancel a non-terminal Run, close pending HITL and release Ledger Lease(s)."""
+        cancellable = tuple(
+            status.value for status in statuses_transitioning_to(RunStatus.CANCELLED)
+        )
+        cancel_stmt = (
+            update(runs_table)
+            .where(
+                runs_table.c.id == _uuid(run_id),
+                runs_table.c.status.in_(cancellable),
+            )
+            .values(
+                status=RunStatus.CANCELLED.value,
+                output=None,
+                error=None,
+                updated_at=cancelled_at,
+                finished_at=cancelled_at,
+            )
+            .returning(runs_table)
+        )
+        close_hitl_stmt = (
+            update(hitl_requests_table)
+            .where(
+                hitl_requests_table.c.run_id == _uuid(run_id),
+                hitl_requests_table.c.status == HitlStatus.PENDING.value,
+            )
+            .values(
+                status=HitlStatus.CANCELLED.value,
+                response=None,
+                decided_by=None,
+                resolved_at=cancelled_at,
+            )
+        )
+        release_leases_stmt = (
+            update(tool_ledger_table)
+            .where(
+                tool_ledger_table.c.run_id == _uuid(run_id),
+                tool_ledger_table.c.status == LedgerStatus.CLAIMED.value,
+            )
+            .values(owner_id=None, lease_expires_at=cancelled_at)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(cancel_stmt)).mappings().one_or_none()
+            if row is None:
+                return None
+            await connection.execute(close_hitl_stmt)
+            await connection.execute(release_leases_stmt)
+            await insert_audit_event(connection, audit_event)
+        return _row_to_run(row)
 
     async def get_by_idempotency_key(
         self, *, agent_id: AgentId, idempotency_key: IdempotencyKey
