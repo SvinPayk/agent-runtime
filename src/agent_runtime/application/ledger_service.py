@@ -185,6 +185,14 @@ class LedgerService:
             )
         return renewed
 
+    async def release_lease(self, *, idempotency_key: LedgerKey, owner_id: LeaseOwnerId) -> None:
+        """Release a claimed Lease so it expires immediately and its owner can no longer mutate."""
+        await self._repository.release_lease(
+            idempotency_key=idempotency_key,
+            owner_id=owner_id,
+            released_at=self._clock.now(),
+        )
+
     async def complete(
         self,
         *,

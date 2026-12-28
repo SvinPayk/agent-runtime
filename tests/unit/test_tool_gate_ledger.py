@@ -513,6 +513,51 @@ async def test_slow_invocation_heartbeat_prevents_lease_takeover() -> None:
     assert row.run_id == RUN_A
 
 
+async def test_cancelled_write_releases_lease_for_immediate_takeover() -> None:
+    clock = FakeClock(tick_s=0)
+    h = LedgerGateHarness(clock=clock)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_invoke() -> object:
+        started.set()
+        await release.wait()
+        return dict(RESULT)
+
+    task = asyncio.create_task(
+        h.gate.execute_write(
+            run_id=RUN_A,
+            task_id=TASK_ID,
+            tool_name="write_tool",
+            args=ARGS,
+            invoke=slow_invoke,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    row = next(iter(h.ledger_repository.entries.values()))
+    assert row.status is LedgerStatus.CLAIMED
+    assert row.owner_id is None
+    assert row.lease_expires_at == clock.now()
+    clock.advance(timedelta(seconds=1))
+    takeover = await h.ledger_repository.takeover(
+        idempotency_key=row.idempotency_key,
+        run_id=RUN_B,
+        task_id=TASK_ID,
+        tool_name="write_tool",
+        args_hash=row.args_hash,
+        owner_id=LeaseOwnerId("new-owner"),
+        now=h.clock.now(),
+        lease_expires_at=h.clock.now() + timedelta(seconds=60),
+    )
+    assert takeover is not None
+    assert takeover.attempt == 2
+    assert h.ledger_repository.entries[row.idempotency_key].owner_id == LeaseOwnerId("new-owner")
+
+
 async def test_heartbeat_task_is_cancelled_after_write_completes() -> None:
     h = LedgerGateHarness(lease_ttl=timedelta(milliseconds=50))
 

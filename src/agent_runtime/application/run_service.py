@@ -1,10 +1,15 @@
 """RunService: submit Tasks idempotently per agent and read Runs."""
 
+import logging
 from dataclasses import dataclass
 
 from agent_runtime.application.agent_config import AgentConfigResolver
 from agent_runtime.application.audit_service import AuditService
-from agent_runtime.application.errors import ConfigurationUnavailableError, RunNotFoundError
+from agent_runtime.application.errors import (
+    ConfigurationUnavailableError,
+    RunNotCancellableError,
+    RunNotFoundError,
+)
 from agent_runtime.application.ports import Clock, ConfigurationSource, IdGenerator, RunRepository
 from agent_runtime.domain.agent_config import AgentId, parse_agent_id
 from agent_runtime.domain.budgets import RunBudget
@@ -16,6 +21,8 @@ from agent_runtime.domain.runs import (
     parse_parent_run_id,
     parse_task,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +98,15 @@ class RunService:
         run, created = await self._repository.create_if_absent(draft)
         if created:
             await self._audit.record_run_created(run)
+        logger.info(
+            "run_submitted",
+            extra={
+                "run_id": str(run.id),
+                "agent_id": str(run.agent_id),
+                "created_new": created,
+                "status": run.status.value,
+            },
+        )
         return SubmitResult(run=run, created=created)
 
     async def get(self, run_id: RunId) -> Run:
@@ -99,3 +115,22 @@ class RunService:
         if run is None:
             raise RunNotFoundError(run_id)
         return run
+
+    async def cancel(self, run_id: RunId) -> Run:
+        """Cancel a non-terminal Run atomically, closing HITL and releasing Ledger Lease(s)."""
+        existing = await self.get(run_id)
+        if existing.status.is_terminal:
+            raise RunNotCancellableError(run_id, existing.status)
+        cancelled_at = self._clock.now()
+        event = self._audit.run_cancelled_event(existing, cancelled_at=cancelled_at)
+        cancelled = await self._repository.cancel_run(
+            run_id, cancelled_at=cancelled_at, audit_event=event
+        )
+        if cancelled is None:
+            current = await self.get(run_id)
+            raise RunNotCancellableError(run_id, current.status)
+        logger.info(
+            "run_cancelled",
+            extra={"run_id": str(run_id), "status": cancelled.status.value},
+        )
+        return cancelled

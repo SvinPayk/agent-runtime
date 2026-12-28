@@ -154,6 +154,27 @@ def status(
 
 
 @app.command()
+def cancel(
+    run_id: Annotated[str, typer.Argument(help="Run id returned by `runtime run`.")],
+    base_url: UrlOption = DEFAULT_BASE_URL,
+) -> None:
+    """Cancel a queued, running or waiting HitL Run via POST /runs/{run_id}/cancel."""
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            response = client.post(f"/runs/{run_id}/cancel")
+    except httpx.HTTPError as exc:
+        typer.echo(f"Agent Runtime is unreachable at {base}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if response.status_code != 200:
+        _echo_http_error("cancel Run", response)
+        raise typer.Exit(code=1)
+
+    typer.echo(json.dumps(response.json(), ensure_ascii=False, indent=2))
+
+
+@app.command()
 def audit(
     run_id: Annotated[str, typer.Argument(help="Run id returned by `runtime run`.")],
     base_url: UrlOption = DEFAULT_BASE_URL,

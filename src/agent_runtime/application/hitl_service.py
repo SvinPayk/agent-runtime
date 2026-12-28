@@ -1,5 +1,6 @@
 """HitlService: creates, resolves and expires durable HITL requests."""
 
+import logging
 from collections.abc import Mapping
 from datetime import datetime
 
@@ -45,6 +46,8 @@ from agent_runtime.domain.hitl import (
 from agent_runtime.domain.json import JsonValue, sanitize_json_object
 from agent_runtime.domain.ledger import LedgerKey, VerificationResult
 from agent_runtime.domain.runs import Run, RunId
+
+logger = logging.getLogger(__name__)
 
 
 class HitlService:
@@ -318,6 +321,8 @@ class HitlService:
             )
         if result is HitlResolutionVerdict.ALREADY_RESOLVED:
             raise HitlConflictError()
+        if result is HitlResolutionVerdict.CANCELLED:
+            raise HitlConflictError(f"HITL request {hitl_id} was cancelled with its Run")
         if result is HitlResolutionVerdict.EXPIRED:
             await self._expire_on_resolve(hitl_id, now=resolved_now)
             raise HitlExpiredError(hitl_id)
@@ -359,6 +364,15 @@ class HitlService:
             outcome=HitlWaitOutcome(decision.value),
             end_time=resolved.resolved_at or resolved_now,
         )
+        logger.info(
+            "hitl_resolved",
+            extra={
+                "run_id": str(resolved.run_id),
+                "hitl_request_id": str(resolved.id),
+                "kind": resolved.kind.value,
+                "decision": decision.value,
+            },
+        )
         return resolved
 
     async def _expire_on_resolve(self, hitl_id: HitlRequestId, *, now: datetime) -> None:
@@ -385,6 +399,14 @@ class HitlService:
             request=request,
         )
         await self._fail_waiting_run(request=request, now=now)
+        logger.info(
+            "hitl_expired",
+            extra={
+                "run_id": str(request.run_id),
+                "hitl_request_id": str(request.id),
+                "kind": request.kind.value,
+            },
+        )
 
     async def _recover_expired_waiting_runs(self, *, now: datetime) -> None:
         for run in await self._runs.list_waiting_hitl_with_expired_hitl():
@@ -462,6 +484,14 @@ class HitlService:
                 start_time=created_at,
                 end_time=created_at,
                 trace_key=str(run_id),
+            )
+            logger.info(
+                "hitl_requested",
+                extra={
+                    "run_id": str(run_id),
+                    "hitl_request_id": str(request.id),
+                    "kind": request.kind.value,
+                },
             )
         return request, created
 

@@ -22,6 +22,14 @@ _Avoid_: заявка, промпт
 Лимиты одного Run в `runs.budget` — `{max_steps, max_tokens, max_wall_clock_s}`: лимит шагов модели, суммарных токенов (`input_tokens + output_tokens`) и wall-clock времени с первого старта. Дефолты задаются конфигом (`RUN_BUDGET_MAX_STEPS`, `RUN_BUDGET_MAX_TOKENS`, `RUN_BUDGET_MAX_WALL_CLOCK_S`), а при создании Task лимиты можно переопределить (`POST /runs` поле `budget`, CLI `--max-steps`/`--max-tokens`/`--max-wall-clock-s`). При превышении любого лимита Run детерминированно останавливается в терминальном статусе `budget_exceeded`, пишет Audit event `budget.exceeded` в той же транзакции, что и терминальный переход, и сохраняет частичный `output` и `error` (`step_limit_exceeded` / `token_limit_exceeded` / `wall_clock_limit_exceeded`); лимиты и накопленный usage действуют и после resume из HITL. См. ADR 0015.
 _Avoid_: квота, таймаут контейнера, лимит только в памяти
 
+**Run cancellation**:
+Отмена Run в любой момент через `POST /runs/{id}/cancel`, CLI `runtime cancel` или A2A `CancelTask`: Run в `queued`, `running` или `waiting_hitl` атомарно переходит в терминальный `cancelled`, его pending HITL-запросы закрываются статусом `cancelled`, а claimed Lease Ledger освобождается (owner снимается, `lease_expires_at` = момент отмены) для немедленного takeover/read-after-crash; пишется audit `run.cancelled`. Терминальный Run отменить нельзя (`409`), неизвестный — `404`. Воркер замечает отмену по durable-статусу, прерывает текущий шаг и не перезаписывает отменённый Run; при остановке контейнера незавершённый Run возвращается в `queued`/`waiting_hitl`, а Lease освобождается или протухает. См. ADR 0017.
+_Avoid_: удаление Run, kill процесса вместо отмены
+
+**Structured log**:
+Одна строка JSON на событие процесса: `timestamp`, `level`, `logger`, `event`, `run_id` (`null` для событий вне Run) и безопасные метаданные (`agent_id`, `tool_name`, `error_type`, usage и т.п.). `run_id` присутствует во всех логах; тексты сообщений/задач, ответы модели, аргументы и результаты Tool, содержимое заметок, секреты и тексты исключений не логируются (для исключений пишется только тип). См. ADR 0017.
+_Avoid_: `print`, plain-text лог с секретами, замена Audit event
+
 **Usage**:
 Накопленный расход Run в `runs.usage` — `{steps, input_tokens, output_tokens, started_at}`: `steps` считает ответы модели, токены — по usage провайдера. Обновляется по ходу Run (incremental persist после каждого ответа модели) и виден в `GET /runs/{id}`; итоговые значения сохраняются при `completed`, `failed`, `waiting_hitl` и `budget_exceeded`.
 _Avoid_: метрики, стоимость вместо usage
@@ -135,7 +143,7 @@ _Avoid_: авто-ответ, ожидание в памяти
 _Avoid_: постпроверка, подтверждение до вызова, автоматическое подтверждение
 
 **HITL**:
-Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`).
+Остановка Run в ожидании человека: Approval вызова (`approval`), ответ на уточняющий вопрос (`input`) или проверка receipt после вызова (`verification`). Ожидание хранится в Postgres, переживает рестарт процесса и ограничено TTL (по умолчанию 24 часа, `expired` → Run `failed`); при отмене Run его pending-запросы закрываются статусом `cancelled` и позднее решение отклоняется `409`.
 _Avoid_: пауза, interrupt
 
 **HITL-делегирование**:
@@ -147,7 +155,7 @@ _Avoid_: авто-одобрение родителем, обход Approval, у
 _Avoid_: кэш, журнал вызовов, история
 
 **Lease**:
-Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger (`owner_id`, TTL, `attempt`): `complete`/`fail`/`mark_uncertain` и heartbeat возможны только от имени владельца, а истёкший Lease перехватывается атомарным `UPDATE` с `attempt+1`. Атомарный `claim` (`INSERT … ON CONFLICT DO NOTHING RETURNING`) переводит ключ в статус `claimed` и выдаёт Lease владельцу (термин тикета #5, см. ADR 0012).
+Ограниченное по времени право конкретного воркера выполнять write-вызов по ключу Ledger (`owner_id`, TTL, `attempt`): `complete`/`fail`/`mark_uncertain` и heartbeat возможны только от имени владельца, а истёкший Lease перехватывается атомарным `UPDATE` с `attempt+1`. Атомарный `claim` (`INSERT … ON CONFLICT DO NOTHING RETURNING`) переводит ключ в статус `claimed` и выдаёт Lease владельцу (термин тикета #5, см. ADR 0012). При отмене Run или прерывании шага Lease освобождается (owner снимается, срок истекает сразу), после чего takeover выполняет read-after-crash; при штатной остановке воркера heartbeat останавливается и Lease либо завершается, либо протухает по TTL.
 _Avoid_: блокировка; не путать операцию `claim` (получение Lease) с самим Lease
 
 **Idempotency key**:

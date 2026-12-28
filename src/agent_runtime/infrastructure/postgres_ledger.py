@@ -188,6 +188,28 @@ class PostgresLedgerRepository:
             row = (await connection.execute(stmt)).mappings().one_or_none()
         return None if row is None else _row_to_entry(row)
 
+    async def release_lease(
+        self,
+        *,
+        idempotency_key: LedgerKey,
+        owner_id: LeaseOwnerId,
+        released_at: datetime,
+    ) -> LedgerEntry | None:
+        """Release a claimed Lease owned by owner_id, expiring it at released_at."""
+        stmt = (
+            update(tool_ledger_table)
+            .where(
+                tool_ledger_table.c.idempotency_key == idempotency_key,
+                tool_ledger_table.c.status == LedgerStatus.CLAIMED.value,
+                tool_ledger_table.c.owner_id == owner_id,
+            )
+            .values(owner_id=None, lease_expires_at=released_at)
+            .returning(tool_ledger_table)
+        )
+        async with self._engine.begin() as connection:
+            row = (await connection.execute(stmt)).mappings().one_or_none()
+        return None if row is None else _row_to_entry(row)
+
     async def complete(
         self,
         *,

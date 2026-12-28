@@ -73,12 +73,17 @@ class ScriptedRunner:
         self.tasks: list[AgentTask] = []
         self.resumes: list[tuple[AgentTask, AgentResume]] = []
         self.started = asyncio.Event()
+        self.cancelled = False
 
     async def run(self, task: AgentTask) -> AgentResult:
         self.tasks.append(task)
         self.started.set()
-        if self.block is not None:
-            await self.block.wait()
+        try:
+            if self.block is not None:
+                await self.block.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
         if self.error is not None:
             raise self.error
         assert self.outcome is not None
@@ -87,8 +92,12 @@ class ScriptedRunner:
     async def resume(self, task: AgentTask, resume: AgentResume) -> AgentResult:
         self.resumes.append((task, resume))
         self.started.set()
-        if self.block is not None:
-            await self.block.wait()
+        try:
+            if self.block is not None:
+                await self.block.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
         if self.resume_error is not None:
             raise self.resume_error
         assert self.resume_outcome is not None
@@ -119,6 +128,7 @@ def _worker(
     agent_id: AgentId = TEST_AGENT_ID,
     hitl: HitlService | None = None,
     poll_interval_s: float = 0.25,
+    cancel_poll_interval_s: float = 0.25,
     audit: AuditService | None = None,
 ) -> RunWorker:
     if hitl is None:
@@ -132,6 +142,7 @@ def _worker(
         config_source if config_source is not None else FakeConfigSource(),
         agent_id=agent_id,
         poll_interval_s=poll_interval_s,
+        cancel_poll_interval_s=cancel_poll_interval_s,
         hitl=hitl,
         audit=audit,
     )
@@ -1028,6 +1039,53 @@ async def test_cancelled_run_is_requeued_for_graceful_shutdown() -> None:
     requeued = repository.runs_by_id[run_id]
     assert requeued.status is RunStatus.QUEUED
     assert requeued.error is None
+
+
+async def test_worker_cancels_in_flight_run_when_run_is_cancelled() -> None:
+    clock = FakeClock()
+    repository = InMemoryRunRepository(clock)
+    run_id = await _enqueue(repository, clock, "run-cancel-key")
+    block = asyncio.Event()
+    runner = ScriptedRunner(
+        outcome=AgentOutcome(
+            output=VALID_REPORT,
+            message_history=[],
+            usage=RunUsage(steps=1, input_tokens=10, output_tokens=5),
+        ),
+        block=block,
+    )
+    worker = _worker(
+        repository,
+        runner,
+        clock,
+        poll_interval_s=0.01,
+        cancel_poll_interval_s=0.01,
+    )
+
+    processing = asyncio.create_task(worker.process_next())
+    await asyncio.wait_for(runner.started.wait(), timeout=2.0)
+    current = repository.runs_by_id[run_id]
+    cancelled_at = clock.now()
+    await repository.cancel_run(
+        run_id,
+        cancelled_at=cancelled_at,
+        audit_event=AuditService(repository.audit_repository, clock).run_cancelled_event(
+            current, cancelled_at=cancelled_at
+        ),
+    )
+
+    processed = await asyncio.wait_for(processing, timeout=2.0)
+
+    assert processed is True
+    assert runner.cancelled is True
+    stored = repository.runs_by_id[run_id]
+    assert stored.status is RunStatus.CANCELLED
+    assert stored.output is None
+    assert stored.error is None
+    assert stored.finished_at == cancelled_at
+    assert [event.event_type for event in repository.audit_repository.events] == [
+        AuditEventType.RUN_CANCELLED
+    ]
 
 
 async def test_worker_claims_only_runs_of_its_own_agent() -> None:

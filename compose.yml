@@ -2,6 +2,8 @@
 #   docker compose --profile s0 up -d --wait
 #   docker compose --profile s1 up -d --wait
 #   docker compose --profile s2 up -d --wait
+#   docker compose --profile s4 up -d --wait
+#   docker compose --profile s5 up -d --wait (final stand: single runtime, DoD scenario)
 #   docker compose --profile s2.5 up -d --wait (multi-agent: operator + default + minimal + coordinator)
 
 x-agent-runtime-environment: &agent-runtime-environment
